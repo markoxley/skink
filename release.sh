@@ -38,12 +38,32 @@
 # The Makefile never advances version.txt — a plain `make` builds at
 # whatever version the file already records.
 #
+# End-to-end pipeline stages — nothing is committed until every test is
+# green, so a failed suite aborts before any repo changes land:
+#   1. version.txt bump + version.skink rewrite in every bundled tool
+#      (uncommitted — builds embed the version)
+#   2. Builds: stage-2 compiler, then each tool (skink-lsp, scales,
+#      skinkjs, skinkcov) against it
+#   3. ALL unit tests: run_tests.sh (compiler), lsp_test.py, `skink -t`
+#      for scales/skinkjs — any failure terminates the release;
+#      --skip-tests opts out
+#   4. Commit + push EVERY release repo (skink/ and each tool's own
+#      repo): "Sync for release vN" (or "Bump version to N" when only
+#      version files changed), so each GitHub tree — binaries included —
+#      matches the released artifacts exactly
+#   5. Archive packaging + sha256
+#   6. linux-arm64 + Windows cross-builds
+#   7. GitHub release publish via gh
+#   8. Install verification: the public `curl ... install.sh | bash`
+#      command, then `skink -v` must report the released version
+#
 # Usage:
 #   ./release.sh                    # bump patch version, build, publish
 #   ./release.sh 0.2.0              # explicit version (writes version.txt)
 #   ./release.sh --no-bump          # build archives at current version.txt
 #   ./release.sh --no-publish       # build archives only, no upload
 #   ./release.sh --skip-windows     # skip the Windows archives
+#   ./release.sh --skip-tests       # skip tool test suites (faster rebuilds)
 #   ./release.sh --cross linux-x86_64  # cross-compile target
 #
 
@@ -127,6 +147,12 @@ SKIP_ARM64=0
 # Raspberry Pi OS image for the arm64 sysroot (empty = auto-find under
 # ../skink-extras); passed through to build_pi_dist.sh --image.
 PI_IMAGE=""
+# Run each tool's test suite after building it, before publishing
+# (--skip-tests to opt out).
+RUN_TESTS=1
+# Run the public curl install command after publishing and verify the
+# installed skink reports $VERSION (--skip-install-test to opt out).
+INSTALL_TEST=1
 
 # Parse remaining args
 while [[ $# -gt 0 ]]; do
@@ -145,6 +171,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-windows)
             SKIP_WINDOWS=1
+            shift
+            ;;
+        --skip-tests)
+            RUN_TESTS=0
+            shift
+            ;;
+        --skip-install-test)
+            INSTALL_TEST=0
             shift
             ;;
         --no-bump)
@@ -190,6 +224,8 @@ Options:
   --output-dir <dir> Where to write the archive (default: ./dist)
   --skip-arm64       Build only the native archive
   --skip-windows     Skip the windows-x86_64/windows-aarch64 archives
+  --skip-tests       Skip the tool test suites (lsp/scales/skinkjs)
+  --skip-install-test  Skip the post-publish curl install verification
   --no-bump          Do not bump version.txt (rebuild current version)
   --no-publish       Build archives but do not upload to GitHub
   --publish          Upload to GitHub releases (default; needs gh auth)
@@ -219,32 +255,21 @@ TARGET_ARCH="${TARGET##*-}"
 #   2. Clean tree, unpushed commits  -> push to the tracked upstream
 #      first, then continue.
 # ============================================================================
+# Pre-flight git observations only — NO commits or pushes happen here.
+# Pending changes in every release repo (skink/ and each tool) are
+# committed automatically AFTER the test stage is green, so a dirty tree
+# is fine now; committing early would ship code the tests never saw.
 if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if [[ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]]; then
-        error "working tree has uncommitted changes — refusing to release"
-        git -C "$SCRIPT_DIR" status --short >&2 || true
-        fail "commit or stash these changes first"
+        info "Working tree has uncommitted changes — will be committed after the test stage"
+        git -C "$SCRIPT_DIR" status --short | sed 's/^/  /' || true
     fi
-
-    UPSTREAM_REF="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || true)"
-    if [[ -n "$UPSTREAM_REF" ]]; then
-        UNPUSHED="$(git -C "$SCRIPT_DIR" log --oneline "${UPSTREAM_REF}..HEAD" 2>/dev/null || true)"
-        if [[ -n "$UNPUSHED" ]]; then
-            info "Local commits not on ${UPSTREAM_REF}:"
-            echo "$UNPUSHED" | sed 's/^/  /'
-            if [[ "$DRY_RUN" -eq 1 ]]; then
-                info "[dry-run] git push"
-            else
-                info "Pushing to ${UPSTREAM_REF}..."
-                git -C "$SCRIPT_DIR" push || fail "git push failed — resolve and re-run release.sh"
-            fi
-        fi
-    else
+    if ! git -C "$SCRIPT_DIR" rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
         warn "no upstream tracking branch — 'gh release create' will tag the remote's HEAD,"
         warn "which may not include this release's code (push and set upstream to be safe)"
     fi
 else
-    warn "not inside a git work tree (or git unavailable) — skipping commit/push checks"
+    warn "not inside a git work tree (or git unavailable) — skipping commit/push stages"
 fi
 
 # ============================================================================
@@ -263,27 +288,97 @@ elif [[ "$NO_BUMP" -eq 0 ]]; then
     info "Bumped version.txt to ${VERSION}"
 fi
 
-# Commit and push the version bump so the tag gh creates on the remote's
-# pushed HEAD actually contains the released version. Only version.txt is
-# committed — the hygiene gate above already proved the tree was clean
-# before the bump, so staging the file alone is safe. --no-bump runs with
-# an untouched version.txt are skipped.
-if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-    && [[ -n "$(git -C "$SCRIPT_DIR" status --porcelain -- version.txt 2>/dev/null)" ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        info "[dry-run] git commit + push version.txt"
+# The version.txt bump is deliberately NOT committed yet — it lands in
+# the post-test commit stage so nothing is committed until every suite
+# is green.
+
+# ============================================================================
+# Tool version sync (phase 1) — every tool in the release reports the
+# compiler's version. Each tool repo keeps its version in version.skink
+# (`pub const Version = "..."`, imported as `import "version"`). This step
+# only rewrites the constant — the commit+push happens AFTER the builds
+# (commit_push_tool_repo below) so rebuilt binaries land in the same commit
+# and the GitHub tree exactly matches what ships.
+# ============================================================================
+
+# rewrite_tool_version <tool_dir> — writes pub const Version = "$VERSION".
+rewrite_tool_version() {
+    local tdir="$1" tname vfile
+    tname="$(basename "$tdir")"
+    vfile="${tdir}/version.skink"
+    if [[ ! -f "$vfile" ]]; then
+        warn "${tname}: no version.skink — version sync skipped"
+        return 0
+    fi
+    if grep -q 'pub const Version = "' "$vfile"; then
+        sed -i 's/^pub const Version = ".*"/pub const Version = "'"${VERSION}"'"/' "$vfile"
+        info "${tname}: version.skink -> ${VERSION}"
     else
-        git -C "$SCRIPT_DIR" add version.txt \
-            && git -C "$SCRIPT_DIR" commit -q -m "Bump version to ${VERSION}" \
-            || fail "failed to commit version.txt bump"
-        if git -C "$SCRIPT_DIR" rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
-            info "Pushing version bump to $(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref '@{upstream}')..."
-            git -C "$SCRIPT_DIR" push || fail "git push failed — resolve and re-run release.sh"
+        warn "${tname}: version.skink has no 'pub const Version' line"
+    fi
+}
+
+# commit_push_repo <dir> [version-path...] — commits ALL pending changes
+# in the repo and pushes any unpushed commits to upstream. Runs only
+# after the test stage is green. If every changed path is a version file
+# (passed as extra args) the commit is "Bump version to ${VERSION}";
+# otherwise the whole tree goes in one "Sync for release v${VERSION}"
+# commit — the tool repos are separate from skink/ and track their built
+# binaries, so this is what makes each GitHub tree match the release.
+commit_push_repo() {
+    local tdir="$1"; shift
+    local tname
+    tname="$(basename "$tdir")"
+    if ! command -v git >/dev/null 2>&1 \
+        || ! git -C "$tdir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        warn "${tname}: not a git work tree — changes left uncommitted; GitHub will be behind"
+        return 0
+    fi
+    local dirty
+    dirty="$(git -C "$tdir" status --porcelain 2>/dev/null)"
+    if [[ -n "$dirty" ]]; then
+        # Are all changed paths version files? Then this is a pure
+        # version bump; otherwise everything pending ships together.
+        local msg="Sync for release v${VERSION}" nonversion="" p
+        nonversion="$dirty"
+        for p in "$@"; do
+            nonversion="$(echo "$nonversion" | grep -vF "$p" || true)"
+        done
+        if [[ -z "$nonversion" ]]; then
+            msg="Bump version to ${VERSION}"
+        fi
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            info "[dry-run] git add -A + commit '${msg}' in ${tname}"
         else
-            warn "version bump committed locally but no upstream to push to — tag will not include it"
+            git -C "$tdir" add -A \
+                && git -C "$tdir" commit -q -m "$msg" \
+                || fail "failed to commit ${tname} release changes"
+            info "${tname}: committed release changes ('${msg}')"
         fi
     fi
-fi
+    local upstream unpushed
+    upstream="$(git -C "$tdir" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || true)"
+    if [[ -n "$upstream" ]]; then
+        unpushed="$(git -C "$tdir" log --oneline "${upstream}..HEAD" 2>/dev/null || true)"
+        if [[ -n "$unpushed" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                info "[dry-run] git push ${tname} to ${upstream}"
+            else
+                info "Pushing ${tname} to ${upstream}..."
+                git -C "$tdir" push \
+                    || fail "git push of ${tname} failed — resolve and re-run release.sh"
+            fi
+        fi
+    else
+        warn "${tname}: no upstream tracking branch — GitHub repo will not match the release"
+    fi
+}
+
+for tooldir in "$LSP_DIR" "$SCALES_DIR" "$SKINKJS_DIR" "$SKINKCOV_DIR"; do
+    if [[ -d "$tooldir" ]]; then
+        rewrite_tool_version "$tooldir"
+    fi
+done
 
 info "Building Skink release v${VERSION} for ${TARGET}"
 
@@ -385,13 +480,75 @@ if [[ -d "$SKINKCOV_DIR" ]]; then
     SKINKCOV_BIN="${SKINKCOV_DIR}/skinkcov"
     [[ -f "$SKINKCOV_BIN" ]] || fail "skinkcov build failed"
     info "Verifying skinkcov..."
-    # skinkcov has no version flag; running it with no args prints usage
-    # and exits 1, so verify on the usage output instead.
-    _cov_out="$("$SKINKCOV_BIN" 2>&1 || true)"
-    echo "$_cov_out" | grep -q "usage:" || fail "skinkcov verification failed"
+    "$SKINKCOV_BIN" -V || fail "skinkcov verification failed"
 else
     warn "skinkcov directory not found at ${SKINKCOV_DIR}, skipping skinkcov"
 fi
+
+# ============================================================================
+# Test stage — ALL unit tests on every project being released, run before
+# ANY commit lands, so nothing uncommitted-but-tested vs committed-but-
+# untested drift is possible. Suites run against the freshly built
+# stage-2 compiler ($COMPILER_BIN) and this repo's stdlib, not the
+# installed toolchain. Any failure terminates the release — fix, re-run.
+# --skip-tests / --dry-run skip the whole stage.
+# ============================================================================
+
+if [[ "$RUN_TESTS" -eq 1 ]] && [[ "$DRY_RUN" -eq 0 ]]; then
+    # skink compiler — full unit-test suite (run_tests.sh exercises every
+    # std/*_test.skink plus book examples against the built binary).
+    if [[ -f "${SCRIPT_DIR}/run_tests.sh" ]]; then
+        info "Testing skink compiler (run_tests.sh — full suite)..."
+        (cd "$SCRIPT_DIR" && bash run_tests.sh) \
+            || fail "skink compiler test suite failed — release aborted"
+    fi
+    # skink-lsp — Python LSP-protocol suite (needs SKINK_LSP + SKINK_HOME)
+    if [[ -n "$LSP_BIN" ]] && [[ -f "${LSP_DIR}/tests/lsp_test.py" ]] \
+        && command -v python3 >/dev/null 2>&1; then
+        info "Testing skink-lsp (tests/lsp_test.py)..."
+        (cd "$LSP_DIR" && SKINK_LSP="$LSP_BIN" SKINK_HOME="$SKINK_HOME_DIR" \
+            python3 tests/lsp_test.py) \
+            || fail "skink-lsp test suite failed — release aborted"
+    fi
+    # scales / skinkjs — `skink -t` suites (harness resolves beside COMPILER_BIN)
+    for _t in "$SCALES_DIR" "$SKINKJS_DIR"; do
+        _tname="$(basename "$_t")"
+        _tsuite="$(find "$_t" -maxdepth 1 -name '*_test.skink' 2>/dev/null | head -1 || true)"
+        if [[ -n "$_tsuite" ]] && [[ -x "$COMPILER_BIN" ]]; then
+            info "Testing ${_tname} ($(basename "$_tsuite"))..."
+            (cd "$_t" && SKINK_HOME="$SKINK_HOME_DIR" \
+                "$COMPILER_BIN" -t "$_tsuite") \
+                || fail "${_tname} test suite failed — release aborted"
+        fi
+    done
+    info "All test suites passed."
+elif [[ "$RUN_TESTS" -eq 1 ]]; then
+    info "[dry-run] would run all test suites (run_tests.sh, lsp_test.py, skink -t)"
+else
+    info "Skipping test suites (--skip-tests)"
+fi
+
+# ============================================================================
+# Commit + push stage — only reached once every suite is green. Commits
+# ALL pending changes in each release repo (source edits, rebuilt tracked
+# binaries, version bumps) so every GitHub tree matches what ships, then
+# pushes any unpushed commits to upstream. A pure version-file-only diff
+# gets "Bump version to N"; anything else is one "Sync for release vN"
+# commit per repo. The skink/ repo commits first — its pushed HEAD is
+# what the gh release tag will point at.
+# ============================================================================
+
+# Test-stage leftovers must never land in a release commit.
+for _repo in "$SCRIPT_DIR" "$LSP_DIR" "$SCALES_DIR" "$SKINKJS_DIR" "$SKINKCOV_DIR"; do
+    [[ -d "$_repo" ]] && find "$_repo" -name '__skink_test_*' -delete 2>/dev/null || true
+done
+
+commit_push_repo "$SCRIPT_DIR" "version.txt" "version.skink"
+for tooldir in "$LSP_DIR" "$SCALES_DIR" "$SKINKJS_DIR" "$SKINKCOV_DIR"; do
+    if [[ -d "$tooldir" ]]; then
+        commit_push_repo "$tooldir" "version.skink"
+    fi
+done
 
 # ============================================================================
 # Package archive
@@ -596,6 +753,44 @@ if [[ "$PUBLISH" -eq 1 ]]; then
     fi
 else
     info "Skipping GitHub publish (--no-publish)"
+fi
+
+# ============================================================================
+# Post-release install verification — runs the exact curl command the
+# website publishes, installing the just-published release into the
+# default prefix and asserting `skink -v` reports ${VERSION}. Only runs
+# after a real publish (skipped for --no-publish / --dry-run, since the
+# remote archive would be the previous release). install.sh may prompt
+# for the sudo password for system dependencies — expected; this is the
+# real end-user path. --skip-install-test opts out.
+# ============================================================================
+
+INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/main/install.sh | bash"
+if [[ "$PUBLISH_OK" -eq 1 ]] && [[ "$DRY_RUN" -eq 0 ]] \
+    && [[ "$INSTALL_TEST" -eq 1 ]] && [[ "$OS" != "windows" ]]; then
+    info "Verifying installation: ${INSTALL_CMD}"
+    info "(install.sh may prompt for your sudo password for system dependencies)"
+    if bash -c "$INSTALL_CMD"; then
+        INSTALLED_BIN="${SKINK_PREFIX:-$HOME/.local/skink}/bin/skink"
+        if [[ -x "$INSTALLED_BIN" ]]; then
+            INSTALLED_VER="$("$INSTALLED_BIN" -v 2>/dev/null || true)"
+            if [[ "$INSTALLED_VER" == "$VERSION" ]]; then
+                info "Install verified: ${INSTALLED_BIN} reports ${INSTALLED_VER}"
+            else
+                fail "installed skink reports '${INSTALLED_VER}', expected '${VERSION}' — the published archive may not match this release"
+            fi
+        else
+            fail "install.sh completed but ${INSTALLED_BIN} is missing"
+        fi
+    else
+        fail "install.sh failed — the published release did not install cleanly"
+    fi
+elif [[ "$PUBLISH_OK" -eq 1 && "$DRY_RUN" -eq 0 && "$INSTALL_TEST" -eq 1 ]]; then
+    info "Skipping install verification on ${OS} host"
+elif [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] would run: ${INSTALL_CMD}"
+elif [[ "$INSTALL_TEST" -eq 0 ]]; then
+    info "Skipping install verification (--skip-install-test)"
 fi
 
 # ============================================================================
