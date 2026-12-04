@@ -24,6 +24,12 @@
 module api_test
 
 import "std/api"
+import "std/net"
+import "std/str"
+import "std/time"
+import "std/web/router"
+import "std/web/server"
+import "std/web/types"
 import "testing"
 
 // TestClientCreation verifies Client struct compiles.
@@ -174,4 +180,71 @@ pub fn TestCRLFInjectionRejected() {
     testing.AssertTrue(str.Len(err.String()) > 0, "CRLF in URL path must error")
     _, err2 := api.Post("http://127.0.0.1:1/", "text/plain\r\nX: y", "body")
     testing.AssertTrue(str.Len(err2.String()) > 0, "CRLF in contentType must error")
+}
+
+// --- Response parsing regression: real status + header stripping ---
+
+// testNotFoundHandler returns a fixed 404 JSON response.
+fn testNotFoundHandler(req: types.Request, w: *types.ResponseWriter) {
+    w.JSON(404, "{\"error\":\"nope\"}")
+}
+
+// testEchoHandler returns 201 with the request body.
+fn testEchoHandler(req: types.Request, w: *types.ResponseWriter) {
+    w.Text(201, req.Body())
+}
+
+// apiTestServe runs a server in a spawned thread.
+fn apiTestServe(s: *server.Server) {
+    s.ListenAndServe()
+}
+
+// apiTestWaitFor retries a TCP connect until the spawned server's accept
+// loop is running.
+fn apiTestWaitFor(port: int) -> bool {
+    for i := 0; i < 40; i = i + 1 {
+        conn, err := net.Connect("127.0.0.1", port)
+        if err.message == "" {
+            conn.Close()
+            return true
+        }
+        time.SleepMs(50)
+    }
+    return false
+}
+
+// TestGetRealStatusAndBodyStripped guards the fix that made the client
+// parse the HTTP status line and strip response headers: GET previously
+// hardcoded status 200 regardless of the real code.
+pub fn TestGetRealStatusAndBodyStripped() {
+    r := router.NewRouter()
+    r.Get("/nf", testNotFoundHandler)
+    s := server.NewServer(18211, &r)
+    spawn apiTestServe(&s)
+    if !apiTestWaitFor(18211) {
+        Errorf("server did not start")
+        return
+    }
+    resp, err := api.Get("http://127.0.0.1:18211/nf")
+    testing.AssertEqualString("", err.message, "get transport error")
+    testing.AssertEqualInt(404, resp.Status(), "get status should be 404")
+    testing.AssertTrue(str.IndexOf(resp.Body(), "\"error\"") >= 0, "body should contain JSON")
+    testing.AssertTrue(!str.StartsWith(resp.Body(), "HTTP/"), "body must not include headers")
+}
+
+// TestPostRealStatusAndBodyStripped guards the fix for POST returning the
+// entire raw response (headers + body) with a hardcoded 200 status.
+pub fn TestPostRealStatusAndBodyStripped() {
+    r := router.NewRouter()
+    r.Post("/echo", testEchoHandler)
+    s := server.NewServer(18212, &r)
+    spawn apiTestServe(&s)
+    if !apiTestWaitFor(18212) {
+        Errorf("server did not start")
+        return
+    }
+    resp, err := api.Post("http://127.0.0.1:18212/echo", "text/plain", "ping-body")
+    testing.AssertEqualString("", err.message, "post transport error")
+    testing.AssertEqualInt(201, resp.Status(), "post status should be 201")
+    testing.AssertEqualString("ping-body", resp.Body(), "post body should be stripped of headers")
 }
