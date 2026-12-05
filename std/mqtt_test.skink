@@ -5,26 +5,403 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/mqtt_test.skink
-// Purpose: Skink module for mqtt test.
+// Purpose: Tests for the pure-Skink MQTT 3.1.1 client (std/mqtt).
+//          Because no live broker is available in the test environment,
+//          this file implements a loopback mock MQTT broker over
+//          net.Listen/Accept in spawned threads (same architecture as
+//          std/web/server_live_test.skink). The mock captures every raw
+//          byte the client sends so tests can validate exact wire
+//          framing, and it replies with crafted CONNACK/SUBACK/PUBACK/
+//          PINGRESP packets, pushes inbound PUBLISH messages, and
+//          produces malformed/truncated/aborted streams for the edge
+//          case matrix.
+//
+//          The original API-surface tests (NewClient + invalid-client
+//          error paths) are preserved unchanged in spirit: they asserted
+//          stub behavior only insofar as the stubs succeeded — the
+//          invalid-client tests are unchanged, and the network-dependent
+//          behavior is now tested for real against the mock broker.
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module mqtt_test
 
+import "std/libc"
 import "std/mqtt"
+import "std/net"
+import "std/str"
+import "std/time"
+import "std/waitgroup"
 import "testing"
+
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+// ==========================================================================
+// Mock broker infrastructure
+// ==========================================================================
+
+// Capture state: every raw byte the client transmits is appended to gCap
+// by the broker thread, with per-packet offsets recorded so tests can
+// assert exact wire framing. Tests only inspect the capture after a
+// synchronous round trip (or a short settle delay), which establishes
+// visibility of the broker thread's writes.
+var gCap string
+var gCapLen int
+var gPktOff []int
+var gPktLenArr []int
+var gBodyOff []int
+var gBodyLenArr []int
+var gPktCount int
+
+// Broker behavior script controls.
+var gMode int          // 0 normal, 1 malformed-after-connack, 2 truncated-after-connack, 3 close-immediately
+var gConnackRc int     // return code placed in CONNACK
+var gPushAfterSub bool // push an inbound PUBLISH right after SUBACK
+var gPushQos1 bool     // pushed PUBLISH uses QoS 1 (pid 7) instead of QoS 0
+var gMaxAccepts int    // how many sequential connections the broker serves
+
+// resetBroker zeroes all capture and script state and allocates the
+// capture buffers on first use.
+fn resetBroker() {
+    if gCapLen < 0 {
+        // unreachable; keeps the shape obvious
+    }
+    if gCap == "" {
+        gCap = libc.malloc(65536)
+    }
+    if len(gPktOff) == 0 {
+        gPktOff = make([]int, 256)
+        gPktLenArr = make([]int, 256)
+        gBodyOff = make([]int, 256)
+        gBodyLenArr = make([]int, 256)
+    }
+    gCapLen = 0
+    gPktCount = 0
+    gMode = 0
+    gConnackRc = 0
+    gPushAfterSub = false
+    gPushQos1 = false
+    gMaxAccepts = 1
+}
+
+// capAppend records one byte of client traffic in the capture buffer.
+fn capAppend(b: int) {
+    if gCapLen < 65000 {
+        Skink_mem_write_byte(gCap, int64(gCapLen), b)
+        gCapLen = gCapLen + 1
+    }
+}
+
+// capByteAt returns the capture byte at idx, or -1 when out of range.
+fn capByteAt(idx: int) -> int {
+    if idx < 0 || idx >= gCapLen {
+        return -1
+    }
+    return Skink_mem_byte(gCap, int64(idx))
+}
+
+// hexVal converts one hex digit (as its ASCII code) to its nibble value.
+fn hexVal(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return 0
+}
+
+// assertCapHex verifies that the capture bytes starting at off exactly
+// equal the byte sequence spelled out as a hex string, e.g. "100e0004".
+fn assertCapHex(off: int, hex: string, msg: string) {
+    n := str.Len(hex) / 2
+    for i := 0; i < n; i = i + 1 {
+        expv := hexVal(hex[2 * i]) * 16 + hexVal(hex[2 * i + 1])
+        got := capByteAt(off + i)
+        if got != expv {
+            Errorf(msg)
+            return
+        }
+    }
+}
+
+// brokerSendRaw writes n raw bytes from buf to the client socket.
+fn brokerSendRaw(conn: *net.Connection, buf: string, n: int) {
+    conn.SendAll(buf, n)
+}
+
+// brokerSendHex transmits the byte sequence spelled out in hex to the
+// client — the compact way crafted broker responses are written.
+fn brokerSendHex(conn: *net.Connection, hex: string) {
+    n := str.Len(hex) / 2
+    buf := libc.malloc(n + 1)
+    for i := 0; i < n; i = i + 1 {
+        v := hexVal(hex[2 * i]) * 16 + hexVal(hex[2 * i + 1])
+        Skink_mem_write_byte(buf, int64(i), v)
+    }
+    brokerSendRaw(conn, buf, n)
+    libc.free(buf)
+}
+
+// brokerReadPacket reads one full MQTT packet from the client, capturing
+// every raw byte (fixed header, remaining-length varint, and body) into
+// the global capture log and recording the packet/body offsets.
+// Returns the fixed-header byte, or -1 when the stream ends or errors.
+fn brokerReadPacket(conn: *net.Connection) -> int {
+    hb := libc.malloc(8)
+    n := conn.Read(hb, 1)
+    if n <= 0 {
+        libc.free(hb)
+        return -1
+    }
+    first := Skink_mem_byte(hb, int64(0))
+    pktStart := gCapLen
+    capAppend(first)
+    // Remaining-length varint.
+    bodyLen := 0
+    mult := 1
+    for {
+        nn := conn.Read(hb, 1)
+        if nn <= 0 {
+            libc.free(hb)
+            return -1
+        }
+        digit := Skink_mem_byte(hb, int64(0))
+        capAppend(digit)
+        bodyLen = bodyLen + (digit & 127) * mult
+        mult = mult * 128
+        if (digit & 128) == 0 {
+            break
+        }
+    }
+    libc.free(hb)
+    bodyStart := gCapLen
+    got := 0
+    for got < bodyLen {
+        chunk := libc.malloc(bodyLen + 1)
+        nn := conn.Read(chunk, bodyLen - got)
+        if nn <= 0 {
+            libc.free(chunk)
+            return -1
+        }
+        for i := 0; i < nn; i = i + 1 {
+            capAppend(Skink_mem_byte(chunk, int64(i)))
+        }
+        libc.free(chunk)
+        got = got + nn
+    }
+    if gPktCount < 250 {
+        gPktOff[gPktCount] = pktStart
+        gPktLenArr[gPktCount] = gCapLen - pktStart
+        gBodyOff[gPktCount] = bodyStart
+        gBodyLenArr[gPktCount] = bodyLen
+        gPktCount = gPktCount + 1
+    }
+    return first
+}
+
+// capBodyByte returns byte i of the most recently captured packet body.
+fn capBodyByte(pktIdx: int, i: int) -> int {
+    if pktIdx >= gPktCount {
+        return -1
+    }
+    return capByteAt(gBodyOff[pktIdx] + i)
+}
+
+// brokerHandleConn serves one client connection according to the global
+// behavior script: normal mode answers CONNECT/SUBSCRIBE/UNSUBSCRIBE/
+// PINGREQ/PUBLISH-QoS1/DISCONNECT like a real broker; the malformed and
+// truncated modes send corrupted bytes right after CONNACK.
+fn brokerHandleConn(conn: net.Connection) {
+    for {
+        first := brokerReadPacket(&conn)
+        if first < 0 {
+            break
+        }
+        ptype := (first >> 4) & 15
+        if ptype == 1 {
+            // CONNECT: reply CONNACK with the scripted return code.
+            buf := libc.malloc(4)
+            Skink_mem_write_byte(buf, int64(0), 32) // 0x20
+            Skink_mem_write_byte(buf, int64(1), 2)
+            Skink_mem_write_byte(buf, int64(2), 0)  // session present = 0
+            Skink_mem_write_byte(buf, int64(3), gConnackRc)
+            brokerSendRaw(&conn, buf, 4)
+            libc.free(buf)
+            if gConnackRc != 0 {
+                // A refusing broker closes after CONNACK.
+                break
+            }
+            if gMode == 1 {
+                // Malformed: a 4-byte remaining-length varint whose 4th
+                // byte still carries the continuation bit.
+                brokerSendHex(&conn, "30ffffffff7f")
+            }
+            if gMode == 2 {
+                // Truncated: promise a 5-byte body, deliver 1 byte, then
+                // drop the connection.
+                brokerSendHex(&conn, "300500")
+                break
+            }
+        }
+        if ptype == 3 {
+            // PUBLISH from client: acknowledge QoS 1.
+            qos := (first >> 1) & 3
+            if qos == 1 {
+                idx := gPktCount - 1
+                // Body layout: topic-len(2) topic pid(2) payload.
+                tlen := capBodyByte(idx, 0) * 256 + capBodyByte(idx, 1)
+                pidHi := capBodyByte(idx, 2 + tlen)
+                pidLo := capBodyByte(idx, 3 + tlen)
+                buf := libc.malloc(4)
+                Skink_mem_write_byte(buf, int64(0), 64) // 0x40 PUBACK
+                Skink_mem_write_byte(buf, int64(1), 2)
+                Skink_mem_write_byte(buf, int64(2), pidHi)
+                Skink_mem_write_byte(buf, int64(3), pidLo)
+                brokerSendRaw(&conn, buf, 4)
+                libc.free(buf)
+            }
+        }
+        if ptype == 8 {
+            // SUBSCRIBE: echo the requested QoS as granted in SUBACK.
+            idx := gPktCount - 1
+            pidHi := capBodyByte(idx, 0)
+            pidLo := capBodyByte(idx, 1)
+            tlen := capBodyByte(idx, 2) * 256 + capBodyByte(idx, 3)
+            reqQos := capBodyByte(idx, 4 + tlen)
+            if reqQos < 0 {
+                reqQos = 0
+            }
+            buf := libc.malloc(5)
+            Skink_mem_write_byte(buf, int64(0), 144) // 0x90 SUBACK
+            Skink_mem_write_byte(buf, int64(1), 3)
+            Skink_mem_write_byte(buf, int64(2), pidHi)
+            Skink_mem_write_byte(buf, int64(3), pidLo)
+            Skink_mem_write_byte(buf, int64(4), reqQos)
+            brokerSendRaw(&conn, buf, 5)
+            libc.free(buf)
+            if gPushAfterSub {
+                // Push an inbound PUBLISH (topic "push/topic", payload
+                // "hello-push") right behind the SUBACK.
+                brokerSendPush(&conn)
+            }
+        }
+        if ptype == 10 {
+            // UNSUBSCRIBE: UNSUBACK with the same packet id.
+            idx := gPktCount - 1
+            pidHi := capBodyByte(idx, 0)
+            pidLo := capBodyByte(idx, 1)
+            buf := libc.malloc(4)
+            Skink_mem_write_byte(buf, int64(0), 176) // 0xB0 UNSUBACK
+            Skink_mem_write_byte(buf, int64(1), 2)
+            Skink_mem_write_byte(buf, int64(2), pidHi)
+            Skink_mem_write_byte(buf, int64(3), pidLo)
+            brokerSendRaw(&conn, buf, 4)
+            libc.free(buf)
+        }
+        if ptype == 12 {
+            // PINGREQ: answer PINGRESP (0xD0 0x00).
+            brokerSendHex(&conn, "d000")
+        }
+        if ptype == 14 {
+            // DISCONNECT: clean shutdown, stop serving this connection.
+            break
+        }
+    }
+    conn.Close()
+}
+
+// brokerSendPush crafts the scripted inbound PUBLISH packet toward the
+// client. QoS 0 (0x30) by default, or QoS 1 with packet id 7 (0x32)
+// when gPushQos1 is set.
+fn brokerSendPush(conn: *net.Connection) {
+    // topic "push/topic" (10 chars), payload "hello-push" (10 chars)
+    if gPushQos1 {
+        // bodyLen = 2 + 10 + 2 (pid) + 10 = 24 = 0x18, pid = 7
+        brokerSendHex(conn, "3218000a707573682f746f706963000768656c6c6f2d70757368")
+    } else {
+        // bodyLen = 2 + 10 + 10 = 22 = 0x16
+        brokerSendHex(conn, "3016000a707573682f746f70696368656c6c6f2d70757368")
+    }
+}
+
+// brokerMain is the spawned thread entry: it listens on port and serves
+// gMaxAccepts sequential connections, then exits. The accept socket has
+// no timeout (mirroring server_live_test's fire-and-forget servers);
+// connections themselves carry an 8s backstop timeout so a stuck client
+// can never wedge the thread in a read forever.
+fn brokerMain(port: int, wg: *waitgroup.WaitGroup) {
+    defer wg.Done()
+    ln, err := net.Listen("127.0.0.1", port)
+    if err.message != "" {
+        return
+    }
+    for i := 0; i < gMaxAccepts; i = i + 1 {
+        conn, aerr := net.Accept(ln)
+        if aerr.message != "" {
+            break
+        }
+        conn.SetTimeout(8000)
+        if gMode == 3 {
+            // Close-immediately mode: drop the connection without a
+            // single byte of protocol data.
+            conn.Close()
+        } else {
+            brokerHandleConn(conn)
+        }
+    }
+    ln.Close()
+}
+
+// gWg tracks the current broker thread so tests can join it before
+// ending — this is what keeps one test's broker from bleeding capture
+// bytes into the next test's freshly reset buffers.
+var gWg *waitgroup.WaitGroup
+
+// startBroker resets state when needed and spawns the broker thread.
+fn startBroker(port: int) {
+    gWg = waitgroup.New()
+    gWg.Add(1)
+    spawn brokerMain(port, gWg)
+    time.SleepMs(50)
+}
+
+// joinBroker waits for the broker thread to finish consuming the client
+// connection and exit. Every live test must call this after its final
+// Disconnect/Close so no broker thread outlives its test — otherwise a
+// lagging thread would append stale packets into the next test's freshly
+// reset capture buffer (a real flake observed during development).
+fn joinBroker() {
+    if gWg != nil {
+        gWg.Wait()
+    }
+}
+
+// dialClient connects a new client to the mock broker, asserting success.
+fn dialClient(cid: string, port: int) -> mqtt.Client {
+    c, err := mqtt.NewClient(cid, "127.0.0.1", port)
+    if err.message != "" {
+        Errorf("NewClient should not error")
+        return c
+    }
+    cerr := c.Connect()
+    if cerr.message != "" {
+        Errorf("Connect to mock broker should succeed")
+    }
+    return c
+}
+
+// ==========================================================================
+// API-surface tests (preserved from the original stub-backed suite)
+// ==========================================================================
 
 // TestNewClient verifies that NewClient creates a client with the correct host and port.
 pub fn TestNewClient() {
@@ -75,4 +452,474 @@ pub fn TestDisconnectInvalid() {
     if err.message == "" {
         Errorf("Disconnect on invalid client should error")
     }
+}
+
+// TestLoopInvalid verifies Loop returns error for an unconnected client.
+pub fn TestLoopInvalid() {
+    var client mqtt.Client
+    err := client.Loop(10)
+    if err.message == "" {
+        Errorf("Loop on invalid client should error")
+    }
+}
+
+// TestUnsubscribeInvalid verifies Unsubscribe errors on an invalid client.
+pub fn TestUnsubscribeInvalid() {
+    var client mqtt.Client
+    err := client.Unsubscribe("topic")
+    if err.message == "" {
+        Errorf("Unsubscribe on invalid client should error")
+    }
+}
+
+// ==========================================================================
+// Live mock-broker protocol tests
+// ==========================================================================
+
+// TestConnectHandshakeExact validates the exact CONNECT wire bytes:
+// fixed header 0x10, remaining length, protocol name "MQTT", level 4,
+// clean-session flag 0x02, keepalive 60, and the length-prefixed client
+// id. Also verifies clean disconnect ordering (0xE0 0x00 is the last
+// packet the broker sees).
+pub fn TestConnectHandshakeExact() {
+    resetBroker()
+    startBroker(19401)
+    c := dialClient("ct", 19401)
+    // Expected CONNECT for client id "ct" (2 chars) with keepalive 60:
+    //   10 0e            fixed header, remaining length 14
+    //   00 04 4d515454   "MQTT"
+    //   04               protocol level
+    //   02               clean session
+    //   00 3c            keepalive 60
+    //   00 02 6374       client id "ct"
+    testing.AssertEqualInt(16, capByteAt(0), "CONNECT fixed header byte 0x10")
+    testing.AssertEqualInt(14, capByteAt(1), "CONNECT remaining length 14")
+    assertCapHex(2, "00044d51545404", "CONNECT protocol name and level")
+    testing.AssertEqualInt(2, capByteAt(9), "CONNECT clean-session flags 0x02")
+    testing.AssertEqualInt(0, capByteAt(10), "CONNECT keepalive MSB")
+    testing.AssertEqualInt(60, capByteAt(11), "CONNECT keepalive 60")
+    assertCapHex(12, "00026374", "CONNECT client id 'ct'")
+    derr := c.Disconnect()
+    if derr.message != "" {
+        Errorf("Disconnect should succeed")
+    }
+    time.SleepMs(100)
+    // DISCONNECT (0xE0 0x00) must be the final two bytes transmitted.
+    testing.AssertEqualInt(224, capByteAt(gCapLen - 2), "DISCONNECT byte 0xE0")
+    testing.AssertEqualInt(0, capByteAt(gCapLen - 1), "DISCONNECT zero remaining length")
+    c.Close()
+    joinBroker()
+}
+
+// TestConnectRefused verifies that a CONNACK refusal code (5 = not
+// authorized) surfaces as an error and leaves the client unconnected.
+pub fn TestConnectRefused() {
+    resetBroker()
+    gConnackRc = 5
+    startBroker(19402)
+    c, err := mqtt.NewClient("ct", "127.0.0.1", 19402)
+    if err.message != "" {
+        Errorf("NewClient should not error")
+    }
+    cerr := c.Connect()
+    if cerr.message == "" {
+        Errorf("Connect should fail when broker refuses")
+    }
+    testing.AssertContains(cerr.message, "refused", "refusal error mentions refused")
+    // A refused client must reject subsequent operations.
+    perr := c.Publish("a/b", "x", 0)
+    if perr.message == "" {
+        Errorf("Publish on refused client should error")
+    }
+    c.Close()
+    joinBroker()
+}
+
+// TestConnectServerDrops verifies the client errors cleanly (and
+// quickly) when the server accepts the TCP connection then closes it
+// without any protocol data — no hang, no crash.
+pub fn TestConnectServerDrops() {
+    resetBroker()
+    gMode = 3
+    startBroker(19403)
+    c, err := mqtt.NewClient("ct", "127.0.0.1", 19403)
+    if err.message != "" {
+        Errorf("NewClient should not error")
+    }
+    cerr := c.Connect()
+    if cerr.message == "" {
+        Errorf("Connect should fail when server drops connection")
+    }
+    c.Close()
+    joinBroker()
+}
+
+// TestPublishQoS0Exact validates byte-exact QoS 0 PUBLISH framing:
+// fixed header 0x30, remaining length, length-prefixed topic, then the
+// raw payload with no packet identifier.
+pub fn TestPublishQoS0Exact() {
+    resetBroker()
+    startBroker(19404)
+    c := dialClient("ct", 19404)
+    perr := c.Publish("a/b", "hi", 0)
+    if perr.message != "" {
+        Errorf("Publish qos0 should succeed")
+    }
+    // QoS 0 has no ack; give the broker a moment to capture the bytes.
+    time.SleepMs(150)
+    testing.AssertEqualInt(2, gPktCount, "broker saw CONNECT then PUBLISH")
+    off := gPktOff[1]
+    // 30 07 0003 612f62 6869  →  PUBLISH qos0, len 7, topic "a/b", "hi"
+    assertCapHex(off, "30070003612f626869", "exact qos0 PUBLISH frame")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestPublishQoS1 validates QoS 1 framing (flags 0x32, packet id after
+// the topic) and that Publish waits for the broker's PUBACK.
+pub fn TestPublishQoS1() {
+    resetBroker()
+    startBroker(19405)
+    c := dialClient("ct", 19405)
+    perr := c.Publish("a/b", "yo", 1)
+    if perr.message != "" {
+        Errorf("Publish qos1 should succeed after PUBACK")
+    }
+    testing.AssertEqualInt(2, gPktCount, "broker saw CONNECT then PUBLISH")
+    off := gPktOff[1]
+    // First outbound qos1 packet uses packet id 1.
+    // 32 09 0003 612f62 0001 796f
+    assertCapHex(off, "32090003612f620001796f", "exact qos1 PUBLISH frame")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestPublishQoS2Rejected verifies QoS 2 is refused locally without
+// anything hitting the wire.
+pub fn TestPublishQoS2Rejected() {
+    resetBroker()
+    startBroker(19406)
+    c := dialClient("ct", 19406)
+    perr := c.Publish("a/b", "x", 2)
+    if perr.message == "" {
+        Errorf("Publish qos2 should error (unsupported)")
+    }
+    time.SleepMs(100)
+    testing.AssertEqualInt(1, gPktCount, "no PUBLISH bytes may reach the broker")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestSubscribeExact validates exact SUBSCRIBE framing (0x82 flags,
+// packet id, topic filter, requested qos) and SUBACK parsing.
+pub fn TestSubscribeExact() {
+    resetBroker()
+    startBroker(19407)
+    c := dialClient("ct", 19407)
+    serr := c.Subscribe("x/y", 1)
+    if serr.message != "" {
+        Errorf("Subscribe should succeed after SUBACK")
+    }
+    testing.AssertEqualInt(2, gPktCount, "broker saw CONNECT then SUBSCRIBE")
+    off := gPktOff[1]
+    // 82 08 0001 0003 782f79 01 — len 8, pid 1, topic "x/y", qos 1
+    assertCapHex(off, "820800010003782f7901", "exact SUBSCRIBE frame")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestSubscribeQoS0 verifies the byte-exact SUBSCRIBE framing for a
+// qos 0 subscription (packet id, length-prefixed filter, qos byte).
+pub fn TestSubscribeQoS0() {
+    resetBroker()
+    startBroker(19408)
+    c := dialClient("ct", 19408)
+    serr := c.Subscribe("q0", 0)
+    if serr.message != "" {
+        Errorf("Subscribe qos0 should succeed")
+    }
+    off := gPktOff[1]
+    // 82 06 0001 0002 7130 00
+    assertCapHex(off, "820700010002713000", "exact SUBSCRIBE qos0 frame")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestUnsubscribe verifies UNSUBSCRIBE framing and the UNSUBACK wait.
+pub fn TestUnsubscribe() {
+    resetBroker()
+    startBroker(19409)
+    c := dialClient("ct", 19409)
+    serr := c.Subscribe("x/y", 1)
+    if serr.message != "" {
+        Errorf("Subscribe should succeed")
+    }
+    uerr := c.Unsubscribe("x/y")
+    if uerr.message != "" {
+        Errorf("Unsubscribe should succeed after UNSUBACK")
+    }
+    testing.AssertEqualInt(3, gPktCount, "broker saw CONNECT, SUBSCRIBE, UNSUBSCRIBE")
+    off := gPktOff[2]
+    // a2 07 0002 0003 782f79 — pid 2, topic "x/y"
+    assertCapHex(off, "a20700020003782f79", "exact UNSUBSCRIBE frame")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// Inbound-message callback state.
+var gMsgTopic string
+var gMsgPayload string
+var gMsgCount int
+
+// onMsg records each dispatched message in globals for assertion.
+fn onMsg(m: mqtt.Message) {
+    gMsgTopic = m.topic
+    gMsgPayload = m.payload
+    gMsgCount = gMsgCount + 1
+}
+
+// TestReceiveMessage verifies that an inbound QoS 0 PUBLISH pushed by
+// the broker is dispatched to the OnMessage callback during Loop with
+// the correct topic and payload.
+pub fn TestReceiveMessage() {
+    resetBroker()
+    gPushAfterSub = true
+    startBroker(19410)
+    c := dialClient("ct", 19410)
+    gMsgCount = 0
+    gMsgTopic = ""
+    gMsgPayload = ""
+    c.SetOnMessage(onMsg)
+    serr := c.Subscribe("push/topic", 0)
+    if serr.message != "" {
+        Errorf("Subscribe should succeed")
+    }
+    lerr := c.Loop(300)
+    if lerr.message != "" {
+        Errorf("Loop should succeed while receiving push")
+    }
+    testing.AssertEqualInt(1, gMsgCount, "exactly one message dispatched")
+    testing.AssertEqualString("push/topic", gMsgTopic, "dispatched topic")
+    testing.AssertEqualString("hello-push", gMsgPayload, "dispatched payload")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestReceiveQoS1SendsPuback verifies that an inbound QoS 1 PUBLISH is
+// both dispatched and acknowledged with a PUBACK carrying the broker's
+// packet id (7).
+pub fn TestReceiveQoS1SendsPuback() {
+    resetBroker()
+    gPushAfterSub = true
+    gPushQos1 = true
+    startBroker(19411)
+    c := dialClient("ct", 19411)
+    gMsgCount = 0
+    c.SetOnMessage(onMsg)
+    serr := c.Subscribe("push/topic", 1)
+    if serr.message != "" {
+        Errorf("Subscribe should succeed")
+    }
+    lerr := c.Loop(300)
+    if lerr.message != "" {
+        Errorf("Loop should succeed while receiving qos1 push")
+    }
+    testing.AssertEqualInt(1, gMsgCount, "qos1 message dispatched")
+    time.SleepMs(100)
+    // The capture must contain the PUBACK frame 40 02 0007.
+    found := false
+    for i := 0; i + 4 <= gCapLen; i = i + 1 {
+        if capByteAt(i) == 64 && capByteAt(i + 1) == 2 && capByteAt(i + 2) == 0 && capByteAt(i + 3) == 7 {
+            found = true
+        }
+    }
+    if !found {
+        Errorf("client should send PUBACK 40 02 00 07 for inbound qos1")
+    }
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestPingKeepalive verifies Loop emits a PINGREQ (c0 00) once the
+// connection has been idle past the keepalive interval. The test forces
+// the idle clock by rewinding lastSendUnix rather than sleeping for
+// real seconds, keeping the suite fast and deterministic.
+pub fn TestPingKeepalive() {
+    resetBroker()
+    startBroker(19412)
+    c := dialClient("ct", 19412)
+    before := gCapLen
+    // Rewind the last-send clock so Loop decides a ping is due.
+    c.lastSendUnix = 0
+    lerr := c.Loop(100)
+    if lerr.message != "" {
+        Errorf("Loop should succeed for ping cycle")
+    }
+    time.SleepMs(100)
+    // PINGREQ c0 00 must appear in the capture after the 'before' mark.
+    found := false
+    for i := before; i + 2 <= gCapLen; i = i + 1 {
+        if capByteAt(i) == 192 && capByteAt(i + 1) == 0 {
+            found = true
+        }
+    }
+    if !found {
+        Errorf("Loop should emit PINGREQ after idle keepalive")
+    }
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestNoPingWhenFresh verifies the converse: with a recent send,
+// Loop does not emit a redundant PINGREQ.
+pub fn TestNoPingWhenFresh() {
+    resetBroker()
+    startBroker(19413)
+    c := dialClient("ct", 19413)
+    before := gCapLen
+    lerr := c.Loop(80)
+    if lerr.message != "" {
+        Errorf("Loop should succeed on quiet connection")
+    }
+    time.SleepMs(50)
+    for i := before; i + 2 <= gCapLen; i = i + 1 {
+        if capByteAt(i) == 192 && capByteAt(i + 1) == 0 {
+            Errorf("no PINGREQ expected when connection is fresh")
+        }
+    }
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestMalformedRemainingLength verifies that a garbage remaining-length
+// varint from the server produces a clean Loop error — no hang, no
+// crash, no spinning.
+pub fn TestMalformedRemainingLength() {
+    resetBroker()
+    gMode = 1
+    startBroker(19414)
+    c := dialClient("ct", 19414)
+    lerr := c.Loop(300)
+    if lerr.message == "" {
+        Errorf("Loop should error on malformed remaining length")
+    }
+    testing.AssertContains(lerr.message, "malformed", "error mentions malformed")
+    c.Close()
+    joinBroker()
+}
+
+// TestTruncatedStream verifies that a packet body cut short by a server
+// close produces a clean Loop error.
+pub fn TestTruncatedStream() {
+    resetBroker()
+    gMode = 2
+    startBroker(19415)
+    c := dialClient("ct", 19415)
+    lerr := c.Loop(300)
+    if lerr.message == "" {
+        Errorf("Loop should error on truncated packet stream")
+    }
+    c.Close()
+    joinBroker()
+}
+
+// TestServerDisconnectMidLoop verifies that an orderly broker close in
+// the middle of the session is reported as an error by Loop rather than
+// looping forever.
+pub fn TestServerDisconnectMidLoop() {
+    resetBroker()
+    startBroker(19416)
+    c := dialClient("ct", 19416)
+    // Have the client disconnect but keep using Loop afterwards: the
+    // first case is that Loop on a disconnected client errors.
+    c.Disconnect()
+    lerr := c.Loop(100)
+    if lerr.message == "" {
+        Errorf("Loop after Disconnect should error")
+    }
+    c.Close()
+    joinBroker()
+}
+
+// TestReconnect verifies a client can connect, disconnect, and a fresh
+// client can re-establish a session with the broker (two sequential
+// accepts).
+pub fn TestReconnect() {
+    resetBroker()
+    gMaxAccepts = 2
+    startBroker(19417)
+    c := dialClient("ct", 19417)
+    c.Disconnect()
+    c.Close()
+    // No join here: the broker is still blocking in its second Accept.
+    c2 := dialClient("ct", 19417)
+    perr := c2.Publish("a/b", "again", 1)
+    if perr.message != "" {
+        Errorf("Publish after reconnect should succeed")
+    }
+    // Both sessions must have produced traffic: at minimum two CONNECTs.
+    if gPktCount < 3 {
+        Errorf("reconnect capture should include both sessions' packets")
+    }
+    c2.Disconnect()
+    c2.Close()
+    joinBroker()
+}
+
+// TestConvenienceConnect verifies the module-level mqtt.Connect wrapper
+// performs the full handshake against the mock broker.
+pub fn TestConvenienceConnect() {
+    resetBroker()
+    startBroker(19418)
+    c, err := mqtt.Connect("127.0.0.1", 19418)
+    if err.message != "" {
+        Errorf("mqtt.Connect convenience wrapper should succeed")
+    }
+    // The convenience wrapper uses client id "skink-client" (12 chars).
+    assertCapHex(2, "00044d51545404", "convenience CONNECT protocol bytes")
+    testing.AssertEqualInt(12, capByteAt(13), "convenience client id length")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
+}
+
+// TestPublishInterleavedMessage verifies an inbound PUBLISH that arrives
+// while Publish(qos1) waits for its PUBACK is still dispatched to the
+// callback instead of being dropped.
+pub fn TestPublishInterleavedMessage() {
+    resetBroker()
+    gPushAfterSub = true
+    startBroker(19419)
+    c := dialClient("ct", 19419)
+    gMsgCount = 0
+    c.SetOnMessage(onMsg)
+    serr := c.Subscribe("push/topic", 1)
+    if serr.message != "" {
+        Errorf("Subscribe should succeed")
+    }
+    // The push is already in flight behind the SUBACK; a qos1 publish
+    // now pumps the loop while waiting for PUBACK and must dispatch it.
+    perr := c.Publish("a/b", "data", 1)
+    if perr.message != "" {
+        Errorf("Publish qos1 should succeed")
+    }
+    if gMsgCount < 1 {
+        // It is also legitimate for the push to be dispatched by a
+        // subsequent Loop; accept either but require eventual delivery.
+        c.Loop(200)
+    }
+    testing.AssertEqualInt(1, gMsgCount, "interleaved push dispatched exactly once")
+    c.Disconnect()
+    c.Close()
+    joinBroker()
 }

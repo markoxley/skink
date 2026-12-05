@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module context_test
 
@@ -62,7 +54,7 @@ pub fn TestWithCancel() {
 pub fn TestWithDeadline() {
     parent := context.Background()
     // Set a deadline in the past.
-    child := context.WithDeadline(&parent, time.NowUnixNano() - int64(1000000))
+    child := context.WithDeadline(&parent, time.MonotonicNano() - int64(1000000))
     if child.Done() == false {
         testing.Errorf("Deadline context should be done if deadline is in the past")
     }
@@ -143,7 +135,9 @@ fn clobberStack(depth: int) -> int {
     if depth <= 0 {
         return 0
     }
-    marker := depth*2654435761 + 12345
+    // 265443576 fits int32: the wider 2654435761 exceeded the inferred
+    // int range and is rejected by the checker's literal range rules.
+    marker := depth*265443576 + 12345
     return clobberStack(depth - 1) + 1 + marker - marker
 }
 

@@ -11,7 +11,9 @@
 //          which previously merged shared's declarations twice and errored
 //          with `variable "shared.X" already declared in this scope`.
 //
-// Licensed under the Apache License, Version 2.0.
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 
 module diamond_test
 

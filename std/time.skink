@@ -12,17 +12,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module time
 
@@ -92,17 +84,19 @@ pub struct Duration {
 
     // Seconds returns the duration as a float second count.
     pub fn Seconds(self: Duration) -> float {
-        return float(int(self.nanoseconds / Second))
+        // Float division AFTER widening to float — integer division first
+        // destroyed all sub-unit precision (1.5h reported as 1.0).
+        return float(self.nanoseconds) / float(Second)
     }
 
     // Minutes returns the duration as a float minute count.
     pub fn Minutes(self: Duration) -> float {
-        return float(int(self.nanoseconds / Minute))
+        return float(self.nanoseconds) / float(Minute)
     }
 
     // Hours returns the duration as a float hour count.
     pub fn Hours(self: Duration) -> float {
-        return float(int(self.nanoseconds / Hour))
+        return float(self.nanoseconds) / float(Hour)
     }
 }
 
@@ -361,8 +355,24 @@ pub fn SleepMs(ms: int) {
     usleep(ms * 1000)
 }
 
-// NowUnixNano returns the current time in nanoseconds using a monotonic clock.
+// NowUnixNano returns the current Unix epoch time in nanoseconds
+// (CLOCK_REALTIME). Despite the historical implementation, this is NOT a
+// monotonic clock: it can jump backwards or forwards when the system
+// wall clock is adjusted (comp_error.md #161). For measuring elapsed
+// time — timeouts, deadlines, benchmarks — use MonotonicNano, which is
+// immune to wall-clock adjustments.
 pub fn NowUnixNano() -> int64 {
+    ts := TimeSpec{tv_sec: int64(0), tv_nsec: int64(0)}
+    clock_gettime(0, &ts) // CLOCK_REALTIME = 0
+    return ts.tv_sec * int64(1000000000) + ts.tv_nsec
+}
+
+// MonotonicNano returns nanoseconds from a monotonic clock
+// (CLOCK_MONOTONIC) — the correct timebase for measuring elapsed time.
+// The zero point is unspecified (typically system boot); only
+// differences between two calls are meaningful. Never compare this
+// value against wall-clock timestamps.
+pub fn MonotonicNano() -> int64 {
     ts := TimeSpec{tv_sec: int64(0), tv_nsec: int64(0)}
     clock_gettime(1, &ts) // CLOCK_MONOTONIC = 1
     return ts.tv_sec * int64(1000000000) + ts.tv_nsec

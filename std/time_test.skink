@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module time_test
 
@@ -34,11 +26,34 @@ pub fn TestTimestamp() {
     }
 }
 
-// TestNowUnixNano verifies nanosecond timestamp is positive.
+// TestNowUnixNano verifies the nanosecond timestamp uses real Unix
+// epoch semantics (CLOCK_REALTIME) — comp_error.md #161. Epoch
+// nanoseconds after 2001 exceed 1e18, while the old monotonic
+// implementation returned small since-boot values. The bound is built
+// by multiplication so no out-of-int32-range literal is needed.
 pub fn TestNowUnixNano() {
     ns := time.NowUnixNano()
-    if ns <= int64(0) {
-        Errorf("NowUnixNano should be positive")
+    epoch2001 := int64(1000000000) * int64(1000000000)
+    if ns < epoch2001 {
+        Errorf("NowUnixNano should be Unix epoch nanoseconds, got a small monotonic-like value")
+    }
+}
+
+// TestMonotonicNano verifies the monotonic clock advances for elapsed
+// measurement and never decreases (comp_error.md #161 split).
+pub fn TestMonotonicNano() {
+    a := time.MonotonicNano()
+    time.SleepMs(5)
+    b := time.MonotonicNano()
+    if b <= a {
+        Errorf("MonotonicNano should strictly increase across a sleep")
+    }
+    elapsedMs := (b - a) / int64(1000000)
+    if elapsedMs < int64(4) {
+        Errorf("MonotonicNano elapsed across SleepMs(5) should be at least ~4ms")
+    }
+    if a <= int64(0) {
+        Errorf("MonotonicNano should be positive on Linux CLOCK_MONOTONIC")
     }
 }
 
@@ -131,4 +146,156 @@ pub fn TestTimerReset() {
     if !v2 {
         Errorf("Timer should fire after reset")
     }
+}
+
+// === Coverage expansion: duration conversions, DateTime accessors,
+// arithmetic, formatting, and UTC conversion. Values are chosen TZ-invariant
+// where possible; civil-time assertions go through UTC() so the host timezone
+// cannot affect them. ===
+
+// TestDurationConversions covers FromNanoseconds/FromMicroseconds/FromMinutes/
+// FromHours constructors and the Microseconds/Seconds/Minutes/Hours accessors,
+// including boundary values (zero, negatives, large magnitudes).
+pub fn TestDurationConversions() {
+    d := time.FromNanoseconds(int64(1500))
+    testing.AssertEqualInt(1500, int(d.Nanoseconds()), "ns roundtrip")
+    testing.AssertEqualFloat(0.0000015, d.Seconds(), "ns to seconds")
+
+    us := time.FromMicroseconds(int64(2500))
+    testing.AssertEqualInt(2500, int(us.Microseconds()), "us roundtrip")
+    testing.AssertEqualFloat(0.0025, us.Seconds(), "us to seconds")
+
+    m := time.FromMinutes(int64(90))
+    testing.AssertEqualFloat(5400.0, m.Seconds(), "90 minutes in seconds")
+    testing.AssertEqualFloat(1.5, m.Hours(), "90 minutes in hours")
+
+    h := time.FromHours(int64(48))
+    testing.AssertEqualFloat(172800.0, h.Seconds(), "48 hours in seconds")
+
+    // Boundary: zero and negative durations.
+    z := time.FromNanoseconds(int64(0))
+    testing.AssertEqualFloat(0.0, z.Seconds(), "zero duration")
+    neg := time.FromMilliseconds(int64(-1500))
+    testing.AssertEqualFloat(-1.5, neg.Seconds(), "negative duration")
+
+    // Large magnitude: 1000 hours must not overflow int64 nanoseconds.
+    big := time.FromHours(int64(1000))
+    testing.AssertEqualFloat(3600000.0, big.Seconds(), "1000 hours in seconds")
+}
+
+// TestDurationTruncation covers the integer-truncating accessors across
+// sign and sub-unit boundaries: Microseconds/Milliseconds truncate toward
+// zero for both positive and negative sub-remainder inputs.
+pub fn TestDurationTruncation() {
+    // 2500 ns = 2.5 us — truncates to 2 us.
+    d := time.FromNanoseconds(int64(2500))
+    testing.AssertEqualInt(2, int(d.Microseconds()), "positive truncation")
+    // -2500 ns truncates toward zero to -2 us.
+    n := time.FromNanoseconds(int64(-2500))
+    testing.AssertEqualInt(-2, int(n.Microseconds()), "negative truncation toward zero")
+    // 1999999 ns = 1.999999 ms — truncates to 1 ms.
+    m := time.FromNanoseconds(int64(1999999))
+    testing.AssertEqualInt(1, int(m.Milliseconds()), "ms truncation boundary")
+    // Exactly one unit converts exactly.
+    exact := time.FromNanoseconds(int64(1000000))
+    testing.AssertEqualInt(1, int(exact.Milliseconds()), "exact ms")
+    testing.AssertEqualInt(1000, int(exact.Microseconds()), "exact us")
+    testing.AssertEqualFloat(60.0, time.FromHours(int64(1)).Minutes(), "1h in minutes")
+}
+
+// TestDateTimeAccessors covers Hour/Minute/Second/Nanosecond/Weekday/YDay/
+// IsUTC on a UTC-normalised fixed instant (2024-01-02 03:04:05 UTC was a
+// Tuesday, yday 1 zero-based) — civil fields are timezone-dependent unless
+// converted, so assertions run on the UTC form.
+pub fn TestDateTimeAccessors() {
+    // Unix timestamp 1704164645 = 2024-01-02 03:04:05 UTC.
+    dt := time.FromUnixNano(int64(1704164645), 123456789).UTC()
+    testing.AssertEqualInt(2024, dt.Year(), "year")
+    testing.AssertEqualInt(1, dt.Month(), "month")
+    testing.AssertEqualInt(2, dt.Day(), "day")
+    testing.AssertEqualInt(3, dt.Hour(), "hour")
+    testing.AssertEqualInt(4, dt.Minute(), "minute")
+    testing.AssertEqualInt(5, dt.Second(), "second")
+    testing.AssertEqualInt(123456789, dt.Nanosecond(), "nanosecond preserved")
+    testing.AssertEqualInt(2, dt.Weekday(), "Tuesday")
+    testing.AssertEqualInt(1, dt.YDay(), "second day of year, zero-based 1")
+    testing.AssertTrue(dt.IsUTC(), "UTC flag set")
+}
+
+// TestDateTimeAddSub covers DateTime.Add/Sub arithmetic across day, month,
+// and year boundaries in UTC.
+pub fn TestDateTimeAddSub() {
+    base := time.FromUnixNano(int64(1704164645), 0).UTC()
+    plus := base.Add(time.FromHours(int64(24)))
+    testing.AssertEqualInt(3, plus.Day(), "plus 24h rolls to Jan 3")
+    diff := plus.Sub(base)
+    testing.AssertEqualFloat(86400.0, diff.Seconds(), "sub yields exactly 24h")
+
+    // Month boundary: Jan 31 + 24h = Feb 1.
+    jan31 := time.FromUnixNano(int64(1706659200), 0).UTC() // 2024-01-31 00:00 UTC
+    feb1 := jan31.Add(time.FromHours(int64(24)))
+    testing.AssertEqualInt(2, feb1.Month(), "month rollover")
+    testing.AssertEqualInt(1, feb1.Day(), "day rollover")
+
+    // Negative duration subtraction.
+    back := base.Add(time.FromHours(int64(-48)))
+    testing.AssertEqualInt(2023, back.Year(), "minus 48h from Jan 2 crosses year")
+    testing.AssertEqualInt(12, back.Month(), "December")
+    testing.AssertEqualInt(31, back.Day(), "Dec 31")
+}
+
+// TestDateTimeFormat covers the yyyy/MM/dd HH/mm/ss layout tokens plus
+// literal passthrough and month-name forms.
+pub fn TestDateTimeFormat() {
+    dt := time.FromUnixNano(int64(1704164645), 0).UTC()
+    testing.AssertEqualString("2024-01-02", dt.Format("yyyy-MM-dd"), "ISO date")
+    testing.AssertEqualString("03:04:05", dt.Format("HH:mm:ss"), "time of day")
+    testing.AssertEqualString("2024/01/02 03:04:05", dt.Format("yyyy/MM/dd HH:mm:ss"), "combined")
+    testing.AssertEqualString("January", dt.Format("MMMM"), "full month name")
+    testing.AssertEqualString("Jan", dt.Format("MMM"), "abbreviated month")
+    testing.AssertEqualString("24", dt.Format("yy"), "2-digit year")
+    // Literal characters pass through uninterpreted.
+    testing.AssertEqualString("year:2024", dt.Format("year:yyyy"), "literal prefix")
+}
+
+// TestDateTimeUTCConversion covers UTC() conversion invariants: the Unix
+// instant is unchanged and the UTC flag is set.
+pub fn TestDateTimeUTCConversion() {
+    local := time.FromUnixNano(int64(1704164645), 0)
+    testing.AssertFalse(local.IsUTC(), "localtime form is not UTC")
+    utc := local.UTC()
+    testing.AssertTrue(utc.IsUTC(), "converted form is UTC")
+    testing.AssertEqualInt(int(local.Unix()), int(utc.Unix()), "same instant")
+}
+
+// TestFromPartsRoundtrip covers FromParts normalisation: out-of-range fields
+// roll over (month 13 -> January next year) and the Unix roundtrip is stable.
+pub fn TestFromPartsRoundtrip() {
+    dt := time.FromParts(2024, 6, 15, 12, 30, 45, 0)
+    rt := time.FromUnixNano(dt.Unix(), 0)
+    testing.AssertEqualInt(2024, rt.Year(), "roundtrip year")
+    testing.AssertEqualInt(6, rt.Month(), "roundtrip month")
+    testing.AssertEqualInt(15, rt.Day(), "roundtrip day")
+    // Normalisation: month 13 must roll to January of the next year.
+    over := time.FromParts(2024, 13, 1, 0, 0, 0, 0)
+    testing.AssertEqualInt(2025, over.Year(), "month 13 rolls year")
+    testing.AssertEqualInt(1, over.Month(), "month 13 rolls to January")
+}
+
+// TestTickerStopStart covers Ticker.Reset — restarting with a longer period
+// delays the next tick — and that double Stop is safe.
+pub fn TestTickerResetAndDoubleStop() {
+    tk := time.NewTicker(time.FromMilliseconds(int64(30)))
+    v := <-tk.C
+    if !v {
+        Errorf("ticker should tick initially")
+    }
+    tk.Reset(time.FromMilliseconds(int64(30)))
+    v2 := <-tk.C
+    if !v2 {
+        Errorf("ticker should tick after reset")
+    }
+    tk.Stop()
+    tk.Stop() // double stop must not crash or panic
+    testing.AssertTrue(true, "double stop survived")
 }

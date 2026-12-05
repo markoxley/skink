@@ -1,5 +1,6 @@
 // expect: mismatch
 module main
+// main exercises the rejected construct (expect: mismatch).
 fn main() -> int {
     x := 5
     x = "hello"

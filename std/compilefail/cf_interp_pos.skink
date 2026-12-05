@@ -1,6 +1,7 @@
-// expect: 6:19: undefined variable: badInterpVar
+// expect: 7:19: undefined variable: badInterpVar
 module main
 
+// main exercises the rejected construct (expect: 7:19: undefined variable: badInterpVar).
 fn main() {
     ok := 1
     s := "prefix {badInterpVar} {ok}"

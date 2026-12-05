@@ -43,10 +43,12 @@ var clickCount = 0
 var logSeq     = 0
 var workerStop = make(chan<int>, 1)
 
+// onClick increments the shared click counter.
 fn onClick() {
     clickCount = clickCount + 1
 }
 
+// clicksText renders the current click count for the bound label.
 fn clicksText() -> string {
     return "Clicks so far: " + strconv.Itoa(clickCount)
 }
@@ -80,9 +82,11 @@ fn widgetOf(w: ui.Widget) -> ui.Widget {
 // taskRows feeds the function-model table.
 var tasks [][]string
 
+// taskCount reports the number of task rows for the function-model table.
 fn taskCount() -> int {
     return len(tasks)
 }
+// taskCell returns the task table cell text at row r, column c.
 fn taskCell(r: int, c: int) -> string {
     return tasks[r][c]
 }
@@ -168,6 +172,7 @@ fn livePage() -> []ui.Widget {
     return page
 }
 
+// main builds the control-gallery window, wires the tabs and menu, and runs the event loop.
 fn main() -> int {
     win := ui.NewWindow("Skink UI Controls", 720, 780, ui.WIN_RESIZABLE)
     if !win.IsValid() {

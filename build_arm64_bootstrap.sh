@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # Copyright 2026 Mark Oxley. All rights reserved.
 #
-# Cross-build an aarch64 (arm64) bootstrap compiler for Skink WITHOUT
-# touching the existing x86-64 bootstrap-home/ tree.
+# Cross-build an aarch64 (arm64) bootstrap compiler for Skink.
 #
 # The Skink compiler emits target-agnostic LLVM IR text. We use the
-# existing x86-64 `./skink` (or bootstrap-home/skink) to emit that IR,
+# existing x86-64 `./skink` (or pinned ./stage0/skink) to emit that IR,
 # then cross-link it with an aarch64-targeting clang + arm64 sysroot to
 # produce a native arm64 bootstrap binary.
 #
-# The result is placed in ./bootstrap-home-arm64/ which mirrors the
-# bootstrap-home/ layout (skink binary + std/ + runtime/) and can be
-# copied directly to a Raspberry Pi 400 (or any aarch64 Linux box) and
-# used as SKINK_HOME for `make`.
+# The result is placed in ./bootstrap-home-arm64/skink. It is a stage-0
+# binary only: the canonical std/ tree in the repository remains the
+# SKINK_HOME used when rebuilding on the arm64 host.
 #
 # Usage:
 #   ./build_arm64_bootstrap.sh [--sysroot /path/to/arm64/sysroot]
@@ -113,8 +111,8 @@ fi
 SKINK_BIN=""
 if [[ -x "$repo_root/skink" ]]; then
     SKINK_BIN="$repo_root/skink"
-elif [[ -x "$repo_root/bootstrap-home/skink" ]]; then
-    SKINK_BIN="$repo_root/bootstrap-home/skink"
+elif [[ -x "$repo_root/stage0/skink" ]]; then
+    SKINK_BIN="$repo_root/stage0/skink"
 else
     echo "ERROR: no x86 skink binary found to emit IR." >&2
     echo "       Run 'make' first to build ./skink." >&2
@@ -126,7 +124,7 @@ echo "==> Using x86 skink for IR emission: $SKINK_BIN"
 
 IR_FILE="$repo_root/skink_arm64.ll"
 echo "==> Emitting LLVM IR from skink.skink (target-agnostic)..."
-SKINK_HOME="$repo_root/bootstrap-home" "$SKINK_BIN" -emit-ll skink.skink > "$IR_FILE"
+SKINK_HOME="$repo_root/std" "$SKINK_BIN" -emit-ll skink.skink > "$IR_FILE"
 
 if [[ ! -s "$IR_FILE" ]]; then
     echo "ERROR: IR emission produced an empty file." >&2
@@ -140,7 +138,7 @@ ARM_BIN="$repo_root/$ARM_DIR/skink"
 mkdir -p "$repo_root/$ARM_DIR"
 
 # Assemble the runtime source list (same set skink.skink links).
-RT_DIR="$repo_root/bootstrap-home/runtime"
+RT_DIR="$repo_root/std/runtime"
 RT_SOURCES=(
     "$RT_DIR/rc_rt.c"
     "$RT_DIR/fs_rt.c"
@@ -155,8 +153,8 @@ RT_SOURCES=(
     "$RT_DIR/panic_rt.c"
     "$RT_DIR/net_rt.c"
     "$RT_DIR/llm_rt.c"
-    "$RT_DIR/mqtt_rt.c"
     "$RT_DIR/tls_rt.c"
+    "$RT_DIR/sys_rt.c"
     "$RT_DIR/template_bridge.ll"
 )
 
@@ -181,40 +179,20 @@ fi
 echo "==> Verifying architecture..."
 file "$ARM_BIN"
 
-# --- Mirror std/ and runtime/ into the arm64 bootstrap home ------------------
-
-echo "==> Populating $ARM_DIR/std and $ARM_DIR/runtime..."
-mkdir -p "$repo_root/$ARM_DIR/std" "$repo_root/$ARM_DIR/runtime"
-
-# Copy the standard library sources (these are target-agnostic .skink files).
-cp -fL "$repo_root"/bootstrap-home/std/*.skink "$repo_root/$ARM_DIR/std/"
-# Copy subdirectories (e.g. std/web/).
-find "$repo_root/bootstrap-home/std" -mindepth 1 -type d -print0 | while IFS= read -r -d '' d; do
-    rel="${d#$repo_root/bootstrap-home/}"
-    mkdir -p "$repo_root/$ARM_DIR/$rel"
-    cp -fL "$d"/*.skink "$repo_root/$ARM_DIR/$rel/" 2>/dev/null || true
-done
-
-# Copy the runtime C/LL sources (needed when the arm64 skink links programs).
-cp -fL "$repo_root"/bootstrap-home/runtime/* "$repo_root/$ARM_DIR/runtime/"
-
-# Copy the version module if present.
-[[ -f "$repo_root/version.skink" ]] && cp -fL "$repo_root/version.skink" "$repo_root/$ARM_DIR/"
-
 # --- Done -------------------------------------------------------------------
 
 echo
-echo "==> arm64 bootstrap home ready: $repo_root/$ARM_DIR"
+echo "==> arm64 stage-0 binary ready: $ARM_BIN"
 echo
 echo "Next steps:"
-echo "  1. Copy the entire repo (or just $ARM_DIR/ + skink.skink) to the Pi:"
-echo "       rsync -avz --exclude bootstrap-home --exclude '.git' \\"
+echo "  1. Copy the repository (including std/ and $ARM_DIR/) to the Pi:"
+echo "       rsync -avz --exclude '.git' \\"
 echo "         $repo_root/ pi@<pi-host>:~/skink/"
 echo "  2. On the Pi, install native deps:"
 echo "       sudo apt update && sudo apt install clang make libssl-dev zlib1g-dev libsqlite3-dev"
 echo "  3. On the Pi, build with the arm64 bootstrap as stage 0:"
 echo "       cd ~/skink"
-echo "       make STAGE0=./$ARM_DIR/skink BOOTSTRAP_HOME=./$ARM_DIR"
-echo "     (or set SKINK_HOME and invoke the binary directly)"
+echo "       make STAGE0=./$ARM_DIR/skink"
+echo "     (or set SKINK_HOME=~/skink/std and invoke the binary directly)"
 echo
-echo "The x86-64 bootstrap-home/ and ./skink are untouched."
+echo "The x86-64 ./skink and pinned ./stage0/skink are untouched."

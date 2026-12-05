@@ -1,10 +1,20 @@
 {
-    // bootstrap-home/ is a byte-for-byte mirror of std/ used only for the
-    // stage-0 bootstrap build. Excluding it from search prevents the Skink
-    // test explorer (which discovers **/*_test.skink) from listing every
-    // test suite twice and from compiling the mirrored copies.
+    // std/ is the single canonical source/runtime tree. Generated coverage
+    // and cross-build output are excluded from search noise.
     "search.exclude": {
-        "**/bootstrap-home/**": true
+        "**/coverage/**": true,
+        "**/bootstrap-home-arm64/**": true,
+        "**/stage0/**": true
     },
-    "makefile.configureOnOpen": false
+    "makefile.configureOnOpen": false,
+    // Pin the Skink extension to THIS REPO's freshly built compiler and
+    // canonical stdlib. Without this the extension's fallback search finds
+    // the ancient system-wide install at /usr/local/bin/skink (Sep 25) while
+    // SKINK_HOME resolves to ~/.local/skink/std — an old compiler against a
+    // new stdlib, which produces dozens of spurious compile errors in the
+    // IDE test runner. The repo binary is rebuilt by `make`; after rebuilding,
+    // the IDE toolchain is automatically current.
+    "skink.compilerPath": "/home/mark/Projects/skink-lang/skink/skink",
+    "skink.skinkHome": "/home/mark/Projects/skink-lang/skink/std",
+    "skink.lspPath": "/home/mark/.local/skink/bin/skink-lsp"
 }

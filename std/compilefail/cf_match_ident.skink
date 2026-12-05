@@ -1,5 +1,6 @@
 // expect: cannot use 'match' as an identifier
 module main
+// main exercises the rejected construct (expect: cannot use 'match' as an identifier).
 fn main() -> int {
     match := true
     return 0

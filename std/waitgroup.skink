@@ -10,17 +10,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 module waitgroup
 
 // C runtime extern declarations for mutex and condition variable operations.
@@ -63,6 +55,7 @@ fn ensureMu(self: *WaitGroup) -> int64 {
     return self.muHandle
 }
 
+// ensureCond lazily allocates the WaitGroup's condition variable handle and returns it.
 fn ensureCond(self: *WaitGroup) -> int64 {
     self.condHandle = Skink_cond_ensure(&self.condHandle)
     return self.condHandle

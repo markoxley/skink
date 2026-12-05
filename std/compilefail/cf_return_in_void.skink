@@ -1,8 +1,10 @@
 // expect: return
 module main
+// f is a helper for this compile-fail test (expect: return).
 fn f() {
     return 5
 }
+// main exercises the rejected construct (expect: return).
 fn main() -> int {
     f()
     return 0

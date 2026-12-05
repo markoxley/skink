@@ -1,5 +1,6 @@
 // expect: cannot send
 module main
+// main exercises the rejected construct (expect: cannot send).
 fn main() -> int {
     ch := make(chan<int>)
     ch <- "not an int"

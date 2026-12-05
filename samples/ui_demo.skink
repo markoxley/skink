@@ -23,10 +23,12 @@ var clicks = 0
 var logLines [][]string
 var workerRows [][]string
 
+// onOk increments the shared click counter.
 fn onOk() {
     clicks = clicks + 1
 }
 
+// clicksText renders the current click count for the bound label.
 fn clicksText() -> string {
     return "Clicks: " + strconv.Itoa(clicks)
 }
@@ -35,10 +37,12 @@ fn clicksText() -> string {
 fn tableCount() -> int {
     return len(workerRows)
 }
+// tableCell returns the worker-table cell text at the given row and column.
 fn tableCell(row: int, col: int) -> string {
     return workerRows[row][col]
 }
 
+// main builds the demo window, binds observables to widgets, and runs the UI event loop.
 fn main() -> int {
     win := ui.NewWindow("Skink UI Demo", 860, 720, ui.WIN_RESIZABLE)
     if !win.IsValid() {

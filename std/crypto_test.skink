@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module crypto_test
 
@@ -28,6 +20,7 @@ import "std/str"
 import "std/libc"
 
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
 import "testing"
 
 // TestHexEncode verifies that HexEncode produces correct hex strings.
@@ -120,4 +113,138 @@ pub fn TestHmacSha256BytesBinary() {
     testing.AssertTrue(str.Len(full) > 0, "HMAC-SHA256 output non-empty")
     libc.free(k)
     libc.free(m)
+}
+
+// --- Password hashing (PBKDF2-HMAC-SHA256), RandomBytes, SecureCompare ---
+
+// TestHashPasswordRoundTrip verifies that HashPassword output verifies
+// against the correct password, rejects a wrong password, and has the
+// documented `pbkdf2$sha256$<iters>$<b64-salt>$<b64-hash>` format.
+pub fn TestHashPasswordRoundTrip() {
+    h := crypto.HashPassword("correct horse battery staple")
+    testing.AssertTrue(str.Len(h) > 0, "HashPassword must return a non-empty encoding")
+    testing.AssertTrue(str.StartsWith(h, "pbkdf2$sha256$"), "encoding must start with pbkdf2$sha256$")
+    parts := str.Split(h, "$")
+    testing.AssertEqualInt(5, len(parts), "encoding must have exactly 5 $-separated fields")
+    testing.AssertEqualString("600000", parts[2], "default iteration count must be 600000 (OWASP 2023)")
+    testing.AssertEqualInt(44, str.Len(parts[3]), "base64 salt field must be 44 chars (32 bytes)")
+    testing.AssertEqualInt(44, str.Len(parts[4]), "base64 hash field must be 44 chars (32 bytes)")
+    testing.AssertTrue(crypto.VerifyPassword("correct horse battery staple", h), "correct password must verify")
+    testing.AssertFalse(crypto.VerifyPassword("correct horse battery staplX", h), "wrong password must not verify")
+}
+
+// TestHashPasswordEdgeCases verifies empty, very long (10KB), and unicode
+// passwords all round-trip through hash/verify.
+pub fn TestHashPasswordEdgeCases() {
+    hEmpty := crypto.HashPassword("")
+    testing.AssertTrue(crypto.VerifyPassword("", hEmpty), "empty password must round-trip")
+    hLong := crypto.HashPassword(str.Repeat("x", 10240))
+    testing.AssertTrue(crypto.VerifyPassword(str.Repeat("x", 10240), hLong), "10KB password must round-trip")
+    hUni := crypto.HashPassword("pässwörd🔐")
+    testing.AssertTrue(crypto.VerifyPassword("pässwörd🔐", hUni), "unicode password must round-trip")
+}
+
+// TestHashPasswordUniqueSalts verifies two hashes of the same password
+// differ (fresh random salt per call) yet both verify.
+pub fn TestHashPasswordUniqueSalts() {
+    h1 := crypto.HashPassword("same password")
+    h2 := crypto.HashPassword("same password")
+    testing.AssertTrue(!str.Equal(h1, h2), "two hashes of the same password must differ (random salts)")
+    testing.AssertTrue(crypto.VerifyPassword("same password", h1), "first hash must verify")
+    testing.AssertTrue(crypto.VerifyPassword("same password", h2), "second hash must verify")
+}
+
+// TestVerifyPasswordMalformed verifies every malformed encoded input is
+// rejected with false and never crashes. All inputs here are rejected
+// before (or with a single iteration of) PBKDF2, so this test is fast.
+pub fn TestVerifyPasswordMalformed() {
+    // 44-char valid base64 of 32 zero bytes, used to build syntactically
+    // plausible encodings.
+    z64 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    // A valid-format encoding with iteration count 1 — exercises the full
+    // recompute path cheaply and must return false (wrong key material).
+    fast := str.Concat("pbkdf2$sha256$1$", z64)
+    fast = str.Concat(fast, "$")
+    fast = str.Concat(fast, z64)
+    testing.AssertFalse(crypto.VerifyPassword("pw", fast), "valid-format wrong hash must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", ""), "empty encoding must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", "pbkdf2"), "truncated encoding must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", "pbkdf2$sha256$1"), "missing fields must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat(fast, "$extra")), "extra field must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("bcrypt$sha256$1$", str.Concat(z64, str.Concat("$", z64)))), "wrong prefix must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha512$1$", str.Concat(z64, str.Concat("$", z64)))), "wrong algorithm must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$abc$", str.Concat(z64, str.Concat("$", z64)))), "non-numeric iterations must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$-1$", str.Concat(z64, str.Concat("$", z64)))), "negative iterations must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$0$", str.Concat(z64, str.Concat("$", z64)))), "zero iterations must be false")
+    // Enormous iteration counts must be rejected BEFORE recomputing —
+    // if this test suite finishes quickly, the DoS cap works.
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$99999999$", str.Concat(z64, str.Concat("$", z64)))), "iterations above the 10M cap must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$2147483647$", str.Concat(z64, str.Concat("$", z64)))), "INT_MAX iterations must be false")
+    // Corrupted base64 in salt and hash fields ('!' is not in the alphabet).
+    bad64 := "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$1$", str.Concat(bad64, str.Concat("$", z64)))), "corrupted base64 salt must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$1$", str.Concat(z64, str.Concat("$", bad64)))), "corrupted base64 hash must be false")
+    // Wrong-length fields (43 chars instead of 44).
+    short64 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$1$", str.Concat(short64, str.Concat("$", z64)))), "short salt field must be false")
+    testing.AssertFalse(crypto.VerifyPassword("pw", str.Concat("pbkdf2$sha256$1$", str.Concat(z64, str.Concat("$", short64)))), "short hash field must be false")
+}
+
+// TestVerifyPasswordTampered verifies that flipping a single character in
+// the hash field of a genuine HashPassword encoding fails verification.
+pub fn TestVerifyPasswordTampered() {
+    h := crypto.HashPassword("tamper target")
+    parts := str.Split(h, "$")
+    // Flip the first character of the hash field.
+    first := str.Substr(parts[4], 0, 1)
+    replacement := "A"
+    if str.Equal(first, "A") {
+        replacement = "B"
+    }
+    tamperedHash := str.Concat(replacement, str.Substr(parts[4], 1, str.Len(parts[4]) - 1))
+    tampered := str.Join([]string{parts[0], parts[1], parts[2], parts[3], tamperedHash}, "$")
+    testing.AssertFalse(crypto.VerifyPassword("tamper target", tampered), "tampered hash field must not verify")
+}
+
+// TestRandomBytes verifies correct length (via the NUL terminator written
+// one past the end), non-zero content, and that two calls differ.
+pub fn TestRandomBytes() {
+    r := crypto.RandomBytes(32)
+    // The implementation NUL-terminates at index n; if byte 32 is not
+    // NUL the length contract is broken.
+    testing.AssertEqualInt(0, Skink_mem_byte(r, int64(32)), "RandomBytes(32) must NUL-terminate at index 32")
+    allZero := true
+    i := 0
+    for i < 32 {
+        if Skink_mem_byte(r, int64(i)) != 0 {
+            allZero = false
+        }
+        i = i + 1
+    }
+    testing.AssertFalse(allZero, "random bytes must not be all zero")
+    r2 := crypto.RandomBytes(32)
+    same := true
+    i = 0
+    for i < 32 {
+        if Skink_mem_byte(r, int64(i)) != Skink_mem_byte(r2, int64(i)) {
+            same = false
+        }
+        i = i + 1
+    }
+    testing.AssertFalse(same, "two RandomBytes calls must differ (overwhelmingly probable)")
+    testing.AssertTrue(str.Equal(crypto.RandomBytes(0), ""), "RandomBytes(0) must be empty")
+    testing.AssertTrue(str.Equal(crypto.RandomBytes(-5), ""), "RandomBytes(-5) must be empty")
+    libc.free(r)
+    libc.free(r2)
+}
+
+// TestSecureCompare verifies constant-time equality semantics: equal
+// strings compare true, differing content or length compares false.
+pub fn TestSecureCompare() {
+    testing.AssertTrue(crypto.SecureCompare("abc", "abc"), "equal strings must compare true")
+    testing.AssertTrue(crypto.SecureCompare("", ""), "empty strings must compare true")
+    testing.AssertFalse(crypto.SecureCompare("abc", "abd"), "different strings must compare false")
+    testing.AssertFalse(crypto.SecureCompare("abc", "abcd"), "different lengths must compare false")
+    testing.AssertFalse(crypto.SecureCompare("abcd", "abc"), "different lengths (reversed) must compare false")
+    testing.AssertFalse(crypto.SecureCompare("", "a"), "empty vs non-empty must compare false")
 }

@@ -356,5 +356,34 @@ Before considering production use:
 - [x] Multi-threaded web server handles concurrent HTTP and HTTPS load.
 - [x] Panics in a thread do not kill the whole process.
 - [x] Parsers reject/timeout on maliciously large or deeply nested input.
-- [ ] Fuzz testing passes for JSON, XML, YAML, CSV, regex, and network input.
+- [x] Fuzz testing passes for JSON, XML, YAML, CSV, regex, and network input (`std/fuzz_test.skink`, 19 tests; depth configurable via `SKINK_FUZZ_ITERATIONS`).
 - [x] `make stage2` succeeds and the resulting compiler passes the full test suite.
+
+## Remediation status addendum — audited 2026-12-05
+
+The 2026-12-04 project review warned this checklist was aspirational rather
+than audited. The following items are now verified in code with regression
+tests; see `comp_error.md` #161a–#168 for full detail.
+
+- **#10 MD5/SHA-1:** retained deliberately with a documented rationale in
+  `std/crypto.skink`'s header — the PostgreSQL wire protocol's MD5 password
+  authentication requires MD5, and both hashes have legitimate non-security
+  uses (checksums, cache keys). They carry deprecation warnings for
+  security use; all security-sensitive paths use SHA-256+.
+- **#11 rand modulo bias:** fixed — `std/rand` is a SplitMix64 generator
+  with rejection sampling for bounded draws; no libc `rand()` anywhere in
+  the module; state is synchronised for thread safety; auto-seeded from OS
+  entropy. `rand_test.skink` (42 tests) includes distribution chi-square
+  checks.
+- **#12 secure random source:** `rand.Bytes` is OS-entropy backed
+  (getrandom/dev-urandom with fallbacks); `crypto.RandomBytes` is the
+  security API.
+- **#17 FailNow/panic process kill:** fixed — `testing.FailNow` panics and
+  generated harnesses invoke every test through `testing.RunProtected`,
+  converting panics into per-test failures; one crashing test no longer
+  kills a suite binary.
+- **Slice expressions and `**`:** both emit correct code (power widening
+  semantics documented in `docs/language-decisions.md`).
+- **Integer literal overflow:** compile error in all contexts
+  (`comp_error.md` #162).
+- **any/nil/error holes:** closed (`comp_error.md` #163).

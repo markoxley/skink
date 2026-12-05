@@ -1,6 +1,8 @@
 // expect: cannot compare struct values
 module main
+// P is a fixture type for this compile-fail test (expect: cannot compare struct values).
 struct P { x: int }
+// main exercises the rejected construct (expect: cannot compare struct values).
 fn main() -> int {
     a := P{x: 1}
     b := P{x: 1}

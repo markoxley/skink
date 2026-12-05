@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 #include "skink_compat.h"
 #include <pthread.h>
@@ -54,32 +46,18 @@ typedef int64_t atomic_int_fast64_t;
 // retain/release are safe to call on non-RC pointers (string literals,
 // C-library strings, null, etc.) — they simply return early.
 //
-// === Limitation: No Cycle Collection ===
+// === Cycle Collection and Weak References ===
 //
-// This runtime uses pure reference counting without a cycle collector.
-// This means that cyclic data structures (e.g., a struct that holds a
-// pointer to itself, or two structs that reference each other) will
-// never be freed, even when they become unreachable.
+// Reference cycles are no longer permanent leaks: Skink_rc_collect_cycles
+// reclaims objects unreachable except through dead cycles, using a
+// mark-and-sweep pass over the exact object graph (see the algorithm proof
+// and the loud THREAD-SAFETY CONTRACT on the collector below — it must be
+// called at a quiescent point).  Weak references (Skink_weak_make /
+// Skink_weak_get) provide non-owning references that zero automatically
+// when their target dies, the classic way to break cycles by construction.
 //
-// This is a known limitation. To avoid memory leaks from cyclic references:
-//
-// 1. Break cycles manually before dropping the last external reference.
-//    For example, set pointer fields to nil before letting a struct go
-//    out of scope:
-//      node.next = nil
-//      node.prev = nil
-//
-// 2. Use weak references where appropriate (not yet implemented).
-//
-// 3. For graph-like data structures, use an arena allocator or a
-//    custom memory pool that can be freed all at once.
-//
-// 4. Consider using indices (int) instead of pointers to reference
-//    other nodes in a graph, storing all nodes in a flat array.
-//
-// A future version may implement a trial-deletion cycle collector
-// or a backup mark-and-sweep garbage collector to handle cyclic
-// structures automatically.
+// Conservative scanning has no type/layout information; see the soundness
+// documentation on the collector before relying on it.
 //
 // To determine whether a pointer is RC-managed, we maintain a global
 // hash table of all RC-allocated payload pointers.  This avoids reading
@@ -573,6 +551,11 @@ void *Skink_rc_alloc_typed(int64_t payload_size, void *dtor_ptr) {
   return payload;
 }
 
+// rc_weak_zero_target_locked zeroes every weakref naming a dying target.
+// Defined in the weak-reference section below; must run inside the same
+// rc_lock write-side critical section that finalizes the target's death.
+static void rc_weak_zero_target_locked(void *target);
+
 // rc_release_locked decrements the refcount under the write lock and prepares the block for freeing.
 // Returns 0 = not releasable, 1 = still referenced, 2 = block dead (free it),
 // 3 = slice-view entry dead (release *viewBaseOut after unlocking — the
@@ -604,6 +587,11 @@ static int rc_release_locked(void *ptr, SkinkDtor *dtorOut,
     return 1;
   }
   atomic_store(&h->count, 0);
+  // Zero all weak references to ptr BEFORE the registry removal completes
+  // the death critical section — upgrades must never hand out a strong
+  // reference to a dying object, and destructors (which run after the lock
+  // is dropped) may cascade, so this is the last safe point.
+  rc_weak_zero_target_locked(ptr);
   *dtorOut = e->dtor;
   *headerOut = h;
   *sizeOut = e->size;
@@ -1124,6 +1112,7 @@ static int rc_is_slice_hdr(void *p) {
   return e != NULL && e->kind == 0 && e->dtor == Skink_slicehdr_dtor;
 }
 
+// Skink_slice_len returns the length of a fat-slice header, legacy view, or raw backing array; untracked pointers yield 0.
 int64_t Skink_slice_len(void *ptr) {
   if (!ptr)
     return 0;
@@ -1150,6 +1139,7 @@ int64_t Skink_slice_len(void *ptr) {
   return *((int64_t *)((char *)ptr - 8));
 }
 
+// Skink_slice_cap returns the capacity of a fat-slice header allocation.
 int64_t Skink_slice_cap(void *h) {
   if (!h)
     return 0;
@@ -1299,17 +1289,226 @@ int64_t Skink_rc_peak_bytes(void) { return atomic_load(&rc_peak_bytes); }
 // Skink_rc_live_objects returns the number of RC-managed objects currently alive.
 int64_t Skink_rc_live_objects(void) { return atomic_load(&rc_live_objects); }
 
-// === Debug-Mode Reference Cycle Detection ===
+// === Weak References ===
+//
+// A weak reference is a small RC-managed object (kind 0, allocated with
+// Skink_rc_alloc_typed and Skink_weakref_dtor) whose single payload word
+// holds the RAW pointer of its target — no retain is ever taken on the
+// target, so the weak reference does not keep it alive.  Every (target,
+// weakref) pair is registered in a global weak table so the release path
+// can zero the payload word of every weakref naming a target whose
+// refcount reaches zero.
+//
+// Zeroing hook ordering: rc_weak_zero_target_locked runs inside the SAME
+// rc_lock write-side critical section in rc_release_locked that stores
+// count = 0 and removes the registry entry — strictly BEFORE the object's
+// destructor runs (destructors execute outside the lock in Skink_rc_release)
+// and therefore before any cascade can free the memory.  Because the
+// zeroing, the count transition, and the registry removal are atomic with
+// respect to any Skink_weak_get critical section (read lock), an upgrade
+// can never observe a half-dead target: either the registry lookup still
+// finds the entry with count > 0 and the weakref slot still names the
+// target — in which case no death critical section has begun and the
+// retain inside the lock keeps it alive — or the slot is NULL / the entry
+// is gone and the upgrade returns NULL.
+//
+// Lock ordering: every weak-table mutation happens entirely inside an
+// rc_lock critical section.  Skink_weakref_dtor runs outside rc_lock
+// (destructors always do) and acquires the write lock itself to unlink its
+// node; it never holds any other lock first, so no lock-order inversion
+// is possible.
+//
+// The retire-quarantine (rc_retire) additionally prevents the ABA reuse of
+// a dead target's address for the length of the quarantine, closing the
+// theoretical window where an upgrade validates a recycled address.
+
+#define RC_WEAK_BUCKETS 64
+
+// RCWeakNode links one weakref payload to its target in a bucket chain.
+typedef struct RCWeakNode {
+  void *target;
+  void *weakref; // payload pointer of the weakref object
+  struct RCWeakNode *next;
+} RCWeakNode;
+
+// rc_weak_buckets is the global weak table: target pointer hash bucket ->
+// chain of (target, weakref) nodes.  All accesses under rc_lock.
+static RCWeakNode *rc_weak_buckets[RC_WEAK_BUCKETS];
+
+// rc_weak_hash maps a target pointer to its bucket index.
+static inline size_t rc_weak_hash(void *target) {
+  uint64_t h = ((uint64_t)(uintptr_t)target >> 3) * 0x9E3779B97F4A7C15ULL;
+  return (size_t)(h & (uint64_t)(RC_WEAK_BUCKETS - 1));
+}
+
+// rc_weak_slot returns a pointer to the weakref's atomic target word.
+static inline _Atomic(void *) *rc_weak_slot(void *weakref) {
+  return (_Atomic(void *) *)weakref;
+}
+
+// rc_weak_zero_target_locked zeroes the payload slot of every weakref
+// targeting `target` and unlinks their nodes.  Must be called with the
+// rc_lock write lock held, from the same critical section that finalizes
+// the target's death (see the ordering proof above).
+static void rc_weak_zero_target_locked(void *target) {
+  size_t b = rc_weak_hash(target);
+  RCWeakNode **pp = &rc_weak_buckets[b];
+  while (*pp) {
+    if ((*pp)->target == target) {
+      RCWeakNode *dead = *pp;
+      atomic_store(rc_weak_slot(dead->weakref), (void *)NULL);
+      *pp = dead->next;
+      free(dead);
+    } else {
+      pp = &(*pp)->next;
+    }
+  }
+}
+
+// Skink_weakref_dtor unregisters a dying weakref from the weak table.
+// Runs outside rc_lock (standard destructor contract) and re-acquires the
+// write lock.  If the target died first, the zeroing pass already unlinked
+// the node AND stored NULL into this payload — reading the slot before
+// taking the lock is safe because the word is atomic and the payload is
+// still valid memory (the pending-free list keeps the raw block rooted
+// until free() completes after this destructor returns).
+void Skink_weakref_dtor(void *w) {
+  if (!w)
+    return;
+  void *target = atomic_load(rc_weak_slot(w));
+  if (!target)
+    return; // target died first; node already unlinked by the zeroing pass
+  pthread_rwlock_wrlock(&rc_lock);
+  size_t b = rc_weak_hash(target);
+  RCWeakNode **pp = &rc_weak_buckets[b];
+  while (*pp) {
+    if ((*pp)->weakref == w) {
+      RCWeakNode *dead = *pp;
+      *pp = dead->next;
+      free(dead);
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_rwlock_unlock(&rc_lock);
+}
+
+// Skink_weak_make creates a weak reference to target, which must be an
+// RC-managed (kind 0) object — heap structs, boxed values, slice headers,
+// closure environments.  The weakref does NOT retain the target.  Returns
+// the RC-managed weakref object (owned reference, count 1), or NULL for a
+// NULL target or allocation failure.  Weakrefs to non-RC memory are
+// meaningless and return NULL.
+void *Skink_weak_make(void *target) {
+  if (!target)
+    return NULL;
+  pthread_rwlock_rdlock(&rc_lock);
+  RCEntry *te = rc_table_find(target);
+  int ok = te != NULL && te->kind == 0;
+  pthread_rwlock_unlock(&rc_lock);
+  if (!ok)
+    return NULL;
+  void *w = Skink_rc_alloc_typed((int64_t)sizeof(void *), Skink_weakref_dtor);
+  if (!w)
+    return NULL;
+  atomic_store(rc_weak_slot(w), target);
+  RCWeakNode *n = (RCWeakNode *)malloc(sizeof(RCWeakNode));
+  if (!n) {
+    // Without the registry node the weakref can never be zeroed — it would
+    // dangle.  Fail the creation instead of handing out a broken weakref.
+    Skink_rc_release(w);
+    return NULL;
+  }
+  n->target = target;
+  n->weakref = w;
+  pthread_rwlock_wrlock(&rc_lock);
+  size_t b = rc_weak_hash(target);
+  n->next = rc_weak_buckets[b];
+  rc_weak_buckets[b] = n;
+  pthread_rwlock_unlock(&rc_lock);
+  return w;
+}
+
+// Skink_weak_get upgrades a weak reference to a strong one.  Returns the
+// target with one reference RETAINED for the caller (inside the critical
+// section, before any concurrent release can finalize the object), or NULL
+// if the target has already died or w is not a weakref.
+//
+// Correctness proof for the validation: the target's death is finalized in
+// exactly one rc_lock write-side critical section which (a) stores count 0,
+// (b) zeroes every weakref slot naming it, and (c) removes its registry
+// entry — atomically with respect to this read-side critical section.  If
+// we observe, inside the lock, that the registry entry is present with
+// count > 0 AND the weakref slot still equals the target, then no death
+// critical section for the target has run (it would have zeroed the slot)
+// and none can run concurrently (the write lock excludes us), so the
+// retain lands on a live object.  The slot comparison is stable inside
+// the critical section because the only write to it happens under the
+// write lock.
+void *Skink_weak_get(void *w) {
+  if (!w)
+    return NULL;
+  void *ret = NULL;
+  pthread_rwlock_rdlock(&rc_lock);
+  RCEntry *we = rc_table_find(w);
+  if (we != NULL && we->kind == 0 && we->dtor == Skink_weakref_dtor) {
+    void *target = atomic_load(rc_weak_slot(w));
+    if (target) {
+      RCEntry *te = rc_table_find(target);
+      if (te != NULL && te->kind == 0) {
+        RCHeader *h = (RCHeader *)((char *)target - RC_PREFIX_SIZE);
+        if (atomic_load(&h->count) > 0 &&
+            atomic_load(rc_weak_slot(w)) == target) {
+          atomic_fetch_add(&h->count, 1);
+          ret = target;
+        }
+      }
+    }
+  }
+  pthread_rwlock_unlock(&rc_lock);
+  return ret;
+}
+
+// === Reference Graph Reconstruction (shared by detector and collector) ===
 //
 // Because rc_table records every live kind-0 RC payload pointer along with
 // its byte size and destructor, we can reconstruct the exact directed
 // reference graph among live composite RC objects (those with dtor != NULL,
 // i.e. heap structs, boxed variables, slice headers, typed slice backing
-// arrays, template boxes, and closure environments) and run Tarjan's
-// strongly-connected-components (SCC) algorithm in O(V + E) time.
+// arrays, template boxes, weakrefs, and closure environments).
 //
-// Any SCC with > 1 vertex, or 1 vertex with a self-edge, is a live reference
-// cycle that pure reference counting will never reclaim unless broken.
+// Both the Tarjan cycle detector and the mark-and-sweep cycle collector
+// consume graphs built by rc_graph_build so the two can never diverge in
+// what counts as a vertex or an edge:
+//
+//   vertices: every registered kind-0 object with a non-NULL destructor.
+//   edges:    pointer-sized words of the payload that exactly equal another
+//             vertex's key, EXCEPT:
+//               - slice headers contribute only `base` (`data` is an alias),
+//               - template boxes contribute only slot 0 (rest are code ptrs),
+//               - weakrefs contribute NO edges (slot 0 is a weak raw target).
+//   rcs[]:    refcount snapshot per vertex.
+//   in_deg[]: number of in-edges found within the vertex set.
+//   xroots[]: vertex indices externally rooted by live kind-3 slice views
+//             (legacy ABI entries; nothing creates them any more, but a
+//             live view's backing must never be treated as garbage).
+
+// RCGraph is a snapshot of the object reference graph among live vertices.
+typedef struct {
+  int n;              // vertex count
+  void **keys;        // payload pointer per vertex
+  int64_t *sizes;     // registry byte size per vertex
+  SkinkDtor *dtors;   // destructor per vertex
+  int64_t *rcs;       // refcount snapshot per vertex
+  int64_t *in_deg;    // in-edge count per vertex
+  int *self_loop;     // 1 if vertex has an edge to itself
+  int *edge_head;     // adjacency list heads (index into edge_to/edge_next)
+  int *edge_to;       // edge targets (vertex indices)
+  int *edge_next;     // next edge index in adjacency list
+  int edge_cnt;       // number of edges
+  int *xroots;        // vertex indices externally rooted by kind-3 views
+  int xroot_cnt;      // number of entries in xroots
+} RCGraph;
 
 static int rc_find_vertex_idx(void **keys, int *bucket_head, int *bucket_next,
                               int mask, void *ptr) {
@@ -1324,13 +1523,31 @@ static int rc_find_vertex_idx(void **keys, int *bucket_head, int *bucket_next,
   return -1;
 }
 
-static int64_t rc_scan_cycles_impl(int report) {
+// rc_graph_free releases all memory held by a graph snapshot.
+static void rc_graph_free(RCGraph *g) {
+  free(g->keys);
+  free(g->sizes);
+  free(g->dtors);
+  free(g->rcs);
+  free(g->in_deg);
+  free(g->self_loop);
+  free(g->edge_head);
+  free(g->edge_to);
+  free(g->edge_next);
+  free(g->xroots);
+  memset(g, 0, sizeof(*g));
+}
+
+// rc_graph_build snapshots the live object graph.  Returns 1 on success
+// (g->n may still be 0, meaning no vertices exist), 0 on allocation
+// failure.  On success the caller must rc_graph_free.  Takes the rc_lock
+// read lock internally; MUST be called without any rc_lock held.
+static int rc_graph_build(RCGraph *g) {
+  memset(g, 0, sizeof(*g));
   pthread_rwlock_rdlock(&rc_lock);
   if (!rc_table || rc_table_cap == 0) {
     pthread_rwlock_unlock(&rc_lock);
-    if (report)
-      fprintf(stderr, "[skink-rc] cycle detector: 0 cyclic objects found\n");
-    return 0;
+    return 1;
   }
 
   int n = 0;
@@ -1342,9 +1559,7 @@ static int64_t rc_scan_cycles_impl(int report) {
   }
   if (n == 0) {
     pthread_rwlock_unlock(&rc_lock);
-    if (report)
-      fprintf(stderr, "[skink-rc] cycle detector: 0 cyclic objects found\n");
-    return 0;
+    return 1;
   }
 
   int hash_cap = 16;
@@ -1358,7 +1573,9 @@ static int64_t rc_scan_cycles_impl(int report) {
   int64_t *rcs = (int64_t *)calloc((size_t)n, sizeof(int64_t));
   int *bucket_head = (int *)malloc((size_t)hash_cap * sizeof(int));
   int *bucket_next = (int *)malloc((size_t)n * sizeof(int));
-  if (!keys || !sizes || !dtors || !rcs || !bucket_head || !bucket_next) {
+  int *xroots = (int *)malloc((size_t)n * sizeof(int));
+  if (!keys || !sizes || !dtors || !rcs || !bucket_head || !bucket_next ||
+      !xroots) {
     pthread_rwlock_unlock(&rc_lock);
     free(keys);
     free(sizes);
@@ -1366,6 +1583,7 @@ static int64_t rc_scan_cycles_impl(int report) {
     free(rcs);
     free(bucket_head);
     free(bucket_next);
+    free(xroots);
     return 0;
   }
   memset(bucket_head, -1, (size_t)hash_cap * sizeof(int));
@@ -1388,6 +1606,21 @@ static int64_t rc_scan_cycles_impl(int report) {
     }
   }
 
+  // Kind-3 slice views (legacy thin-slice ABI — no longer created, but the
+  // registry still honours them): a live view externally roots its backing
+  // array, exactly as the backing's owning reference implies.  Record every
+  // such backing vertex as an extra root.
+  int xroot_cnt = 0;
+  for (size_t i = 0; i < rc_table_cap; i++) {
+    if (rc_table[i].key != NULL && rc_table[i].kind == 3 &&
+        atomic_load(&rc_table[i].refs) > 0 && rc_table[i].view_base) {
+      int v = rc_find_vertex_idx(keys, bucket_head, bucket_next, hash_mask,
+                                 rc_table[i].view_base);
+      if (v >= 0 && xroot_cnt < n)
+        xroots[xroot_cnt++] = v;
+    }
+  }
+
   int edge_cap = n * 4 + 16;
   int edge_cnt = 0;
   int *edge_head = (int *)malloc((size_t)n * sizeof(int));
@@ -1395,12 +1628,35 @@ static int64_t rc_scan_cycles_impl(int report) {
   int *edge_next = (int *)malloc((size_t)edge_cap * sizeof(int));
   int64_t *in_deg = (int64_t *)calloc((size_t)n, sizeof(int64_t));
   int *self_loop = (int *)calloc((size_t)n, sizeof(int));
+  if (!edge_head || !edge_to || !edge_next || !in_deg || !self_loop) {
+    pthread_rwlock_unlock(&rc_lock);
+    free(keys);
+    free(sizes);
+    free(dtors);
+    free(rcs);
+    free(bucket_head);
+    free(bucket_next);
+    free(xroots);
+    free(edge_head);
+    free(edge_to);
+    free(edge_next);
+    free(in_deg);
+    free(self_loop);
+    return 0;
+  }
   memset(edge_head, -1, (size_t)n * sizeof(int));
 
   for (int u = 0; u < n; u++) {
     void *k = keys[u];
     int64_t sz = sizes[u];
     SkinkDtor dtor = dtors[u];
+    if (dtor == Skink_weakref_dtor) {
+      // Weakref: slot 0 is a WEAK raw target — no retain is held, so it
+      // must not contribute an edge; treating it as strong would both
+      // hide collectible cycles and corrupt the in-degree accounting the
+      // collector's root rule relies on.
+      continue;
+    }
     if (dtor == Skink_slicehdr_dtor) {
       // Slice header: only `base` owns an RC reference (`data` is an alias).
       SkinkSliceHdr *sh = (SkinkSliceHdr *)k;
@@ -1411,6 +1667,8 @@ static int64_t rc_scan_cycles_impl(int report) {
           edge_cap *= 2;
           edge_to = (int *)realloc(edge_to, (size_t)edge_cap * sizeof(int));
           edge_next = (int *)realloc(edge_next, (size_t)edge_cap * sizeof(int));
+          if (!edge_to || !edge_next)
+            break;
         }
         edge_to[edge_cnt] = v;
         edge_next[edge_cnt] = edge_head[u];
@@ -1436,6 +1694,8 @@ static int64_t rc_scan_cycles_impl(int report) {
           edge_cap *= 2;
           edge_to = (int *)realloc(edge_to, (size_t)edge_cap * sizeof(int));
           edge_next = (int *)realloc(edge_next, (size_t)edge_cap * sizeof(int));
+          if (!edge_to || !edge_next)
+            break;
         }
         edge_to[edge_cnt] = v;
         edge_next[edge_cnt] = edge_head[u];
@@ -1447,6 +1707,54 @@ static int64_t rc_scan_cycles_impl(int report) {
     }
   }
   pthread_rwlock_unlock(&rc_lock);
+  free(bucket_head);
+  free(bucket_next);
+
+  g->n = n;
+  g->keys = keys;
+  g->sizes = sizes;
+  g->dtors = dtors;
+  g->rcs = rcs;
+  g->in_deg = in_deg;
+  g->self_loop = self_loop;
+  g->edge_head = edge_head;
+  g->edge_to = edge_to;
+  g->edge_next = edge_next;
+  g->edge_cnt = edge_cnt;
+  g->xroots = xroots;
+  g->xroot_cnt = xroot_cnt;
+  return 1;
+}
+
+// === Debug-Mode Reference Cycle Detection ===
+//
+// Tarjan's strongly-connected-components algorithm over the snapshot graph
+// in O(V + E) time.  Any SCC with > 1 vertex, or 1 vertex with a
+// self-edge, is a live reference cycle that pure reference counting will
+// never reclaim unless broken (or collected via Skink_rc_collect_cycles).
+
+static int64_t rc_scan_cycles_impl(int report) {
+  RCGraph g;
+  if (!rc_graph_build(&g)) {
+    if (report)
+      fprintf(stderr, "[skink-rc] cycle detector: graph build failed\n");
+    return 0;
+  }
+  int n = g.n;
+  if (n == 0) {
+    if (report)
+      fprintf(stderr, "[skink-rc] cycle detector: 0 cyclic objects found\n");
+    rc_graph_free(&g);
+    return 0;
+  }
+  void **keys = g.keys;
+  int64_t *sizes = g.sizes;
+  int64_t *rcs = g.rcs;
+  int64_t *in_deg = g.in_deg;
+  int *self_loop = g.self_loop;
+  int *edge_head = g.edge_head;
+  int *edge_to = g.edge_to;
+  int *edge_next = g.edge_next;
 
   // Iterative Tarjan SCC over (n, edge_head, edge_to, edge_next).
   int *disc = (int *)malloc((size_t)n * sizeof(int));
@@ -1456,6 +1764,18 @@ static int64_t rc_scan_cycles_impl(int report) {
   int *dfs_node = (int *)malloc((size_t)n * sizeof(int));
   int *dfs_edge = (int *)malloc((size_t)n * sizeof(int));
   int *dfs_parent = (int *)malloc((size_t)n * sizeof(int));
+  if (!disc || !low || !on_stack || !scc_stack || !dfs_node || !dfs_edge ||
+      !dfs_parent) {
+    free(disc);
+    free(low);
+    free(on_stack);
+    free(scc_stack);
+    free(dfs_node);
+    free(dfs_edge);
+    free(dfs_parent);
+    rc_graph_free(&g);
+    return 0;
+  }
   memset(disc, -1, (size_t)n * sizeof(int));
 
   int timer = 0;
@@ -1548,17 +1868,6 @@ static int64_t rc_scan_cycles_impl(int report) {
             (long long)cyclic_bytes);
   }
 
-  free(keys);
-  free(sizes);
-  free(dtors);
-  free(rcs);
-  free(bucket_head);
-  free(bucket_next);
-  free(edge_head);
-  free(edge_to);
-  free(edge_next);
-  free(in_deg);
-  free(self_loop);
   free(disc);
   free(low);
   free(on_stack);
@@ -1566,8 +1875,175 @@ static int64_t rc_scan_cycles_impl(int report) {
   free(dfs_node);
   free(dfs_edge);
   free(dfs_parent);
+  rc_graph_free(&g);
   return cyclic_objects;
 }
+
+// === Cycle Collection (mark-and-sweep over the RC object graph) ===
+//
+// Skink_rc_collect_cycles reclaims objects that are unreachable except
+// through dead reference cycles.  The algorithm:
+//
+//   1. SNAPSHOT the exact object graph via rc_graph_build — the same
+//      construction the Tarjan detector uses, so the two can never
+//      diverge on what counts as a vertex or an edge.
+//
+//   2. MARK every live object.  Roots are:
+//        a. vertices whose refcount EXCEEDS their scanned in-degree —
+//           the surplus references must come from outside the scanned
+//           vertex set: stack locals, globals, non-vertex RC objects,
+//           malloc'd memory (channel queue nodes), or foreign memory.
+//           Every scanned in-edge corresponds to exactly one strong
+//           retain, so a vertex whose references are ALL internal has
+//           rc == in_deg exactly.  Vertices with rc < in_deg can only
+//           arise from scanner noise (stale or coincidental payload
+//           words) and are conservatively treated as roots as well —
+//           the rule is rc != in_deg, never rc > in_deg alone.
+//        b. vertices named by xroots[] — the backing arrays of live
+//           legacy kind-3 slice views.
+//      Marking floods outward over edges by iterative DFS, so any object
+//      reachable from a root through ANY chain of live objects survives.
+//      In particular an object referenced only through a channel buffer
+//      or closure environment keeps a surplus refcount (the queue node /
+//      env capture inflates rc beyond its scanned in-degree) and becomes
+//      or feeds a root — the safe direction for unscannable memory.
+//
+//   3. SWEEP: every unmarked vertex is provably garbage: all of its
+//      references originate inside other garbage vertices.  Reclamation
+//      reuses the normal RC teardown machinery rather than freeing
+//      anything directly: for each unmarked vertex still registered with
+//      count > 0, atomically store count = 1 and call Skink_rc_release.
+//      Proof of correctness:
+//        - The store of 1 cannot lose a reference: by the quiescent-point
+//          contract no other thread mutates references during collection,
+//          so the count snapshot is exact, and every reference the count
+//          represents is internal to the garbage set — dropping all of
+//          them at once is precisely what teardown must do.
+//        - Skink_rc_release then drives count 1 -> 0 through
+//          rc_release_locked, which removes the registry entry and runs
+//          the destructor.  The destructor releases each outbound edge,
+//          cascading through the cycle: a neighbour's count decrements
+//          per edge, possibly reaching 0 naturally (teardown again) or
+//          surviving until its own force-release — either way exactly
+//          one destructor run per object, because the count reaches 0
+//          exactly once and rc_release_locked treats a count <= 0
+//          release as a no-op.
+//        - Because a cascade may free later garbage vertices before the
+//          sweep loop reaches them, the sweep RE-CHECKS registration and
+//          count under the write lock before force-releasing each vertex;
+//          an already-reclaimed vertex fails the lookup and is skipped.
+//        - No lock is held while destructors run: Skink_rc_release drops
+//          rc_lock before invoking the destructor, so cascading releases
+//          never re-enter a held rwlock.
+//
+//   THREAD-SAFETY CONTRACT — READ BEFORE CALLING:
+//   Skink_rc_collect_cycles MUST only be called at a quiescent point when
+//   no other thread is mutating heap object references.  Scanning payload
+//   words while another thread writes fields can tear pointer reads, and
+//   refcounts changing mid-collection invalidate the rc == in_deg root
+//   accounting.  This is an inherent limitation of conservative collection
+//   without stop-the-world and cannot be fixed inside the collector.
+//
+//   CONSERVATIVE-SCANNING SOUNDNESS NOTE: scanning has no type or layout
+//   information, so a non-pointer payload word (integer, float bits) that
+//   coincidentally equals a live vertex's address is indistinguishable
+//   from a real edge.  Such false edges inflate in-degree, which can
+//   cause a live object to be misclassified as garbage if ALL of its real
+//   in-edges come from garbage and the false edge exactly balances its
+//   external refcount.  This is the fundamental caveat of any
+//   conservative collector; the probability is low but nonzero.  The
+//   reverse direction — real references hidden in unscannable memory —
+//   is always safe (the surplus refcount marks the object as a root).
+//   Do not use cycle collection in programs that cannot tolerate this
+//   residual risk, and prefer weak references for long-lived cyclic
+//   structures.
+//
+// Returns the number of objects reclaimed.
+
+// Skink_rc_collect_cycles collects unreachable reference cycles and
+// returns the number of objects reclaimed.  See the algorithm proof and
+// the quiescent-point contract above.
+int64_t Skink_rc_collect_cycles(void) {
+  RCGraph g;
+  if (!rc_graph_build(&g))
+    return 0;
+  int n = g.n;
+  if (n == 0) {
+    rc_graph_free(&g);
+    return 0;
+  }
+
+  // --- MARK ---
+  int *mark = (int *)calloc((size_t)n, sizeof(int));
+  int *stack = (int *)malloc((size_t)n * sizeof(int));
+  if (!mark || !stack) {
+    free(mark);
+    free(stack);
+    rc_graph_free(&g);
+    return 0;
+  }
+  int top = 0;
+  for (int i = 0; i < n; i++) {
+    // Root rule (a): surplus or deficit refcount proves references from
+    // outside the scanned vertex set (or scanner noise — safe direction).
+    if (g.rcs[i] != g.in_deg[i]) {
+      mark[i] = 1;
+      stack[top++] = i;
+    }
+  }
+  // Root rule (b): backing arrays of live legacy kind-3 slice views.
+  for (int i = 0; i < g.xroot_cnt; i++) {
+    int v = g.xroots[i];
+    if (!mark[v]) {
+      mark[v] = 1;
+      stack[top++] = v;
+    }
+  }
+  while (top > 0) {
+    int u = stack[--top];
+    for (int e = g.edge_head[u]; e != -1; e = g.edge_next[e]) {
+      int v = g.edge_to[e];
+      if (!mark[v]) {
+        mark[v] = 1;
+        stack[top++] = v;
+      }
+    }
+  }
+
+  // --- SWEEP ---
+  int64_t reclaimed = 0;
+  for (int i = 0; i < n; i++) {
+    if (mark[i])
+      continue;
+    void *k = g.keys[i];
+    // Re-check registration under the write lock: destructor cascades from
+    // earlier force-releases may already have reclaimed this vertex.
+    int doRelease = 0;
+    pthread_rwlock_wrlock(&rc_lock);
+    RCEntry *e = rc_table_find(k);
+    if (e != NULL && e->kind == 0) {
+      RCHeader *h = (RCHeader *)((char *)k - RC_PREFIX_SIZE);
+      int64_t c = atomic_load(&h->count);
+      if (c > 0) {
+        atomic_store(&h->count, 1);
+        doRelease = 1;
+      }
+    }
+    pthread_rwlock_unlock(&rc_lock);
+    if (doRelease) {
+      // count 1 -> 0 runs the destructor outside the lock and cascades
+      // through the cycle (see the proof above).
+      Skink_rc_release(k);
+      reclaimed++;
+    }
+  }
+
+  free(mark);
+  free(stack);
+  rc_graph_free(&g);
+  return reclaimed;
+}
+
 
 // Skink_rc_detect_cycles scans the live RC object graph and returns the
 // number of objects currently participating in reference cycles.

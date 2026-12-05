@@ -1,11 +1,13 @@
 // expect: field attributes are not supported on methods
 module main
+// S is a fixture type for this compile-fail test (expect: field attributes are not supported on methods).
 struct S {
     [route]
     pub fn M(self: *S) -> int {
         return 1
     }
 }
+// main exercises the rejected construct (expect: field attributes are not supported on methods).
 fn main() -> int {
     var s S
     return s.M()

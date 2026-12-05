@@ -13,17 +13,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_concurrency_test
 
@@ -37,6 +29,7 @@ import "std/strconv"
 // ccPanic records the last panic message captured by a test helper.
 var ccPanic: string
 
+// ccSave records a recovered panic message into ccPanic.
 fn ccSave(m: string) {
     ccPanic = m
 }
@@ -52,6 +45,7 @@ var ccBlockedCh chan<int>
 var ccBlockedSent bool
 var ccBlockedDone chan<int>
 
+// ccBlockedSender sends on ccBlockedCh (blocking until received) then signals completion.
 fn ccBlockedSender() {
     ccBlockedCh <- 99
     ccBlockedSent = true
@@ -121,6 +115,7 @@ pub fn TestBoundedChanCapTwo() {
 // captures the panic.
 var ccClosedCh chan<int>
 
+// ccSendOnClosed sends on a closed channel inside a recover-defer to capture the panic.
 fn ccSendOnClosed() {
     defer fn() { ccSave(recover()) }()
     ccClosedCh <- 1
@@ -241,6 +236,7 @@ pub fn TestUnboundedChanNeverBlocks() {
 var ccRendCh chan<int>
 var ccRendSent bool
 
+// ccRendSender sends 42 on the rendezvous channel and records that the send completed.
 fn ccRendSender() {
     ccRendCh <- 42
     ccRendSent = true
@@ -264,6 +260,7 @@ var ccRendRecvCh chan<int>
 var ccRendGot int
 var ccRendRecvDone chan<int>
 
+// ccRendReceiver receives one value from the rendezvous channel and signals done.
 fn ccRendReceiver() {
     ccRendGot = <-ccRendRecvCh
     ccRendRecvDone <- 1
@@ -286,6 +283,7 @@ pub fn TestRendezvousChanRecvBlocks() {
 var ccSelRendCh chan<int>
 var ccSelRendDone chan<int>
 
+// ccSelRendReceiver receives once from ccSelRendCh (via select test) and signals done.
 fn ccSelRendReceiver() {
     <-ccSelRendCh
     ccSelRendDone <- 1
@@ -341,6 +339,7 @@ pub fn TestSelectNilChannelSkipped() {
 var ccWg waitgroup.WaitGroup
 var ccWgDoneCount int
 
+// ccWgWorker increments the done counter and signals the WaitGroup.
 fn ccWgWorker() {
     ccWgDoneCount = ccWgDoneCount + 1
     ccWg.Done()
@@ -404,10 +403,12 @@ pub fn TestCondWaitZeroValuePanics() {
 // multiple Add/Wait rounds.
 var ccCycleWg *waitgroup.WaitGroup
 
+// ccCycleWorker is a no-op worker that just calls Done for WaitGroup reuse cycles.
 fn ccCycleWorker() {
     ccCycleWg.Done()
 }
 
+// TestWaitGroupReuseCycles verifies a WaitGroup can be reused across multiple Add/Wait cycles.
 pub fn TestWaitGroupReuseCycles() {
     ccCycleWg = waitgroup.New()
     round := 0
@@ -424,10 +425,12 @@ pub fn TestWaitGroupReuseCycles() {
 // TestWaitGroupConcurrentAdd verifies concurrent Adds don't lose count.
 var ccAddWg *waitgroup.WaitGroup
 
+// ccAddWorker signals Done on the concurrent-add WaitGroup.
 fn ccAddWorker() {
     ccAddWg.Done()
 }
 
+// TestWaitGroupConcurrentAdd verifies 50 spawned workers each completing Done are all collected by Wait.
 pub fn TestWaitGroupConcurrentAdd() {
     ccAddWg = waitgroup.New()
     ccAddWg.Add(50)
@@ -446,6 +449,7 @@ pub fn TestWaitGroupConcurrentAdd() {
 var ccSpawnSeen int
 var ccSpawnWg *waitgroup.WaitGroup
 
+// ccSpawnCapture stores its captured argument and signals Done — tests spawn argument capture.
 fn ccSpawnCapture(x: int) {
     ccSpawnSeen = x
     ccSpawnWg.Done()
@@ -469,6 +473,7 @@ pub fn TestSpawnArgSnapshot() {
 // defer/recover — the thread-local panic must not disturb main.
 var ccPanicWg *waitgroup.WaitGroup
 
+// ccPanicWorker panics in a spawned thread; defers recover the panic and signal Done.
 fn ccPanicWorker() {
     defer ccPanicWg.Done()
     defer fn() { ccSave(recover()) }()
@@ -494,6 +499,7 @@ var ccCounter int
 var ccMu *sync.Mutex
 var ccIncWg *waitgroup.WaitGroup
 
+// ccIncWorker increments a mutex-guarded counter 100 times then signals Done.
 fn ccIncWorker() {
     i := 0
     for i < 100 {
@@ -659,6 +665,7 @@ fn ccRvSend(ch: chan<int>, v: int) {
     ch <- v
 }
 
+// TestRendezvousChanTwoSenders guards the rendezvous-channel lost-wakeup fix (comp_error.md #119): two senders plus two receives must not deadlock.
 pub fn TestRendezvousChanTwoSenders() {
     for i := 0; i < 20; i = i + 1 {
         ch := make(chan<int>)

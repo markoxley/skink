@@ -7,6 +7,7 @@ module main
 
 embed ".."
 
+// main exercises the rejected construct (expect: embed path escapes).
 fn main() -> int {
     return 0
 }

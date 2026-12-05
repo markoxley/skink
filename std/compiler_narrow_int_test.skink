@@ -18,7 +18,9 @@
 //            * println/print extension (sext/zext) before printf varargs
 //            * string interpolation of narrow ints via "…{v}…"
 //
-// Licensed under the Apache License, Version 2.0.
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_narrow_int_test
 
@@ -415,4 +417,57 @@ fn retI16(x: int16) -> int16 {
 // TestInt16LiteralReturn verifies boundary literals work in returns.
 pub fn TestInt16LiteralReturn() {
     testing.AssertEqualInt(32767, int(retI16(32767)), "int16 max via return")
+}
+
+// TestIntLitBinaryOctalBoundaries verifies binary and octal literals are
+// range-checked in their true base and exact boundary values remain valid.
+// Regression for binary/octal literals falling out of the decimal/hex-only
+// checker path and silently wrapping in narrow targets.
+pub fn TestIntLitBinaryOctalBoundaries() {
+    var b int8 = 0b01111111
+    var u uint8 = 0o377
+    var i int = 0b1111111111111111111111111111111
+    testing.AssertEqualInt(127, int(b), "binary int8 max")
+    testing.AssertEqualInt(255, int(u), "octal uint8 max")
+    testing.AssertEqualInt(2147483647, i, "binary int max")
+}
+
+// TestIntLitUnderscores verifies underscore separators do not invalidate
+// literal parsing or range checking.
+pub fn TestIntLitUnderscores() {
+    var x int = 1_000_000
+    testing.AssertEqualInt(1000000, x, "underscored decimal literal")
+}
+
+// TestIntLitInt64Max verifies exact 64-bit boundary literals, including
+// uint64 max and the int32 minimum negative boundary. Regression for the
+// former width>=64 early return and for rejecting -2147483648 by checking
+// only its positive magnitude against int32 max.
+pub fn TestIntLitInt64Max() {
+    var x int64 = 0x7FFFFFFFFFFFFFFF
+    testing.AssertTrue(x == int64(0x7FFFFFFFFFFFFFFF), "int64 max hex literal")
+    var u uint64 = 0xFFFFFFFFFFFFFFFF
+    testing.AssertTrue(u == uint64(0) - uint64(1), "uint64 max hex literal")
+    min32 := -2147483648
+    testing.AssertEqualInt(-2147483648, min32, "inferred int32 minimum")
+}
+
+// TestMixedWidthWidens verifies integer arithmetic type inference chooses
+// the wider operand type, so an i64 operand is not semantically truncated
+// merely because the left operand is i32.
+pub fn TestMixedWidthWidens() {
+    v := 5 + int64(5000000000)
+    testing.AssertTrue(v == int64(5000000005), "int + int64 widens to int64")
+}
+
+// TestMixedWidthInt16Int32 verifies widening below 64 bits using a result
+// that does not fit in int16; an i16-width operation would wrap negative.
+pub fn TestMixedWidthInt16Int32() {
+    var small int16 = 30000
+    var wide int32 = 10000
+    v := small + wide
+    // Convert away from the expression's inferred width before comparing:
+    // a narrow comparison would truncate the 40000 literal in the same way
+    // as a buggy narrow arithmetic operation and hide the regression.
+    testing.AssertEqualInt(40000, int(v), "int16 + int32 widens to int32")
 }

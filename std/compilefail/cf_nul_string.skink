@@ -5,6 +5,7 @@
 // (path/command confusion, invisible trailing bytes).
 module main
 
+// main exercises the rejected construct (expect: unexpected token in expression).
 fn main() -> int {
     s := "a\0b"
     println(s)

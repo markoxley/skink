@@ -1,19 +1,32 @@
 # Build artifacts
 skink
 skink_stage2
+main
 *.ll
+# template_bridge.ll is source, not a build artifact: the stage-0 compiler
+# still emits template dispatch calls that these weak bridges satisfy.
+!std/runtime/template_bridge.ll
 *.o
 *.o.tmp
 dist/
 .pi-build/
+bootstrap-home-arm64/
+stage0/
 .skink-rt-*/
+todos.db
+config.txt
+*.skinkcov
+coverage/
+coverage.info
 # Generated version module
 version.skink
 
-# Test scratch files and binaries
-test_*
-dump_tokens
-plus_test
+# Test scratch files and binaries. Root-anchor these legacy scratch names:
+# an unanchored test_* pattern also hides legitimate shell regressions such
+# as tests/test_runner_parity_test.sh.
+/test_*
+/dump_tokens
+/plus_test
 __skink_test_bin
 # Local artifacts (stale binaries, scratch tests, planning notes)
 artifacts/

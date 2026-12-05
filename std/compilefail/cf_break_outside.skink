@@ -1,5 +1,6 @@
 // expect: break
 module main
+// main exercises the rejected construct (expect: break).
 fn main() -> int {
     break
     return 0

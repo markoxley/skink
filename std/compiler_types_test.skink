@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_types_test
 
@@ -391,6 +383,7 @@ struct Point {
     }
 }
 
+// Person is a test fixture struct with a Describe method returning a formatted summary.
 struct Person {
     name: string
     age: int
@@ -400,19 +393,23 @@ struct Person {
     }
 }
 
+// IntList is a fixture struct wrapping an int slice.
 struct IntList {
     items: []int
 }
 
+// Outer is a fixture struct embedding a Point value plus a label — tests nested struct fields.
 struct Outer {
     inner: Point
     label: string
 }
 
+// Account is a fixture struct with a public balance field.
 struct Account {
     pub balance: int
 }
 
+// IntBox is a fixture struct with value Get and pointer-receiver Set methods.
 struct IntBox {
     value: int
 
@@ -425,6 +422,7 @@ struct IntBox {
     }
 }
 
+// StringBox is a fixture struct wrapping a string with a Get method.
 struct StringBox {
     value: string
 
@@ -452,6 +450,7 @@ const {
 
 type Score = int
 
+// MaxInt returns the larger of a and b.
 fn MaxInt(a: int, b: int) -> int {
     if a > b {
         return a
@@ -459,14 +458,17 @@ fn MaxInt(a: int, b: int) -> int {
     return b
 }
 
+// swap returns its two int arguments in reverse order.
 fn swap(a: int, b: int) -> (int, int) {
     return b, a
 }
 
+// three returns its three int arguments in reverse order.
 fn three(a: int, b: int, c: int) -> (int, int, int) {
     return c, b, a
 }
 
+// factorial returns n! computed recursively.
 fn factorial(n: int) -> int {
     if n <= 1 {
         return 1
@@ -474,6 +476,7 @@ fn factorial(n: int) -> int {
     return n * factorial(n - 1)
 }
 
+// fib returns the nth Fibonacci number computed recursively.
 fn fib(n: int) -> int {
     if n <= 1 {
         return n
@@ -498,6 +501,7 @@ struct GenInner<T> {
     val: T
 }
 
+// GenOuter is a generic fixture struct nesting a GenInner<T>.
 struct GenOuter<T> {
     inner: GenInner<T>
 }
@@ -566,14 +570,17 @@ fn genEq<T>(a: T, b: T) -> bool {
     return a == b
 }
 
+// genNe reports whether two generic values are unequal.
 fn genNe<T>(a: T, b: T) -> bool {
     return a != b
 }
 
+// setArrVal writes val into arr[0] — tests slice mutation through a parameter.
 fn setArrVal(arr: []int, val: int) {
     arr[0] = val
 }
 
+// return42 returns the constant 42.
 fn return42() -> int {
     return 42
 }

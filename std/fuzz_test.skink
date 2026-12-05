@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module fuzz_test
 
@@ -30,13 +22,28 @@ import "std/csv"
 import "std/regex"
 import "std/rand"
 import "std/str"
+import "std/strconv"
+import "std/os"
 import "std/libc"
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 import "testing"
 
-// fuzzIterations is the number of random inputs to generate per parser.
-// Kept modest to avoid excessive memory usage during testing.
-const fuzzIterations = 100
+// fuzzIterationCount is the number of random inputs to generate per parser.
+// The default is deliberately small so the normal suite remains fast, while
+// `make test-fuzz` raises SKINK_FUZZ_ITERATIONS for deeper offline fuzzing.
+// Invalid or non-positive values fall back to the safe default rather than
+// silently disabling all fuzz cases.
+fn fuzzIterationCount() -> int {
+    raw := os.Getenv("SKINK_FUZZ_ITERATIONS")
+    if str.Len(raw) == 0 {
+        return 100
+    }
+    n, ok := strconv.ParseInt(raw)
+    if ok && n > 0 {
+        return n
+    }
+    return 100
+}
 
 // genRandomString generates a random string of length n using printable
 // ASCII characters (32-126).
@@ -169,7 +176,11 @@ fn genCSVWithQuotes(rows: int, cols: int) -> string {
                         Skink_mem_write_byte(buf, int64(pos), 34)
                         Skink_mem_write_byte(buf, int64(pos + 1), 34)
                         pos = pos + 2
-                    } else {
+                    } else if ch != 0 {
+                        // NUL is impossible input: Skink strings are
+                        // NUL-terminated, so no real CSV line read into a
+                        // string can contain one — str.Builder panics on
+                        // it by design (comp_error.md #151).
                         Skink_mem_write_byte(buf, int64(pos), ch)
                         pos = pos + 1
                     }
@@ -180,7 +191,7 @@ fn genCSVWithQuotes(rows: int, cols: int) -> string {
                 fieldLen := rand.Intn(20)
                 for k := 0; k < fieldLen; k = k + 1 {
                     ch := rand.Intn(128)
-                    if ch != 44 && ch != 10 && ch != 13 && ch != 34 {
+                    if ch != 0 && ch != 44 && ch != 10 && ch != 13 && ch != 34 {
                         Skink_mem_write_byte(buf, int64(pos), ch)
                         pos = pos + 1
                     }
@@ -210,7 +221,8 @@ fn genRandomRegex(n: int) -> string {
 
 // TestFuzzJSONRandom feeds random byte strings to json.Unmarshal.
 pub fn TestFuzzJSONRandom() {
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         n := rand.Intn(256)
         input := genRandomString(n)
         _, err := json.Unmarshal(input)
@@ -258,7 +270,8 @@ pub fn TestFuzzJSONMalformed() {
         "[true, false, null, 3.14, \"hello\"]",
         "{\"nested\": {\"a\": {\"b\": {\"c\": 1}}}}",
     }
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         base := validJSONs[i % 3]
         flips := rand.Intn(10) + 1
         input := genMalformed(base, flips)
@@ -287,7 +300,8 @@ pub fn TestFuzzJSONTruncated() {
 
 // TestFuzzXMLRandom feeds random byte strings to xml.Unmarshal.
 pub fn TestFuzzXMLRandom() {
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         n := rand.Intn(256)
         input := genRandomString(n)
         _, err := xml.Unmarshal(input)
@@ -325,7 +339,8 @@ pub fn TestFuzzXMLMalformed() {
         "<a x=\"1\" y=\"2\"><b/></a>",
         "<doc><item id=\"1\">hello</item><item id=\"2\">world</item></doc>",
     }
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         base := validXMLs[i % 3]
         flips := rand.Intn(10) + 1
         input := genMalformed(base, flips)
@@ -354,7 +369,8 @@ pub fn TestFuzzXMLTruncated() {
 
 // TestFuzzYAMLRandom feeds random byte strings to yaml.Unmarshal.
 pub fn TestFuzzYAMLRandom() {
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         n := rand.Intn(256)
         input := genRandomString(n)
         _, err := yaml.Unmarshal(input)
@@ -384,7 +400,8 @@ pub fn TestFuzzYAMLMalformed() {
         "name: test\nnested:\n  inner: yes\n  deep:\n    deeper: ok\n",
         "items:\n  - name: foo\n    value: 1\n  - name: bar\n    value: 2\n",
     }
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         base := validYAMLs[i % 3]
         flips := rand.Intn(10) + 1
         input := genMalformed(base, flips)
@@ -399,7 +416,8 @@ pub fn TestFuzzYAMLMalformed() {
 
 // TestFuzzCSVRandom feeds random byte strings to csv.NewReader.Read.
 pub fn TestFuzzCSVRandom() {
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         n := rand.Intn(256)
         input := genRandomString(n)
         r := csv.NewReader(input)
@@ -416,7 +434,8 @@ pub fn TestFuzzCSVRandom() {
 
 // TestFuzzCSVStructured feeds CSV data with random quoting and escaping.
 pub fn TestFuzzCSVStructured() {
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         rows := rand.Intn(20) + 1
         cols := rand.Intn(10) + 1
         input := genCSVWithQuotes(rows, cols)
@@ -451,7 +470,8 @@ pub fn TestFuzzCSVUnclosedQuote() {
 
 // TestFuzzRegexRandom compiles random regex patterns and matches them.
 pub fn TestFuzzRegexRandom() {
-    for i := 0; i < fuzzIterations; i = i + 1 {
+    iters := fuzzIterationCount()
+    for i := 0; i < iters; i = i + 1 {
         patLen := rand.Intn(20) + 1
         pattern := genRandomRegex(patLen)
         r, err := regex.Compile(pattern)

@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_expr_test
 
@@ -466,10 +458,12 @@ fn returnTuple() -> (int, int) {
     return 10, 20
 }
 
+// getPerson returns a multi-value (string, int) pair for tuple-unpack tests.
 fn getPerson() -> (string, int) {
     return "Alice", 30
 }
 
+// mightFail returns 42 on success, 0 otherwise — helper for conditional/error-path tests.
 fn mightFail(success: bool) -> int {
     if success {
         return 42
@@ -477,6 +471,7 @@ fn mightFail(success: bool) -> int {
     return 0
 }
 
+// createPtr returns a non-null pointer to a heap-allocated int holding val.
 fn createPtr(val: int) -> *int {
     // Use a heap-allocated int so the pointer is non-null
     buf := make([]int, 1)
@@ -519,6 +514,7 @@ pub fn TestTernaryCallArg() {
     testing.AssertEqualInt(7, ternaryReturn(true), "ternary in return")
 }
 
+// ternaryReturn returns 7 when flag is true, 9 otherwise — exercises ternary in return position.
 fn ternaryReturn(flag: bool) -> int {
     return flag ? 7 : 9
 }
@@ -538,6 +534,7 @@ fn errorPropCaller() -> (int, errors.Error) {
     return v, errors.None()
 }
 
+// errorPropHelper returns a success (int, errors.None) pair for ? propagation tests.
 fn errorPropHelper() -> (int, errors.Error) {
     return 42, errors.None()
 }

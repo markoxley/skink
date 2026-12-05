@@ -43,6 +43,7 @@ extern const char __skink_covmap[] __attribute__((weak));
 #define SKINK_COV_MAX (1u << 20)
 static unsigned int skink_cov_counts[SKINK_COV_MAX];
 
+// Skink_cov_hit increments the coverage counter for probe id, ignoring out-of-range ids.
 void Skink_cov_hit(int id) {
     if (id >= 0 && (unsigned int)id < SKINK_COV_MAX) {
         __atomic_fetch_add(&skink_cov_counts[id], 1u, __ATOMIC_RELAXED);

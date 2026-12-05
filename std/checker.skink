@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 // Type checker for Skink, written in Skink.
 //
@@ -631,6 +623,14 @@ pub fn lookupType(name: string) -> TType {
 // === Assignability ===
 
 // isAssignable reports whether src can be assigned to dst.
+//
+// `any` is a top type: every value is assignable INTO `any` (the
+// dst.kind == TK_ANY rule below), but nothing is implicitly assignable
+// OUT of `any` into a concrete type. The former any-narrowing rules
+// (any -> int/float, []any -> []T, map[any]V -> map[K]V) silently
+// reinterpreted an erased i8* as a concrete scalar/element type with no
+// runtime check — a type-safety hole — so they are removed. Narrowing
+// out of `any` requires an explicit cast or reflect-based conversion.
 pub fn isAssignable(dst: TType, src: TType) -> bool {
     if typeEquals(dst, src) {
         return true
@@ -641,12 +641,6 @@ pub fn isAssignable(dst: TType, src: TType) -> bool {
     if isInteger(dst) && isInteger(src) {
         return true
     }
-    if src.kind == TK_ANY && isInteger(dst) {
-        return true
-    }
-    if src.kind == TK_ANY && dst.kind == TK_BUILTIN && str.Equal(dst.name, "float") {
-        return true
-    }
     // Numeric widening: integer values coerce to float.
     if dst.kind == TK_BUILTIN && str.Equal(dst.name, "float") && isInteger(src) {
         return true
@@ -655,30 +649,22 @@ pub fn isAssignable(dst: TType, src: TType) -> bool {
         return true
     }
     if src.kind == TK_NIL {
+        // nil is assignable to every pointer-like type: all of these
+        // lower to a nullable pointer in the emitter (string is i8*
+        // with null-or-empty nil semantics; error lowers to the
+        // errors.Error struct whose empty message means nil). Named
+        // error-struct destinations additionally require checker
+        // access and are handled in checkerIsAssignable via
+        // isNilableType. TK_TEMPLATE is deliberately absent: template
+        // types are structural constraints, not concrete runtime types
+        // a nil value could inhabit.
         if dst.kind == TK_ERROR {
             return true
         }
         if dst.kind == TK_BUILTIN && str.Equal(dst.name, "string") {
             return true
         }
-        if dst.kind == TK_POINTER || dst.kind == TK_ARRAY || dst.kind == TK_CHAN || dst.kind == TK_MAP {
-            return true
-        }
-    }
-    if dst.kind == TK_MAP && src.kind == TK_MAP {
-        srcKey := typeOptT(src.keyType)
-        dstKey := typeOptT(dst.keyType)
-        srcElem := typeOptT(src.elem)
-        dstElem := typeOptT(dst.elem)
-        keyCompatible := typeEquals(srcKey, dstKey) || srcKey.kind == TK_ANY
-        valCompatible := typeEquals(srcElem, dstElem) || srcElem.kind == TK_ANY
-        if keyCompatible && valCompatible {
-            return true
-        }
-    }
-    if src.kind == TK_ARRAY {
-        srcElem := typeOptT(src.elem)
-        if srcElem.kind == TK_ANY && dst.kind == TK_ARRAY {
+        if dst.kind == TK_POINTER || dst.kind == TK_ARRAY || dst.kind == TK_SET || dst.kind == TK_MAP || dst.kind == TK_CHAN || dst.kind == TK_TENSOR || dst.kind == TK_FUNCTION || dst.kind == TK_INTERFACE {
             return true
         }
     }
@@ -693,32 +679,72 @@ fn digitVal(ch: int) -> int {
     return -1
 }
 
-// parseIntLiteralText parses a decimal or hex integer literal string into
-// an int64 value. It only accepts the forms the Skink parser produces for
-// EX_INT nodes. Returns (value, ok).
-fn parseIntLiteralText(s: string) -> (int64, bool) {
+// maxUint64Value returns the largest uint64 value without writing the
+// decimal or hex literal in source (the parser's int value field is i32,
+// so a raw maximum literal would not survive bootstrapping).
+fn maxUint64Value() -> uint64 {
+    var z uint64 = 0
+    return z - uint64(1)
+}
+
+// parseIntLiteralText parses a decimal, hex (0x), binary (0b), or octal
+// (0o) integer literal string into a uint64 magnitude. Underscore digits
+// separators are ignored. Returns (value, syntaxOK, overflowed): the
+// value is meaningful only when syntaxOK and overflowed is false; once
+// overflow is seen the magnitude is left at the last in-range prefix.
+fn parseIntLiteralText(s: string) -> (uint64, bool, bool) {
     n := str.Len(s)
-    if n == 0 { return 0, false }
+    if n == 0 { return 0, false, false }
     base := 10
     start := 0
-    if n > 2 && s[0] == 48 && (s[1] == 120 || s[1] == 88) {
-        base = 16
-        start = 2
+    if n > 2 && s[0] == 48 {
+        if s[1] == 120 || s[1] == 88 {
+            base = 16
+            start = 2
+        } else if s[1] == 98 || s[1] == 66 {
+            base = 2
+            start = 2
+        } else if s[1] == 111 || s[1] == 79 {
+            base = 8
+            start = 2
+        }
     }
-    var v int64 = 0
+    var v uint64 = 0
+    ub := uint64(base)
+    maxU := maxUint64Value()
+    overflowed := false
+    digits := 0
     i := start
     for i < n {
-        d := digitVal(int(s[i]))
-        if d < 0 || d >= base { return 0, false }
-        v = v * int64(base) + int64(d)
+        ch := int(s[i])
+        if ch == 95 {
+            i = i + 1
+            continue
+        }
+        d := digitVal(ch)
+        if d < 0 || d >= base { return 0, false, overflowed }
+        digits = digits + 1
+        if !overflowed {
+            du := uint64(d)
+            // v*base+d overflows uint64 exactly when v exceeds the
+            // largest prefix that leaves room for d. All arithmetic here
+            // is unsigned; the subtraction is safe because d < base <= 16.
+            limit := (maxU - du) / ub
+            if v > limit {
+                overflowed = true
+            } else {
+                v = v * ub + du
+            }
+        }
         i = i + 1
     }
-    return v, true
+    if digits == 0 { return 0, false, overflowed }
+    return v, true, overflowed
 }
 
 // intTypeWidthAndSign returns (bitWidth, isSigned) for an integer builtin
-// type name. Width 0 means the type is not a finite-width integer we range
-// check here (e.g. int64/uint64 — any literal the parser accepted fits).
+// type name. Width 0 means the type is not a finite-width integer recognized
+// by the checker; int and uint are Skink's 32-bit integer types.
 fn intTypeWidthAndSign(name: string) -> (int, bool) {
     if str.Equal(name, "int8") { return 8, true }
     if str.Equal(name, "int16") { return 16, true }
@@ -733,59 +759,86 @@ fn intTypeWidthAndSign(name: string) -> (int, bool) {
     return 0, false
 }
 
-// resolvedIntLiteralExpr unwraps a const reference to its initializer
-// expression so untyped integer constants can be range-checked. It only
-// follows one const link to avoid cycles.
+// resolvedIntLiteralExpr unwraps parentheses and const references to their
+// initializer expressions so untyped integer constants can be range-checked.
+// Const chasing is depth-limited because cyclic const aliases are possible.
 fn resolvedIntLiteralExpr(c: *Checker, e: ast.Expr) -> (ast.Expr, bool) {
+    return resolvedIntLiteralExprDepth(c, e, 0)
+}
+
+// resolvedIntLiteralExprDepth is the depth-limited implementation of
+// resolvedIntLiteralExpr.
+fn resolvedIntLiteralExprDepth(c: *Checker, e: ast.Expr, depth: int) -> (ast.Expr, bool) {
+    if depth > 8 {
+        var zero ast.Expr
+        return zero, false
+    }
     if e.kind == ast.EX_INT { return e, true }
+    if e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        return resolvedIntLiteralExprDepth(c, e.inner[0], depth)
+    }
+    if e.kind == ast.EX_PREFIX && str.Equal(e.prefixOp, "+") && len(e.prefixRight) > 0 {
+        return resolvedIntLiteralExprDepth(c, e.prefixRight[0], depth)
+    }
     if e.kind == ast.EX_PREFIX && str.Equal(e.prefixOp, "-") && len(e.prefixRight) > 0 {
-        _, ok := resolvedIntLiteralExpr(c, e.prefixRight[0])
+        _, ok := resolvedIntLiteralExprDepth(c, e.prefixRight[0], depth)
         if ok { return e, true }
     }
     if e.kind == ast.EX_IDENT {
         cached := c.constExprs.Get(e.ident)
-        if cached.kind != 0 { return cached, true }
+        if cached.kind != 0 {
+            return resolvedIntLiteralExprDepth(c, cached, depth + 1)
+        }
     }
     var zero ast.Expr
     return zero, false
 }
 
-// intLiteralSignedValue returns the magnitude, sign, and ok flag for an
-// integer literal expression (possibly prefix-negated or a const alias).
-fn intLiteralSignedValue(c: *Checker, e: ast.Expr) -> (int64, bool, bool) {
+// intLiteralSignedValue returns (magnitude, negative, syntaxOK, overflowed)
+// for an integer literal expression (possibly parenthesized, signed, or a
+// const alias). Magnitude is uint64 so 2^63 and uint64 boundaries are
+// representable exactly; overflowed records a magnitude beyond uint64.
+fn intLiteralSignedValue(c: *Checker, e: ast.Expr) -> (uint64, bool, bool, bool) {
     resolved, ok := resolvedIntLiteralExpr(c, e)
-    if !ok { return 0, false, false }
+    if !ok { return 0, false, false, false }
     if resolved.kind == ast.EX_INT {
-        mag, ok2 := parseIntLiteralText(resolved.strVal)
-        return mag, false, ok2
+        mag, ok2, overflowed := parseIntLiteralText(resolved.strVal)
+        return mag, false, ok2, overflowed
     }
     if resolved.kind == ast.EX_PREFIX && str.Equal(resolved.prefixOp, "-") && len(resolved.prefixRight) > 0 {
         inner, ok2 := resolvedIntLiteralExpr(c, resolved.prefixRight[0])
         if ok2 {
-            mag, neg, ok3 := intLiteralSignedValue(c, inner)
-            return mag, !neg, ok3
+            mag, neg, ok3, overflowed := intLiteralSignedValue(c, inner)
+            return mag, !neg, ok3, overflowed
         }
     }
-    return 0, false, false
+    return 0, false, false, false
 }
 
 // checkIntLitFits reports a compile error if an integer literal expression
-// does not fit into the target narrow integer type.
+// does not fit into the target integer type. Width-64 types are checked too:
+// uint64 accepts exactly the non-overflowing non-negative uint64 magnitude,
+// while int64 accepts [-2^63, 2^63-1].
 fn checkIntLitFits(c: *Checker, e: ast.Expr, target: TType) {
     if target.kind != TK_BUILTIN {
         return
     }
     width, signed := intTypeWidthAndSign(target.name)
-    if width == 0 || width >= 64 {
+    if width == 0 {
         return
     }
-    mag, neg, ok := intLiteralSignedValue(c, e)
+    mag, neg, ok, overflowed := intLiteralSignedValue(c, e)
     if !ok { return }
+    if overflowed {
+        report(c, str.Concat("constant overflows ", target.name))
+        return
+    }
 
-    // Compute 2^(width-1) using int64 multiplication.
-    var halfPower int64 = 1
+    // Compute powers of two in uint64. This is exact through 2^63; the
+    // unsigned-64 maximum is handled directly rather than computing 2^64.
+    var halfPower uint64 = 1
     for i := 0; i < width - 1; i = i + 1 {
-        halfPower = halfPower * 2
+        halfPower = halfPower * uint64(2)
     }
     if signed {
         if neg {
@@ -794,23 +847,40 @@ fn checkIntLitFits(c: *Checker, e: ast.Expr, target: TType) {
             }
             return
         }
-        // Positive values must fit in [0, halfPower - 1].
-        if mag > halfPower - 1 {
+        // Positive values must fit in [0, 2^(width-1)-1].
+        if mag > halfPower - uint64(1) {
             report(c, str.Concat("constant overflows ", target.name))
         }
         return
     }
-    // Unsigned target.
-    if neg {
+    // Unsigned target. Negative zero is still numerically zero; any other
+    // negative magnitude is outside every unsigned integer type.
+    if neg && mag != uint64(0) {
         report(c, str.Concat("constant overflows ", target.name))
         return
     }
-    var maxUnsigned int64 = 1
-    for i := 0; i < width; i = i + 1 {
-        maxUnsigned = maxUnsigned * 2
+    if width == 64 {
+        // A non-negative, non-overflowing uint64 magnitude necessarily fits.
+        return
     }
-    if mag > maxUnsigned - 1 {
+    var maxUnsigned uint64 = 1
+    for i := 0; i < width; i = i + 1 {
+        maxUnsigned = maxUnsigned * uint64(2)
+    }
+    if mag > maxUnsigned - uint64(1) {
         report(c, str.Concat("constant overflows ", target.name))
+    }
+}
+
+// checkInferredIntLitFits range-checks an integer literal whose type is
+// being inferred. Inferred integer literals have type int (32 bits), so
+// values outside int32 must be rejected before the emitter truncates them.
+// Call this only on inference paths; annotated paths use checkIntLitFits
+// against their explicit target type instead.
+fn checkInferredIntLitFits(c: *Checker, e: ast.Expr) {
+    _, isLit := resolvedIntLiteralExpr(c, e)
+    if isLit {
+        checkIntLitFits(c, e, builtinType("int"))
     }
 }
 
@@ -1895,6 +1965,19 @@ fn checkerIsAssignable(c: *Checker, dst: TType, src: TType) -> bool {
     if isAssignable(dst, src) {
         return true
     }
+    // nil reaches every nilable destination — including named error
+    // structs and aliases of nilable types that the checker-free
+    // isAssignable cannot see through.
+    if src.kind == TK_NIL {
+        return isNilableType(c, dst)
+    }
+    // Assigning to the builtin error type requires a genuinely
+    // error-like source. errorType() declares no methodNames, so the
+    // structural interface loop below would vacuously accept ANY named
+    // or pointer source (`var e error = NotAnError{}` type-checked).
+    if dst.kind == TK_ERROR {
+        return isErrorLike(c, src)
+    }
     // Function types may embed named aliases (e.g. types.Middleware =
     // fn(types.Handler) -> types.Handler): the declared function's
     // signature keeps the alias nominal while the value's signature
@@ -1969,7 +2052,12 @@ fn checkerIsAssignable(c: *Checker, dst: TType, src: TType) -> bool {
     if dst.kind == TK_BUILTIN && str.Equal(dst.name, "string") && src.kind == TK_FUNCTION {
         return true
     }
-    if dst.kind == TK_INTERFACE || dst.kind == TK_ERROR {
+    // Structural interface satisfaction: the source must provide every
+    // method the interface declares. (TK_ERROR is deliberately NOT
+    // handled here — it is checked earlier via isErrorLike, because
+    // errorType() declares no methodNames and this loop would be
+    // vacuous for it.)
+    if dst.kind == TK_INTERFACE {
         typeName := ""
         if src.kind == TK_NAMED {
             typeName = src.name
@@ -2114,6 +2202,39 @@ fn checkerIsAssignable(c: *Checker, dst: TType, src: TType) -> bool {
         }
     }
     return false
+}
+
+// emptyLitCompatible reports whether expr is an empty composite literal
+// (`[]`, `map[]{}`-style, or `set{}`-style with zero elements) that can
+// soundly take the target collection type. Unannotated empty literals
+// type as collections of `any` (there is no contextual typing), which
+// the strict any-narrowing rules reject — but a literal with ZERO
+// elements carries no value that could ever witness the element-type
+// mismatch, so the coercion is sound. This is a typeless-literal rule,
+// NOT a reinstatement of the removed any-narrowing: a non-empty []any
+// value or any []any variable remains unassignable to []T.
+fn emptyLitCompatible(c: *Checker, dst: TType, e: ast.Expr) -> bool {
+    rd := resolveAlias(c, dst)
+    if e.kind == ast.EX_ARRAY_LIT && len(e.arrayElems) == 0 {
+        return rd.kind == TK_ARRAY
+    }
+    if e.kind == ast.EX_MAP_LIT && len(e.mapKeys) == 0 {
+        return rd.kind == TK_MAP
+    }
+    if e.kind == ast.EX_SET_LIT && len(e.setElems) == 0 {
+        return rd.kind == TK_SET
+    }
+    return false
+}
+
+// assignableExpr is checkerIsAssignable plus the expression-aware
+// empty-composite-literal rule. Use it wherever the source expression
+// (not just its type) is available.
+fn assignableExpr(c: *Checker, dst: TType, src: TType, e: ast.Expr) -> bool {
+    if checkerIsAssignable(c, dst, src) {
+        return true
+    }
+    return emptyLitCompatible(c, dst, e)
 }
 
 // resolveAlias follows type alias chains to the underlying type.
@@ -2696,12 +2817,22 @@ fn checkDeclaration(c: *Checker, stmt: ast.Stmt) {
 }
 
 // checkVarDecl infers and updates the type of a module-level var declaration.
+// Annotated declarations keep their annotated type: the first pass registers
+// that type, and replacing it with the initializer's type here would both
+// lose the explicit narrowing and bypass literal range validation.
 fn checkVarDecl(c: *Checker, s: ast.Stmt) {
     if len(s.varValue) > 0 {
         valType := checkExpr(c, s.varValue[0])
+        finalType := valType
+        if len(s.varType) > 0 {
+            finalType = astTypeToType(c, s.varType[0])
+            checkIntLitFits(c, s.varValue[0], finalType)
+        } else if typeEquals(valType, builtinType("int")) {
+            checkInferredIntLitFits(c, s.varValue[0])
+        }
         b := c.scopes[0].bindings.Get(s.varName)
         if b.typ.kind != 0 {
-            b.typ = valType
+            b.typ = finalType
             scopeSet(&c.scopes[0], s.varName, b)
             // The binding's type changed — drop cached qualified-name
             // resolutions that may hold the previous placeholder type.
@@ -2719,6 +2850,13 @@ fn checkConstDecl(c: *Checker, d: ast.Decl) {
             report(c, str.Concat("cannot infer type for constant \"", str.Concat(d.constName, "\"")))
             return
         }
+        // Constants have no type annotation syntax; an integer literal
+        // initializer therefore takes the inferred 32-bit int type even if
+        // the constant is never used. Catching it here prevents the parser's
+        // i32-wrapped intVal from becoming a silently wrong compile-time value.
+        if typeEquals(valType, builtinType("int")) {
+            checkInferredIntLitFits(c, d.constValue[0])
+        }
         b := c.scopes[0].bindings.Get(d.constName)
         if b.typ.kind != 0 {
             b.typ = valType
@@ -2735,6 +2873,9 @@ fn checkConstDecl(c: *Checker, d: ast.Decl) {
             if valType.kind == TK_UNKNOWN {
                 report(c, str.Concat("cannot infer type for constant \"", str.Concat(d.constBlock[i].name, "\"")))
             } else {
+                if typeEquals(valType, builtinType("int")) {
+                    checkInferredIntLitFits(c, d.constBlock[i].value[0])
+                }
                 b := c.scopes[0].bindings.Get(d.constBlock[i].name)
                 if b.typ.kind != 0 {
                     b.typ = valType
@@ -3060,6 +3201,13 @@ fn checkVarStmt(c: *Checker, stmt: ast.Stmt) {
                     itemType = et
                 }
             }
+            if typeEquals(itemType, builtinType("int")) && len(stmt.varValue) > 0 {
+                rhsIndex := 0
+                if len(stmt.varValue) == len(stmt.varNames) && len(stmt.varValue) > 1 {
+                    rhsIndex = i
+                }
+                checkInferredIntLitFits(c, stmt.varValue[rhsIndex])
+            }
             cur := &c.scopes[c.scopeDepth]
             if cur.bindings.Get(stmt.varNames[i]).typ.kind != 0 && anyNew && !str.Equal(stmt.varNames[i], "_") {
                 // Reuse: redeclare by updating the binding's type.
@@ -3074,7 +3222,7 @@ fn checkVarStmt(c: *Checker, stmt: ast.Stmt) {
         annotType := astTypeToType(c, stmt.varType[0])
         if len(stmt.varValue) > 0 {
             valType := checkExpr(c, stmt.varValue[0])
-            if !checkerIsAssignable(c, annotType, valType) {
+            if !assignableExpr(c, annotType, valType, stmt.varValue[0]) {
                 reportAt(c, stmt.line, stmt.col, str.Concat("cannot assign ", str.Concat(typeString(valType), str.Concat(" to ", str.Concat(typeString(annotType), str.Concat(" for variable \"", str.Concat(stmt.varName, "\"")))))))
             }
             checkIntLitFits(c, stmt.varValue[0], annotType)
@@ -3086,6 +3234,11 @@ fn checkVarStmt(c: *Checker, stmt: ast.Stmt) {
             reportAt(c, stmt.line, stmt.col, str.Concat("cannot infer type for variable \"", str.Concat(stmt.varName, "\"")))
             declare(c, stmt.varName, unknownType())
         } else {
+            // Both `x := value` and `var x = value` reach this inferred
+            // branch; a bare integer literal's target type is plain int.
+            if typeEquals(valType, builtinType("int")) {
+                checkInferredIntLitFits(c, stmt.varValue[0])
+            }
             declare(c, stmt.varName, valType)
         }
     } else {
@@ -3120,7 +3273,7 @@ fn checkAssignStmt(c: *Checker, stmt: ast.Stmt) {
         return
     }
     if str.Equal(stmt.assignOp, "=") {
-        if !checkerIsAssignable(c, lvalType, valType) {
+        if !assignableExpr(c, lvalType, valType, stmt.assignValue[0]) {
             reportAt(c, stmt.line, stmt.col, str.Concat("cannot assign ", str.Concat(typeString(valType), str.Concat(" to ", typeString(lvalType)))))
         }
         checkIntLitFits(c, stmt.assignValue[0], lvalType)
@@ -3150,7 +3303,7 @@ fn checkTupleAssignStmt(c: *Checker, stmt: ast.Stmt) {
             if vt.kind == TK_UNKNOWN || lt.kind == TK_UNKNOWN {
                 continue
             }
-            if !checkerIsAssignable(c, lt, vt) {
+            if !assignableExpr(c, lt, vt, stmt.assignValue[i]) {
                 reportAt(c, stmt.line, stmt.col, str.Concat("cannot assign ", str.Concat(typeString(vt), str.Concat(" to ", str.Concat(typeString(lt), str.Concat(" in tuple assignment at position ", itoa(i)))))))
             }
         }
@@ -3204,7 +3357,7 @@ fn checkReturnStmt(c: *Checker, stmt: ast.Stmt) {
             return
         }
         actual := checkExpr(c, stmt.returnValues[0])
-        if actual.kind != TK_UNKNOWN && !checkerIsAssignable(c, exp, actual) {
+        if actual.kind != TK_UNKNOWN && !assignableExpr(c, exp, actual, stmt.returnValues[0]) {
             reportAt(c, stmt.line, stmt.col, str.Concat("return type mismatch: expected ", str.Concat(typeString(exp), str.Concat(", got ", typeString(actual)))))
         }
         checkIntLitFits(c, stmt.returnValues[0], exp)
@@ -3231,7 +3384,7 @@ fn checkReturnStmt(c: *Checker, stmt: ast.Stmt) {
     }
     for i := 0; i < len(stmt.returnValues); i = i + 1 {
         actual := checkExpr(c, stmt.returnValues[i])
-        if actual.kind != TK_UNKNOWN && !checkerIsAssignable(c, expected[i], actual) {
+        if actual.kind != TK_UNKNOWN && !assignableExpr(c, expected[i], actual, stmt.returnValues[i]) {
             reportAt(c, stmt.line, stmt.col, str.Concat("return type mismatch at position ", str.Concat(itoa(i), str.Concat(": expected ", str.Concat(typeString(expected[i]), str.Concat(", got ", typeString(actual)))))))
         }
         checkIntLitFits(c, stmt.returnValues[i], expected[i])
@@ -3827,21 +3980,91 @@ fn checkRecvPrefix(c: *Checker, operand: TType) -> TType {
 // a single const alias to one) whose value is non-negative and fits in the
 // named unsigned type. It lets safe comparisons like `uint == 0` through.
 fn literalExprFitsUnsignedType(c: *Checker, e: ast.Expr, unsignedName: string) -> bool {
-    mag, neg, ok := intLiteralSignedValue(c, e)
-    if !ok || neg { return false }
+    mag, neg, ok, overflowed := intLiteralSignedValue(c, e)
+    if !ok || overflowed { return false }
+    if neg && mag != uint64(0) { return false }
     width, _ := intTypeWidthAndSign(unsignedName)
     if width == 0 { return false }
     if width >= 64 {
-        // Any non-negative value representable by the parser fits in 64 bits.
+        // A non-negative magnitude that did not overflow uint64 fits in 64 bits.
         return true
     }
-    var maxUnsigned int64 = 1
+    var maxUnsigned uint64 = 1
     i := 0
     for i < width {
-        maxUnsigned = maxUnsigned * 2
+        maxUnsigned = maxUnsigned * uint64(2)
         i = i + 1
     }
-    return mag <= maxUnsigned - 1
+    return mag <= maxUnsigned - uint64(1)
+}
+
+// intLiteralInfixOperandChecked range-checks one integer literal operand
+// against the finite-width integer type of the other operand. Untyped
+// literals otherwise always look like i32 to the emitter, so `i32v + 3e9`
+// could silently truncate the literal even though the operation type is i32.
+fn intLiteralInfixOperandChecked(c: *Checker, literalExpr: ast.Expr, otherType: TType) {
+    if otherType.kind != TK_BUILTIN {
+        return
+    }
+    width, _ := intTypeWidthAndSign(otherType.name)
+    if width == 0 {
+        return
+    }
+    _, isLit := resolvedIntLiteralExpr(c, literalExpr)
+    if isLit {
+        checkIntLitFits(c, literalExpr, otherType)
+    }
+}
+
+// isNumericInfixOp reports whether op is an arithmetic, bitwise, shift, or
+// comparison operator whose integer operands participate in width unification.
+fn isNumericInfixOp(op: string) -> bool {
+    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**" { return true }
+    if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" { return true }
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" { return true }
+    return false
+}
+
+// intLiteralFitsType reports whether expr is an integer literal (possibly
+// parenthesized, sign-prefixed, or a const alias) whose value fits the
+// integer type target. This is the non-reporting counterpart of
+// checkIntLitFits, used to decide width adoption: a fitting literal takes
+// the other operand's integer width so that narrow arithmetic wraps at
+// the narrow width (Go-style untyped constants — int8(127) + 1 is an int8
+// operation) instead of widening to int and escaping the value's type.
+fn intLiteralFitsType(c: *Checker, e: ast.Expr, target: TType) -> bool {
+    if target.kind != TK_BUILTIN {
+        return false
+    }
+    width, signed := intTypeWidthAndSign(target.name)
+    if width == 0 {
+        return false
+    }
+    mag, neg, ok, overflowed := intLiteralSignedValue(c, e)
+    if !ok || overflowed {
+        return false
+    }
+    var halfPower uint64 = 1
+    for i := 0; i < width - 1; i = i + 1 {
+        halfPower = halfPower * uint64(2)
+    }
+    if signed {
+        if neg {
+            return mag <= halfPower
+        }
+        return mag <= halfPower - uint64(1)
+    }
+    if neg && mag != uint64(0) {
+        return false
+    }
+    if width == 64 {
+        return true
+    }
+    var maxUnsigned uint64 = 1
+    for i := 0; i < width; i = i + 1 {
+        maxUnsigned = maxUnsigned * uint64(2)
+    }
+    return mag <= maxUnsigned - uint64(1)
 }
 
 // checkInfixExpr type-checks a binary infix expression by operator.
@@ -3852,6 +4075,31 @@ fn checkInfixExpr(c: *Checker, e: ast.Expr) -> TType {
         return unknownType()
     }
     op := e.infixOp
+
+    // Literals in integer infix expressions are constrained by the other
+    // operand's width. This covers inferred-int arithmetic (`x + 3e9`) as
+    // well as narrow operands; literals that fit are accepted silently.
+    if isNumericInfixOp(op) {
+        intLiteralInfixOperandChecked(c, e.infixLeft[0], right)
+        intLiteralInfixOperandChecked(c, e.infixRight[0], left)
+        // Width adoption: a literal that fits the other operand's integer
+        // type takes that type for result-type computation, so narrow
+        // arithmetic wraps at the narrow width (Go-style untyped constant
+        // semantics — the typelessness exists precisely because literals
+        // carry no width of their own). Without this, `int8(127) + 1`
+        // typed as int and evaluated to 128, contradicting the documented
+        // narrow-integer wrap semantics; `int8(100) << 9` likewise typed
+        // as int and never applied the width-8 oversized-shift guard.
+        // Literal-vs-literal pairs are excluded — both stay int.
+        lLit := intLiteralFitsType(c, e.infixLeft[0], right)
+        rLit := intLiteralFitsType(c, e.infixRight[0], left)
+        if rLit && !lLit {
+            right = left
+        }
+        if lLit && !rLit {
+            left = right
+        }
+    }
 
     // Mixed signed/unsigned comparisons are unsafe (unsigned semantics invert
     // ordering for negative signed values). Allow them only when one operand
@@ -3925,6 +4173,33 @@ fn checkAdd(c: *Checker, left: TType, right: TType) -> TType {
     return checkArith(c, "+", left, right)
 }
 
+// widerIntegerType chooses the result type for integer arithmetic on two
+// integer operands. The wider bit width wins. At equal width with different
+// signedness the unsigned type wins: the emitter already selects unsigned
+// division/remainder/shift/compare opcodes when either operand is unsigned
+// (C-style usual arithmetic conversion), so the checker's result type must
+// describe that same unsigned operation rather than depending on operand order.
+fn widerIntegerType(left: TType, right: TType) -> TType {
+    leftWidth, leftSigned := intTypeWidthAndSign(left.name)
+    rightWidth, rightSigned := intTypeWidthAndSign(right.name)
+    if leftWidth == 0 || rightWidth == 0 {
+        return left
+    }
+    if rightWidth > leftWidth {
+        return right
+    }
+    if leftWidth > rightWidth {
+        return left
+    }
+    if leftSigned != rightSigned {
+        if !leftSigned {
+            return left
+        }
+        return right
+    }
+    return left
+}
+
 // checkArith type-checks arithmetic operators on numeric operands.
 fn checkArith(c: *Checker, op: string, left: TType, right: TType) -> TType {
     if !isNumeric(left) || !isNumeric(right) {
@@ -3934,7 +4209,7 @@ fn checkArith(c: *Checker, op: string, left: TType, right: TType) -> TType {
     if typeEquals(left, builtinType("float")) || typeEquals(right, builtinType("float")) {
         return builtinType("float")
     }
-    return left
+    return widerIntegerType(left, right)
 }
 
 // checkPower type-checks the ** operator on numeric operands.
@@ -3946,7 +4221,7 @@ fn checkPower(c: *Checker, left: TType, right: TType) -> TType {
     if typeEquals(left, builtinType("float")) || typeEquals(right, builtinType("float")) {
         return builtinType("float")
     }
-    return left
+    return widerIntegerType(left, right)
 }
 
 // checkComparison type-checks ordering comparisons on numeric or string operands.
@@ -3975,26 +4250,27 @@ fn checkEquality(c: *Checker, op: string, left: TType, right: TType) -> TType {
         } else {
             nonNil = left
         }
-        if nonNil.kind == TK_ERROR || (nonNil.kind == TK_BUILTIN && str.Equal(nonNil.name, "string")) {
-            return builtinType("bool")
-        }
-        // Allow nil comparison for named struct types that have a
-        // `message: string` field (e.g. errors.Error). The emitter
-        // handles this by comparing the message field to null.
-        if nonNil.kind == TK_NAMED {
-            sd := c.structs.Get(nonNil.name)
-            if sd.kind != 0 {
-                for fi := 0; fi < len(sd.structFields); fi = fi + 1 {
-                    if str.Equal(sd.structFields[fi].name, "message") {
-                        return builtinType("bool")
-                    }
-                }
-            }
-        }
-        if nonNil.kind == TK_POINTER || nonNil.kind == TK_ARRAY || nonNil.kind == TK_CHAN || nonNil.kind == TK_MAP || nonNil.kind == TK_FUNCTION || nonNil.kind == TK_ANY {
+        // Centralized nilability: every pointer-like type (pointer,
+        // slice, set, map, chan, tensor, fn, interface, any), string,
+        // the builtin error type, and genuine error structs may be
+        // nil-compared. A struct merely HAVING a `message` field is no
+        // longer enough — it must be error-like (message: string plus
+        // an Error method returning string).
+        if isNilableType(c, nonNil) {
             return builtinType("bool")
         }
         report(c, str.Concat("cannot compare ", str.Concat(typeString(nonNil), " with nil")))
+        return unknownType()
+    }
+    // error == error is rejected: the builtin error type lowers to the
+    // errors.Error struct shape, so a value comparison would compile to
+    // invalid or nonsensical struct equality, and errors carry no
+    // meaningful identity. Compare against nil, or compare contents
+    // (e.g. errors.Is).
+    leftRes := resolveAlias(c, left)
+    rightRes := resolveAlias(c, right)
+    if leftRes.kind == TK_ERROR && rightRes.kind == TK_ERROR {
+        report(c, str.Concat("cannot compare error values with ", str.Concat(op, "; compare with nil or use errors.Is")))
         return unknownType()
     }
     if !typeEquals(left, right) {
@@ -4043,7 +4319,7 @@ fn checkBitwise(c: *Checker, op: string, left: TType, right: TType) -> TType {
         report(c, str.Concat("bitwise operator ", str.Concat(op, " requires integer operands")))
         return unknownType()
     }
-    return left
+    return widerIntegerType(left, right)
 }
 
 // checkMatmul type-checks the @ matrix-multiply operator on tensors.
@@ -5133,6 +5409,12 @@ fn checkTypeCast(c: *Checker, e: ast.Expr) -> TType {
         return castType
     }
     if isNumeric(castType) && isNumeric(argType) {
+        // A constant conversion is still a conversion to a finite-width
+        // target: int64(5000000000) is valid, but a literal outside that
+        // target's range must not be truncated silently. Runtime-value
+        // conversions keep their normal wrapping machine semantics because
+        // checkIntLitFits only recognizes literal expressions.
+        checkIntLitFits(c, e.callArgs[0], castType)
         return castType
     }
     if typeEquals(castType, builtinType("bool")) && (isInteger(argType) || typeEquals(argType, builtinType("float"))) {
@@ -5637,7 +5919,7 @@ fn checkCallArgsWithTypes(c: *Checker, e: ast.Expr, fnType: TType, skipReceiver:
         }
         paramIdx := paramStart + i
         if paramIdx < len(fnType.params) {
-            if !checkerIsAssignable(c, fnType.params[paramIdx], argType) {
+            if !assignableExpr(c, fnType.params[paramIdx], argType, e.callArgs[i]) {
                 report(c, str.Concat("argument ", str.Concat(itoa(i + 1), str.Concat(" type mismatch: expected ", str.Concat(typeString(fnType.params[paramIdx]), str.Concat(", got ", typeString(argType)))))))
             }
             checkIntLitFits(c, e.callArgs[i], fnType.params[paramIdx])
@@ -6366,18 +6648,109 @@ fn checkMakeExpr(c: *Checker, e: ast.Expr) -> TType {
 // builtin error type or a named struct carrying a `message` field (the
 // convention errors.Error follows).
 fn isErrorLike(c: *Checker, t: TType) -> bool {
-    if typeEquals(t, errorType()) {
+    t = resolveAlias(c, t)
+    if t.kind == TK_ERROR || t.kind == TK_INTERFACE {
         return true
     }
+    // Pointer-to-error-struct counts: the emitter passes struct values
+    // behind pointers transparently, and one level of indirection is
+    // what a returned-or-stored error commonly looks like. Deeper
+    // indirection is not unwrapped — the emitter has no uniform
+    // representation for it.
+    if t.kind == TK_POINTER {
+        inner := resolveAlias(c, typeOptT(t.elem))
+        if inner.kind == TK_NAMED {
+            return namedStructIsError(c, inner.name)
+        }
+        return false
+    }
     if t.kind == TK_NAMED {
-        sd := c.structs.Get(t.name)
-        if sd.kind != 0 {
-            for fi := 0; fi < len(sd.structFields); fi = fi + 1 {
-                if str.Equal(sd.structFields[fi].name, "message") {
-                    return true
+        return namedStructIsError(c, t.name)
+    }
+    return false
+}
+
+// resolveMethodType looks up the function type of methodName on the
+// (possibly module-qualified) type typeName, mirroring the fallback
+// chain used by the structural interface check: exact qualified key,
+// module-of-type qualified key, short-type-name key, then the bare
+// method name.
+fn resolveMethodType(c: *Checker, typeName: string, methodName: string) -> TType {
+    ft := resolve(c, str.Concat(str.Concat(typeName, "."), methodName))
+    if ft.kind != TK_UNKNOWN {
+        return ft
+    }
+    if str.Contains(typeName, ".") {
+        parts := splitOnLastDot(typeName)
+        ft = resolve(c, str.Concat(str.Concat(parts[0], "."), methodName))
+        if ft.kind != TK_UNKNOWN {
+            return ft
+        }
+    }
+    parts2 := splitOnLastDot(typeName)
+    ft = resolve(c, str.Concat(str.Concat(parts2[1], "."), methodName))
+    if ft.kind != TK_UNKNOWN {
+        return ft
+    }
+    return resolve(c, methodName)
+}
+
+// namedStructIsError reports whether the named struct type is a valid
+// error implementation: it must carry a `message: string` field (the
+// emitter's nil/emptiness probe reads that field as i8* — a
+// non-string message field used to produce invalid IR) AND provide an
+// `Error` method returning string (the Go-style error interface that
+// errors.Error in std/errors.skink canonically implements).
+fn namedStructIsError(c: *Checker, name: string) -> bool {
+    sd := c.structs.Get(name)
+    if sd.kind == 0 {
+        return false
+    }
+    hasMessage := false
+    for fi := 0; fi < len(sd.structFields); fi = fi + 1 {
+        if str.Equal(sd.structFields[fi].name, "message") {
+            if len(sd.structFields[fi].typ) > 0 {
+                ft := resolveAlias(c, astTypeToType(c, sd.structFields[fi].typ[0]))
+                if ft.kind == TK_BUILTIN && str.Equal(ft.name, "string") {
+                    hasMessage = true
                 }
             }
         }
+    }
+    if !hasMessage {
+        return false
+    }
+    mt := resolveMethodType(c, name, "Error")
+    if mt.kind != TK_FUNCTION {
+        return false
+    }
+    if len(mt.retTypes) == 0 {
+        return false
+    }
+    ret := resolveAlias(c, mt.retTypes[0])
+    return ret.kind == TK_BUILTIN && str.Equal(ret.name, "string")
+}
+
+// isNilableType reports whether values of type t can be assigned from
+// or compared against nil. Every kind here lowers to a nullable pointer
+// in the emitter — except the builtin error type and named error
+// structs, which lower to the errors.Error struct shape whose
+// null-or-empty message the emitter's nil comparison probes, and
+// string, which is i8* with null-or-empty nil semantics. TK_TEMPLATE
+// is deliberately excluded: template types are structural constraints
+// used for generic dispatch, not concrete runtime types that a nil
+// value could inhabit, and the emitter has no uniform lowering for
+// comparing them to nil.
+fn isNilableType(c: *Checker, t: TType) -> bool {
+    t = resolveAlias(c, t)
+    if t.kind == TK_POINTER || t.kind == TK_ARRAY || t.kind == TK_SET || t.kind == TK_MAP || t.kind == TK_CHAN || t.kind == TK_TENSOR || t.kind == TK_FUNCTION || t.kind == TK_INTERFACE || t.kind == TK_ERROR || t.kind == TK_ANY {
+        return true
+    }
+    if t.kind == TK_BUILTIN && str.Equal(t.name, "string") {
+        return true
+    }
+    if t.kind == TK_NAMED {
+        return isErrorLike(c, t)
     }
     return false
 }

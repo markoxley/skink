@@ -1,9 +1,11 @@
 // expect: generic arguments use <...>
 module main
+// Probe is a helper for this compile-fail test (expect: generic arguments use <...>).
 fn Probe<T>() -> string {
     var x T
     return "x"
 }
+// main exercises the rejected construct (expect: generic arguments use <...>).
 fn main() -> int {
     _ = Probe[string]()
     return 0

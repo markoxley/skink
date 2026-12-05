@@ -11,7 +11,9 @@
 //          receive, spawn lifetimes, ranges, tagged unions,
 //          panic/recover, slice bounds, writable string literals).
 //
-// Licensed under the Apache License, Version 2.0.
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_regress_test
 
@@ -80,6 +82,7 @@ pub fn TestSwitchString() {
     testing.AssertEqualInt(2, switchOnString(bb), "string switch compares content not pointer")
 }
 
+// switchOnFloat switches on a float value — verifies float case matching.
 fn switchOnFloat(f: float) -> int {
     switch f {
     case 1.5:
@@ -214,6 +217,7 @@ enum RegShape {
     RegEmpty
 }
 
+// shapeArea computes the area of a RegShape via match — exercises enum destructuring.
 fn shapeArea(s: RegShape) -> float {
     return match s {
         RegCircle(r) => 3.14159 * r * r
@@ -238,6 +242,7 @@ fn willPanic() {
     panic("boom")
 }
 
+// caughtRecover calls a panicking function and captures the message via defer/recover.
 fn caughtRecover() -> string {
     defer fn() {
         msg := recover()
@@ -253,6 +258,7 @@ fn caughtRecover() -> string {
 // message out of the panic frame for the test to observe.
 var recoveredMsg: string
 
+// io0Store records a recovered message into recoveredMsg.
 fn io0Store(s: string) {
     recoveredMsg = s
 }
@@ -284,6 +290,7 @@ pub fn TestSpawnMultiArg() {
     testing.AssertEqualInt(42, v, "spawn with two args")
 }
 
+// spawnStringy sends string s on channel ch — spawn-with-args helper.
 fn spawnStringy(ch: chan<string>, s: string) {
     ch <- s
 }

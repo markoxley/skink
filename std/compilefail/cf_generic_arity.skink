@@ -1,8 +1,10 @@
 // expect: generic
 module main
+// id is a helper for this compile-fail test (expect: generic).
 fn id<T>(x: T) -> T {
     return x
 }
+// main exercises the rejected construct (expect: generic).
 fn main() -> int {
     return id<int, int>(5)
 }

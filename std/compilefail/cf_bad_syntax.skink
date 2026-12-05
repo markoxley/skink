@@ -1,5 +1,6 @@
 // expect: unexpected token
 module main
+// main exercises the rejected construct (expect: unexpected token).
 fn main() -> int {
     x := (1 +
     return x

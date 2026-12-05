@@ -10,17 +10,9 @@
 # Author:  Mark Oxley
 # Created: 2026
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
+# SPDX-License-Identifier: MIT
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# See the LICENSE file in the repository root for the full license text.
 
 #
 # release.sh — Build, package, and publish a Skink release to GitHub
@@ -602,11 +594,18 @@ done
 cp -r "${SKINK_HOME_DIR}" "${STAGING_DIR}/std"
 # Remove test files, test fixtures, and stray sync-tool temp files from
 # the distributed stdlib
-find "${STAGING_DIR}/std" -name '*_test.skink' -delete
+find "${STAGING_DIR}/std" -name '*_test*.skink' -delete
 find "${STAGING_DIR}/std" -name '__skink_test_*' -delete
 find "${STAGING_DIR}/std" -name '*.insyncdl' -delete
 rm -rf "${STAGING_DIR}/std/fixture_libmain" "${STAGING_DIR}/std/diamond" \
        "${STAGING_DIR}/std/compilefail" "${STAGING_DIR}/std/regress_helper.skink"
+# Packaging regression guard: the test-discovery pattern is '*_test*.skink'
+# rather than only '*_test.skink', because standalone regression programs
+# such as json_test_marshal_string.skink carry '_test' in the middle. Fail
+# the release rather than shipping test code in the stdlib.
+if find "${STAGING_DIR}/std" -name '*_test*.skink' -print -quit | grep -q .; then
+    fail "test files remain in staged stdlib"
+fi
 
 # Create output dir and archive
 mkdir -p "$OUTPUT_DIR"

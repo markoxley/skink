@@ -110,6 +110,7 @@ fn cfgName(p: string) -> string {
     return p + strconv.Itoa(cfgVN)
 }
 
+// cfgPick returns a random element from pool.
 fn cfgPick(pool: []string) -> string {
     return pool[rand.Intn(len(pool))]
 }

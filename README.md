@@ -88,14 +88,19 @@ The `skink -t` and `skink -b` test/bench modes go through the bundled
 
 ## Building from Source
 
-If you already have a `skink` binary (from the installer or a previous build):
+Building Skink requires a stage-0 `skink` binary because the compiler is
+self-hosting. If `./skink` is missing, `make` downloads the release pinned by
+`stage0.version` into `stage0/` and uses it only as the bootstrap compiler.
+The build does not manufacture a stage-0 compiler from nothing:
 
 ```bash
 make
 ```
 
-This builds the self-hosted compiler using the existing `skink` binary as the
-stage-0 compiler. The resulting `./skink` binary is a full replacement.
+This builds the self-hosted compiler against the canonical in-tree standard
+library in `std/`. The resulting `./skink` binary is a full replacement. See
+[docs/bootstrap.md](docs/bootstrap.md) for the exact provenance and recovery
+procedure.
 
 ### Self-Hosting Verification
 
@@ -119,6 +124,19 @@ This installs `skink`, `skink-lsp`, `skinkfmt`, `scales`, `skinkjs`,
 standard library and C runtime to `~/.local/skink/std/` — the same layout
 `install.sh` uses. Override the root with `make SKINK_PREFIX=/opt/skink install`.
 
+### Companion tools ownership
+
+`scales` (package manager), `skinkjs` (JavaScript transpiler), `skinkcov`
+(coverage reporter), the LSP, and the formatter live in **separate sibling
+repositories** under `../tools/` — they are documented external
+dependencies, not source inside this repo. The `Makefile` builds them from
+the sibling checkouts (`SCALES_DIR ?= ../tools/scales` etc.) when present;
+release archives always ship matched binaries built together, so a fresh
+install is reproducible from the pinned release version in `stage0.version`/
+`version.txt`. See [docs/language-decisions.md](docs/language-decisions.md)
+for language-level semantic decisions (reserved keywords, nil/error rules,
+integer widening, time bases).
+
 ## Project Layout
 
 ```
@@ -134,7 +152,7 @@ skink/
 │   ├── json.skink       JSON encoding/decoding
 │   ├── str.skink        String utilities
 │   ├── os.skink         OS/file operations
-│   ├── ...              (90+ modules total)
+│   ├── ...              (70+ modules total)
 │   └── runtime/         C runtime support files
 ├── install.sh           Curl install script
 ├── release.sh           Release packaging script
@@ -144,4 +162,4 @@ skink/
 
 ## License
 
-MIT
+Skink is licensed under the MIT License. See [LICENSE](LICENSE).

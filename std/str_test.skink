@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module str_test
 
@@ -141,12 +133,14 @@ fn stExpectPanic(f: fn(), what: string) {
     }
 }
 
+// stRepeatOverflow repeats past INT_MAX total bytes — must panic instead of wrapping the size computation (guards VULN-11).
 fn stRepeatOverflow() {
     // 2 * 2e9 bytes exceeds INT_MAX — used to wrap the size computation
     // and memcpy past a tiny allocation (VULN-11).
     _ = str.Repeat("ab", 2000000000)
 }
 
+// stRepeatBoundary hits the n*count == INT_MAX boundary leaving no room for the NUL terminator — must panic.
 fn stRepeatBoundary() {
     // n*count == INT_MAX leaves no room for the NUL terminator.
     _ = str.Repeat("x", 2147483647)

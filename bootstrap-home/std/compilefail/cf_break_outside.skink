@@ -1,6 +1,0 @@
-// expect: break
-module main
-fn main() -> int {
-    break
-    return 0
-}

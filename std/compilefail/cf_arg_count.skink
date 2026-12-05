@@ -1,8 +1,10 @@
 // expect: arguments
 module main
+// add is a helper for this compile-fail test (expect: arguments).
 fn add(a: int, b: int) -> int {
     return a + b
 }
+// main exercises the rejected construct (expect: arguments).
 fn main() -> int {
     return add(1)
 }

@@ -11,7 +11,9 @@
 //          pattern that mis-emitted the alias module's function
 //          signatures with another module's same-named struct type.
 //
-// Licensed under the Apache License, Version 2.0.
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 
 module aliasfix_hub
 

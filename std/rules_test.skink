@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module rules_test
 
@@ -30,6 +22,7 @@ var currentTemp: float = 20.0
 var staticFired: int = 0
 var dynamicFired: int = 0
 
+// SetTemperature sets the global currentTemp read by rule conditions.
 fn SetTemperature(t: float) {
     currentTemp = t
 }
@@ -158,5 +151,39 @@ pub fn TestRulesetDynamicSource() {
     }
     if dynamicFired == 0 {
         Errorf("dynamic rule source did not fire")
+    }
+}
+
+// Greeter is the target type for the positive service-parsing regression
+// test below.
+struct Greeter {
+    prefix: string
+}
+
+// GreeterService exercises valid `service Name for Type { fn ... }`
+// syntax. The strict parser diagnostics (compilefail cf_service_* and
+// cf_ruleset_* fixtures) must not reject this valid form.
+service GreeterService for Greeter {
+    fn greet(self: *Greeter, name: string) -> string {
+        return name
+    }
+}
+
+// IfaceService exercises valid interface-style service syntax
+// (`service Name { fn ... }` with no for-target), which the strict
+// parser must continue to accept.
+service IfaceService {
+    fn dummy() -> int {
+        return 1
+    }
+}
+
+// TestServiceValidSyntax verifies valid service declarations still parse,
+// type-check, and run after the parser became strict about junk tokens,
+// missing names, and malformed for-targets in service/ruleset bodies.
+pub fn TestServiceValidSyntax() {
+    g := Greeter{prefix: "hi"}
+    if g.greet("bob") != "bob" {
+        Errorf("service method call returned wrong result")
     }
 }

@@ -1,3 +1,17 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/fixture_libmain/libmain_test.skink
+// Purpose: Regression test for comp_error.md #116: importing a module containing fn main must not duplicate @_skink_main.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 // libmain_test.skink — regression for comp_error.md #116: compiling a test
 // binary that imports a module containing `fn main` must not produce a
 // duplicate @_skink_main symbol.
@@ -6,6 +20,7 @@ module libmain_test
 import "libmain"
 import "std/testing"
 
+// TestLibMainNoCollision verifies a module containing fn main can still be imported as a library and its functions called.
 pub fn TestLibMainNoCollision() {
     testing.Reset()
     testing.AssertEqualInt(42, libmain.Value(), "library fn call still works")

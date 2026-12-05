@@ -131,6 +131,7 @@ fn innerGreeters() -> []Greeter {
     gs = append(gs, boxIt(newAlpha(5)))
     return gs
 }
+// outerGreeters returns nested slices of Greeter — tests template type escaping in nested generics.
 fn outerGreeters() -> [][]Greeter {
     var all [][]Greeter
     all = append(all, innerGreeters())

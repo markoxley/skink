@@ -1,5 +1,6 @@
 // expect: cannot iterate
 module main
+// main exercises the rejected construct (expect: cannot iterate).
 fn main() -> int {
     for i in 5 {
     }

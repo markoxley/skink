@@ -125,6 +125,7 @@ long long Skink_ui_window_create(const char *title, int w, int h, int flags) {
         uw->ren = SDL_CreateRenderer(uw->win, -1, SDL_RENDERER_SOFTWARE);
     if (!uw->ren) { SDL_DestroyWindow(uw->win); free(uw); return 0; }
 
+    // nk_sdl_init creates the Nuklear context binding this window to its renderer.
     uw->ctx = nk_sdl_init(uw->win, uw->ren);
     {
         struct nk_font_atlas *atlas;
@@ -139,6 +140,7 @@ long long Skink_ui_window_create(const char *title, int w, int h, int flags) {
 }
 
 /* Skink_ui_window_destroy tears down one window. */
+// Skink_ui_window_destroy tears down one window.
 void Skink_ui_window_destroy(long long h) {
     int i; UiWin *w = winOf(h);
     for (i = 0; i < UI_MAX_WINS; i++) if (gWins[i] == w) gWins[i] = 0;
@@ -172,6 +174,7 @@ long long Skink_ui_frame_begin(long long h) {
     return 1;
 }
 
+// Skink_ui_frame_end closes the root panel, renders the frame, and presents it.
 void Skink_ui_frame_end(long long h) {
     UiWin *w = winOf(h);
     nk_end(w->ctx);
@@ -182,12 +185,15 @@ void Skink_ui_frame_end(long long h) {
 }
 
 long long Skink_ui_should_close(long long h) { return winOf(h)->quit; }
+// Skink_ui_request_close marks the window as close-requested.
 void      Skink_ui_request_close(long long h) { winOf(h)->quit = 1; }
+// Skink_ui_set_title sets the window title.
 void      Skink_ui_set_title(long long h, const char *t) { SDL_SetWindowTitle(winOf(h)->win, t); }
 long long Skink_ui_window_w(long long h) { int a, b; SDL_GetWindowSize(winOf(h)->win, &a, &b); return a; }
 long long Skink_ui_window_h(long long h) { int a, b; SDL_GetWindowSize(winOf(h)->win, &a, &b); return b; }
 
 /* Clipboard helpers for the binding/edit layer. */
+// Skink_ui_clipboard_set copies s onto the system clipboard.
 void      Skink_ui_clipboard_set(const char *s) { SDL_SetClipboardText(s ? s : ""); }
 char     *Skink_ui_clipboard_get(void) { char *t = SDL_GetClipboardText(); char *r = strdup(t ? t : ""); SDL_free(t); return r; }
 long long Skink_ui_clipboard_has(void) { return SDL_HasClipboardText() ? 1 : 0; }
@@ -196,22 +202,31 @@ long long Skink_ui_clipboard_has(void) { return SDL_HasClipboardText() ? 1 : 0; 
 /* Layout                                                              */
 /* ------------------------------------------------------------------ */
 
+// Skink_ui_row_dynamic starts a dynamic-height layout row with the given column count.
 void Skink_ui_row_dynamic(long long h, float height, int cols) { nk_layout_row_dynamic(ctxOf(h), height, cols); }
+// Skink_ui_row_static starts a fixed-width layout row with the given item width and column count.
 void Skink_ui_row_static(long long h, float height, int itemW, int cols) { nk_layout_row_static(ctxOf(h), height, (float)itemW, cols); }
+// Skink_ui_row_begin begins a manually sized layout row (dynamic or static).
 void Skink_ui_row_begin(long long h, int isDynamic, float height, int cols) {
     nk_layout_row_begin(ctxOf(h), isDynamic ? NK_DYNAMIC : NK_STATIC, height, cols);
 }
+// Skink_ui_row_push pushes the next column width into the active layout row.
 void Skink_ui_row_push(long long h, float v) { nk_layout_row_push(ctxOf(h), v); }
+// Skink_ui_row_end finishes a manually sized layout row.
 void Skink_ui_row_end(long long h) { nk_layout_row_end(ctxOf(h)); }
+// Skink_ui_space_begin begins an absolute-position layout space.
 void Skink_ui_space_begin(long long h, int isDynamic, float height, int count) {
     nk_layout_space_begin(ctxOf(h), isDynamic ? NK_DYNAMIC : NK_STATIC, height, count);
 }
+// Skink_ui_space_push reserves a rectangle in the active layout space.
 void Skink_ui_space_push(long long h, float x, float y, float w, float ht) {
     nk_layout_space_push(ctxOf(h), nk_rect(x, y, w, ht));
 }
+// Skink_ui_space_end finishes the active layout space.
 void Skink_ui_space_end(long long h) { nk_layout_space_end(ctxOf(h)); }
 
 /* Widget metrics — used by Skink-side hit-testing/bindings. */
+// Skink_ui_widget_bounds writes the current widget's bounds into x/y/w/ht.
 void Skink_ui_widget_bounds(long long h, float *x, float *y, float *w, float *ht) {
     struct nk_rect r = nk_widget_bounds(ctxOf(h));
     *x = r.x; *y = r.y; *w = r.w; *ht = r.h;
@@ -224,13 +239,16 @@ long long Skink_ui_widget_is_hovered(long long h) {
 /* Basic widgets — all return event state to Skink                     */
 /* ------------------------------------------------------------------ */
 
+// Skink_ui_label draws a text label with left/right alignment.
 void Skink_ui_label(long long h, const char *s, int align) {
     nk_label(ctxOf(h), s ? s : "", (nk_flags)(align ? NK_TEXT_RIGHT : NK_TEXT_LEFT));
 }
+// Skink_ui_label_colored draws an RGB-colored text label with left/right alignment.
 void Skink_ui_label_colored(long long h, const char *s, int align, int r, int g, int b) {
     nk_label_colored(ctxOf(h), s ? s : "", (nk_flags)(align ? NK_TEXT_RIGHT : NK_TEXT_LEFT),
                      nk_rgb(r, g, b));
 }
+// Skink_ui_text_wrap draws wrapping multi-line text.
 void Skink_ui_text_wrap(long long h, const char *s) { nk_text_wrap(ctxOf(h), s ? s : "", (int)strlen(s ? s : "")); }
 
 long long Skink_ui_button(long long h, const char *s) {
@@ -262,6 +280,7 @@ long long Skink_ui_selectable(long long h, const char *s, long long selected) {
 long long Skink_ui_slide_int(long long h, long long mn, long long v, long long mx, long long step) {
     return nk_slide_int(ctxOf(h), (int)mn, (int)v, (int)mx, (int)step);
 }
+// Skink_ui_slide_float draws a float slider and returns the updated value.
 double Skink_ui_slide_float(long long h, double mn, double v, double mx, double step) {
     return nk_slide_float(ctxOf(h), (float)mn, (float)v, (float)mx, (float)step);
 }
@@ -306,6 +325,7 @@ char *Skink_ui_edit_text(long long h, long long id) {
         memcpy(out, s, n);
     return out;
 }
+// Skink_ui_edit_set replaces the edit buffer's text (truncated to UI_EDIT_CAP).
 void Skink_ui_edit_set(long long h, long long id, const char *s) {
     UiEdit *e = editFor(winOf(h), (int)id);
     int n = (int)(s ? strlen(s) : 0);
@@ -333,6 +353,7 @@ long long Skink_ui_combo_item_selected(long long h, const char *item) {
     /* selectable variant: also draws a highlight when chosen */
     return nk_combo_item_label(ctxOf(h), item ? item : "", NK_TEXT_LEFT) ? 1 : 0;
 }
+// Skink_ui_combo_end closes the active combo popup.
 void Skink_ui_combo_end(long long h) { nk_combo_end(ctxOf(h)); }
 
 /* ------------------------------------------------------------------ */
@@ -343,6 +364,7 @@ long long Skink_ui_group_begin(long long h, const char *title, long long scrolla
     return nk_group_begin(ctxOf(h), title ? title : "",
                           scrollable ? NK_WINDOW_BORDER : 0) ? 1 : 0;
 }
+// Skink_ui_group_end closes a scrollable group.
 void Skink_ui_group_end(long long h) { nk_group_end(ctxOf(h)); }
 
 /* list_begin sets up a virtualized list; rows [first,last) are drawn by
@@ -363,6 +385,7 @@ long long Skink_ui_list_item(long long h, const char *s, long long selected) {
     nk_selectable_label(ctxOf(h), s ? s : "", NK_TEXT_LEFT, &v);
     return v;
 }
+// Skink_ui_list_end closes the active virtualized list view if one is open.
 void Skink_ui_list_end(long long h) {
     UiWin *w = winOf(h);
     if (w->lvActive) { nk_list_view_end(&w->lv); w->lvActive = 0; }
@@ -378,9 +401,12 @@ long long Skink_ui_tree_begin(long long h, long long id, const char *title, long
     return nk_tree_state_push(w->ctx, node ? NK_TREE_NODE : NK_TREE_TAB,
                               title ? title : "", st) ? 1 : 0;
 }
+// Skink_ui_tree_pop closes the active tree node.
 void Skink_ui_tree_pop(long long h) { nk_tree_pop(ctxOf(h)); }
 
+// Skink_ui_menubar_begin opens the window menubar.
 void Skink_ui_menubar_begin(long long h) { nk_menubar_begin(ctxOf(h)); }
+// Skink_ui_menubar_end closes the window menubar.
 void Skink_ui_menubar_end(long long h) { nk_menubar_end(ctxOf(h)); }
 long long Skink_ui_menu_begin(long long h, const char *label, float w, float hh) {
     return nk_menu_begin_label(ctxOf(h), label ? label : "", NK_TEXT_LEFT,
@@ -389,15 +415,19 @@ long long Skink_ui_menu_begin(long long h, const char *label, float w, float hh)
 long long Skink_ui_menu_item(long long h, const char *label) {
     return nk_menu_item_label(ctxOf(h), label ? label : "", NK_TEXT_LEFT) ? 1 : 0;
 }
+// Skink_ui_menu_end closes the active menu.
 void Skink_ui_menu_end(long long h) { nk_menu_end(ctxOf(h)); }
 
 long long Skink_ui_popup_begin(long long h, const char *title, float x, float y, float w, float hh) {
     return nk_popup_begin(ctxOf(h), NK_POPUP_STATIC, title ? title : "", 0,
                           nk_rect(x, y, w, hh)) ? 1 : 0;
 }
+// Skink_ui_popup_close closes the active popup.
 void Skink_ui_popup_close(long long h) { nk_popup_close(ctxOf(h)); }
+// Skink_ui_popup_end finishes the active popup.
 void Skink_ui_popup_end(long long h) { nk_popup_end(ctxOf(h)); }
 
+// Skink_ui_tooltip draws a tooltip with the given text.
 void Skink_ui_tooltip(long long h, const char *s) { nk_tooltip(ctxOf(h), s ? s : ""); }
 
 /* Color picker: rgba packed 0xRRGGBBAA; returns packed updated value. */

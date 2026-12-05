@@ -1,5 +1,6 @@
 // expect: string
 module main
+// main exercises the rejected construct (expect: string).
 fn main() -> int {
     s := "unterminated
     return 0

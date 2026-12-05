@@ -5,40 +5,80 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/mqtt.skink
-// Purpose: Minimal MQTT 3.1.1 client built on libmosquitto, supporting
-//          publish, subscribe, and event-loop polling.
+// Purpose: Pure-Skink MQTT 3.1.1 client implemented directly over TCP
+//          (std/net). No libmosquitto or other C dependency is used: the
+//          MQTT binary protocol (CONNECT/CONNACK, PUBLISH, SUBSCRIBE/
+//          SUBACK, UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP, DISCONNECT)
+//          is encoded and decoded byte-by-byte in Skink.
+//
+//          Protocol coverage:
+//            - CONNECT/CONNACK with clean-session flag and keepalive;
+//              CONNACK refusal codes are surfaced as errors.
+//            - PUBLISH outbound: QoS 0 (fire-and-forget) and QoS 1
+//              (waits for the matching PUBACK). QoS 2 is rejected.
+//            - PUBLISH inbound: QoS 0 dispatched to the OnMessage
+//              callback; QoS 1 dispatched after sending PUBACK.
+//            - SUBSCRIBE/UNSUBSCRIBE with packet-identifier-matched
+//              SUBACK/UNSUBACK waits and granted-QoS parsing.
+//            - PINGREQ keepalive driven from Loop when the connection
+//              has been idle for `keepalive` seconds.
+//            - DISCONNECT clean shutdown.
+//
+//          Limitations (documented, by design):
+//            - No TLS (connect to brokers behind a TLS terminator or on
+//              plaintext 1883); no username/password, will, or retained
+//              messages; QoS 2 unsupported; payload strings are
+//              NUL-terminated C strings, so binary payloads containing
+//              NUL bytes will appear truncated to consumers using
+//              str.Len (the bytes themselves are copied verbatim).
+//            - The client never blocks forever: all socket operations
+//              run under timeouts; malformed or truncated server data
+//              produces a clean error.
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module mqtt
 
 import "std/errors"
 import "std/libc"
+import "std/net"
 import "std/str"
+import "std/time"
 
-extern fn mosquitto_lib_init() -> int
-extern fn mosquitto_lib_cleanup() -> int
-extern fn mosquitto_new(id: string, clean_session: bool, obj: int64) -> int64
-extern fn mosquitto_destroy(mosq: int64)
-extern fn mosquitto_connect(mosq: int64, host: string, port: int, keepalive: int) -> int
-extern fn mosquitto_disconnect(mosq: int64) -> int
-extern fn mosquitto_publish(mosq: int64, mid: int64, topic: string, payloadlen: int, payload: string, qos: int, retain: bool) -> int
-extern fn mosquitto_subscribe(mosq: int64, mid: int64, topic: string, qos: int) -> int
-extern fn mosquitto_loop_start(mosq: int64) -> int
-extern fn mosquitto_loop_stop(mosq: int64, force: bool) -> int
-extern fn mosquitto_loop(mosq: int64, timeout: int, max_packets: int) -> int
+// Raw byte access into malloc'd frame buffers (MQTT frames embed NUL
+// bytes in length prefixes, so frames are built as raw memory, not as
+// NUL-terminated Skink strings).
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+// MQTT 3.1.1 control packet type codes (high nibble of the fixed header).
+const pktConnect = 1
+const pktConnack = 2
+const pktPublish = 3
+const pktPuback = 4
+const pktSubscribe = 8
+const pktSuback = 9
+const pktUnsubscribe = 10
+const pktUnsuback = 11
+const pktPingreq = 12
+const pktPingresp = 13
+const pktDisconnect = 14
+
+// readPacket status codes.
+const rdOK = 0        // a full packet was read
+const rdTimeout = 1   // no data arrived before the socket timeout
+const rdClosed = 2    // the server closed the connection
+const rdTruncated = 3 // the stream ended or timed out mid-packet
+const rdMalformed = 4 // the remaining-length encoding was invalid
+
+// Maximum accepted packet body size (the protocol hard cap is 256 MiB
+// via the 4-byte remaining-length varint; enforced to avoid absurd
+// allocations on corrupt data).
+const maxPacketBody = 268435455
 
 // Message represents a received MQTT message with its topic and payload.
 pub struct Message {
@@ -46,101 +86,594 @@ pub struct Message {
     payload: string  // the payload
 }
 
-// Client wraps a libmosquitto handle for MQTT communication.
+// MessageHandler is the callback signature for inbound messages; see
+// Client.SetOnMessage. It is invoked synchronously from inside Loop (or
+// the PUBACK/SUBACK wait inside Publish/Subscribe), so it must be fast
+// and must not call back into the same Client.
+pub type MessageHandler = fn(Message)
+
+// Client is a pure-Skink MQTT 3.1.1 client over a TCP connection.
+// Create with NewClient, then Connect.
 pub struct Client {
-    handle: int64  // the handle
-    host: string  // the host
-    port: int  // the port
+    handle: int64  // legacy API-surface field: 1 while the client object is open, 0 after Close
+    host: string  // the broker host
+    port: int  // the broker port
+    conn: net.Connection  // the underlying TCP connection
+    clientId: string  // the MQTT client identifier sent in CONNECT
+    keepalive: int  // keepalive in seconds advertised to the broker
+    nextPacketId: int  // next packet identifier for QoS>0 exchanges
+    connected: bool  // whether the MQTT session is established
+    lastSendUnix: int  // last time (unix seconds) any packet was sent
+    lastPubAck: int  // packet identifier of the most recently received PUBACK
+    hasOnMessage: bool  // whether onMessage holds a valid callback
+    onMessage: MessageHandler  // inbound message callback
 
-    // Connect establishes a connection to the MQTT broker with a 60s keepalive.
+    // SetOnMessage registers the callback invoked for each inbound
+    // PUBLISH message processed by Loop. Only one callback is retained;
+    // the last registration wins.
+    pub fn SetOnMessage(self: *Client, cb: MessageHandler) {
+        self.onMessage = cb
+        self.hasOnMessage = true
+    }
+
+    // SetKeepalive overrides the keepalive interval (seconds) sent in
+    // CONNECT and used by Loop to decide when to emit PINGREQ. Must be
+    // called before Connect to affect the advertised value.
+    pub fn SetKeepalive(self: *Client, seconds: int) {
+        self.keepalive = seconds
+    }
+
+    // sendPacket frames body (bodyLen raw bytes) with the fixed header
+    // for the given type-and-flags byte, encodes the remaining-length
+    // varint, and writes everything to the socket. It only marks
+    // lastSendUnix after a complete, successful write.
+    fn sendPacket(self: *Client, typeFlags: int, body: string, bodyLen: int) -> errors.Error {
+        hdr := libc.malloc(8)
+        Skink_mem_write_byte(hdr, int64(0), typeFlags)
+        // Encode the remaining length as the MQTT variable-byte integer:
+        // 7 bits per byte, continuation bit 0x80, little-endian groups.
+        pos := 1
+        rl := bodyLen
+        for {
+            digit := rl % 128
+            rl = rl / 128
+            if rl > 0 {
+                digit = digit | 128
+            }
+            Skink_mem_write_byte(hdr, int64(pos), digit)
+            pos = pos + 1
+            if rl == 0 {
+                break
+            }
+        }
+        n := self.conn.SendAll(hdr, pos)
+        libc.free(hdr)
+        if n != pos {
+            return errors.New("send failed")
+        }
+        if bodyLen > 0 {
+            m := self.conn.SendAll(body, bodyLen)
+            if m != bodyLen {
+                return errors.New("send failed")
+            }
+        }
+        self.lastSendUnix = time.Timestamp()
+        return errors.None()
+    }
+
+    // readOneByte reads exactly one byte from the socket into hb.
+    // Returns 1 on success, 0 on orderly close, -1 on timeout/error.
+    fn readOneByte(self: *Client, hb: string) -> int {
+        return self.conn.Read(hb, 1)
+    }
+
+    // readPacket reads one full MQTT control packet.
+    // Returns (typeFlags, body, bodyLen, status): on rdOK the body is a
+    // freshly malloc'd buffer of exactly bodyLen bytes (plus a trailing
+    // NUL for convenience) which the caller must free; on any other
+    // status body is "" and must not be freed. rdTimeout means no data
+    // arrived at all before the socket receive timeout; rdTruncated
+    // means the stream ended partway through a packet — always a
+    // protocol-level error.
+    fn readPacket(self: *Client) -> (int, string, int, int) {
+        hb := libc.malloc(8)
+        n := self.readOneByte(hb)
+        if n == 0 {
+            libc.free(hb)
+            return 0, "", 0, rdClosed
+        }
+        if n < 0 {
+            libc.free(hb)
+            return 0, "", 0, rdTimeout
+        }
+        typeFlags := Skink_mem_byte(hb, int64(0))
+        // Decode the remaining-length variable-byte integer: at most 4
+        // bytes, and the 4th must not carry a continuation bit.
+        bodyLen := 0
+        mult := 1
+        count := 0
+        for {
+            nn := self.readOneByte(hb)
+            if nn <= 0 {
+                libc.free(hb)
+                return 0, "", 0, rdTruncated
+            }
+            digit := Skink_mem_byte(hb, int64(0))
+            bodyLen = bodyLen + (digit & 127) * mult
+            count = count + 1
+            if (digit & 128) == 0 {
+                break
+            }
+            if count >= 4 {
+                libc.free(hb)
+                return 0, "", 0, rdMalformed
+            }
+            mult = mult * 128
+        }
+        libc.free(hb)
+        if bodyLen > maxPacketBody {
+            return 0, "", 0, rdMalformed
+        }
+        // Even a zero-length body gets a 1-byte allocation so callers
+        // can unconditionally free the returned buffer.
+        body := libc.malloc(bodyLen + 1)
+        got := 0
+        for got < bodyLen {
+            nn := self.conn.Read(string(int64(body) + int64(got)), bodyLen - got)
+            if nn <= 0 {
+                libc.free(body)
+                return 0, "", 0, rdTruncated
+            }
+            got = got + nn
+        }
+        // NUL-terminate for convenient string use; the bytes themselves
+        // may still contain embedded NULs.
+        Skink_mem_write_byte(body, int64(bodyLen), 0)
+        return typeFlags, body, bodyLen, rdOK
+    }
+
+    // handlePacket processes one inbound control packet: dispatching
+    // PUBLISH messages to the OnMessage callback (acknowledging QoS 1),
+    // recording PUBACKs, and answering the rare server-initiated
+    // PINGREQ. Unknown or normally-synchronous packets (CONNACK, SUBACK,
+    // UNSUBACK, PINGRESP) are ignored here. body may be "" when
+    // bodyLen is 0.
+    fn handlePacket(self: *Client, typeFlags: int, body: string, bodyLen: int) -> errors.Error {
+        ptype := (typeFlags >> 4) & 15
+        if ptype == pktPublish {
+            if bodyLen < 2 {
+                return errors.New("malformed PUBLISH packet")
+            }
+            topicLen := (Skink_mem_byte(body, int64(0)) << 8) | Skink_mem_byte(body, int64(1))
+            if topicLen + 2 > bodyLen {
+                return errors.New("malformed PUBLISH topic")
+            }
+            qos := (typeFlags >> 1) & 3
+            pos := 2 + topicLen
+            pid := 0
+            if qos > 0 {
+                if pos + 2 > bodyLen {
+                    return errors.New("malformed PUBLISH packet id")
+                }
+                pid = (Skink_mem_byte(body, int64(pos)) << 8) | Skink_mem_byte(body, int64(pos + 1))
+                pos = pos + 2
+            }
+            topic := copyBytes(string(int64(body) + int64(2)), topicLen)
+            payloadLen := bodyLen - pos
+            payload := ""
+            if payloadLen > 0 {
+                payload = copyBytes(string(int64(body) + int64(pos)), payloadLen)
+            }
+            // Acknowledge QoS 1 before dispatch so a slow callback does
+            // not leave the broker hanging. (QoS 2 is not supported:
+            // brokers are never offered it because Subscribe always
+            // requests the QoS the caller passed, max 1.)
+            if qos == 1 {
+                ack := libc.malloc(2)
+                Skink_mem_write_byte(ack, int64(0), (pid >> 8) & 255)
+                Skink_mem_write_byte(ack, int64(1), pid & 255)
+                self.sendPacket(pktPuback << 4, ack, 2)
+                libc.free(ack)
+            }
+            if self.hasOnMessage {
+                self.onMessage(Message{topic: topic, payload: payload})
+            }
+            return errors.None()
+        }
+        if ptype == pktPuback {
+            if bodyLen >= 2 {
+                self.lastPubAck = (Skink_mem_byte(body, int64(0)) << 8) | Skink_mem_byte(body, int64(1))
+            }
+            return errors.None()
+        }
+        if ptype == pktPingreq {
+            // Brokers do not normally ping clients, but answering costs
+            // nothing and keeps exotic peers happy.
+            return self.sendPacket(pktPingresp << 4, "", 0)
+        }
+        // CONNACK/PUBACK-else/SUBACK/UNSUBACK/PINGRESP and anything else:
+        // nothing to do in asynchronous processing.
+        return errors.None()
+    }
+
+    // pumpUntil reads and processes inbound packets until one of type
+    // wantType carrying packet identifier wantPid arrives, returning its
+    // body (caller frees). Other packets are dispatched through
+    // handlePacket so inbound PUBLISH messages are never dropped while
+    // synchronously waiting for an ack. Gives up with an error after
+    // maxIter empty/failed reads so the client can never hang forever.
+    fn pumpUntil(self: *Client, wantType: int, wantPid: int, maxIter: int) -> (string, int, errors.Error) {
+        iter := 0
+        for {
+            iter = iter + 1
+            if iter > maxIter {
+                return "", 0, errors.New("timed out waiting for broker ack")
+            }
+            tf, body, blen, st := self.readPacket()
+            if st == rdTimeout {
+                // Socket-level receive timeout: count it and retry.
+                continue
+            }
+            if st != rdOK {
+                return "", 0, errors.New("connection failed while waiting for broker ack")
+            }
+            ptype := (tf >> 4) & 15
+            if ptype == wantType && blen >= 2 {
+                pid := (Skink_mem_byte(body, int64(0)) << 8) | Skink_mem_byte(body, int64(1))
+                if pid == wantPid {
+                    return body, blen, errors.None()
+                }
+            }
+            herr := self.handlePacket(tf, body, blen)
+            libc.free(body)
+            if herr.message != "" {
+                return "", 0, herr
+            }
+        }
+        return "", 0, errors.New("timed out waiting for broker ack")
+    }
+
+    // allocPacketId returns the next packet identifier (1..65535),
+    // wrapping within the valid MQTT range.
+    fn allocPacketId(self: *Client) -> int {
+        pid := self.nextPacketId
+        self.nextPacketId = self.nextPacketId + 1
+        if self.nextPacketId > 65535 {
+            self.nextPacketId = 1
+        }
+        return pid
+    }
+
+    // Connect establishes the TCP connection to the broker and performs
+    // the MQTT CONNECT/CONNACK handshake with the clean-session flag.
+    // A refusal return code in CONNACK is reported as an error naming
+    // the numeric code. The handshake runs under a 10 second socket
+    // timeout so a silent peer can never hang the caller.
     pub fn Connect(self: *Client) -> errors.Error {
-        if self.handle == 0 {
+        if self.handle == 0 || self.port <= 0 || str.Len(self.host) == 0 {
             return errors.New("invalid client")
         }
-        // keepalive of 60 seconds is the MQTT default.
-        rc := mosquitto_connect(self.handle, self.host, self.port, 60)
-        if rc == 0 {
-            return errors.New("")
+        conn, cerr := net.ConnectWithTimeout(self.host, self.port, 5000)
+        if cerr.message != "" {
+            return errors.New("connect failed (TCP)")
         }
-        return errors.New("connect failed")
+        self.conn = conn
+        // Generous handshake timeout; Loop applies its own afterwards.
+        self.conn.SetTimeouts(10000, 10000)
+
+        // Variable header: protocol name "MQTT", level 4, connect flags
+        // (clean session only), keepalive. Payload: client identifier.
+        cidLen := str.Len(self.clientId)
+        bodyLen := 10 + 2 + cidLen
+        body := libc.malloc(bodyLen + 1)
+        Skink_mem_write_byte(body, int64(0), 0)
+        Skink_mem_write_byte(body, int64(1), 4)
+        Skink_mem_write_byte(body, int64(2), 77)  // 'M'
+        Skink_mem_write_byte(body, int64(3), 81)  // 'Q'
+        Skink_mem_write_byte(body, int64(4), 84)  // 'T'
+        Skink_mem_write_byte(body, int64(5), 84)  // 'T'
+        Skink_mem_write_byte(body, int64(6), 4)   // protocol level 4 = MQTT 3.1.1
+        Skink_mem_write_byte(body, int64(7), 2)   // clean session flag
+        Skink_mem_write_byte(body, int64(8), (self.keepalive >> 8) & 255)
+        Skink_mem_write_byte(body, int64(9), self.keepalive & 255)
+        writeUtf(body, 10, self.clientId)
+        serr := self.sendPacket(pktConnect << 4, body, bodyLen)
+        libc.free(body)
+        if serr.message != "" {
+            self.conn.Close()
+            return serr
+        }
+
+        tf, rbody, rblen, st := self.readPacket()
+        if st != rdOK {
+            self.conn.Close()
+            return errors.New("connect failed (no CONNACK from broker)")
+        }
+        ptype := (tf >> 4) & 15
+        if ptype != pktConnack || rblen != 2 {
+            libc.free(rbody)
+            self.conn.Close()
+            return errors.New("connect failed (malformed CONNACK)")
+        }
+        rc := Skink_mem_byte(rbody, int64(1))
+        libc.free(rbody)
+        if rc != 0 {
+            self.conn.Close()
+            if rc == 1 {
+                return errors.New("connection refused: unacceptable protocol version")
+            }
+            if rc == 2 {
+                return errors.New("connection refused: identifier rejected")
+            }
+            if rc == 3 {
+                return errors.New("connection refused: server unavailable")
+            }
+            if rc == 4 {
+                return errors.New("connection refused: bad user name or password")
+            }
+            return errors.New("connection refused: not authorized")
+        }
+        self.connected = true
+        return errors.None()
     }
 
-    // Disconnect cleanly closes the MQTT broker connection.
+    // Disconnect sends a clean MQTT DISCONNECT packet and closes the
+    // underlying socket.
     pub fn Disconnect(self: *Client) -> errors.Error {
-        if self.handle == 0 {
+        if !self.connected {
             return errors.New("invalid client")
         }
-        rc := mosquitto_disconnect(self.handle)
-        if rc == 0 {
-            return errors.New("")
+        serr := self.sendPacket(pktDisconnect << 4, "", 0)
+        self.conn.Close()
+        self.connected = false
+        if serr.message != "" {
+            return errors.New("disconnect failed")
         }
-        return errors.New("disconnect failed")
+        return errors.None()
     }
 
-    // Publish sends a message to the given topic with the specified QoS level.
+    // Publish sends a message to the given topic. QoS 0 is
+    // fire-and-forget; QoS 1 waits for the broker's matching PUBACK
+    // (dispatching any interleaved inbound messages). QoS 2 is not
+    // supported and returns an error, as do negative/out-of-range qos
+    // values. Payloads are length-prefixed on the wire but, as Skink
+    // strings, cannot contain NUL bytes on the outbound path.
     pub fn Publish(self: *Client, topic: string, payload: string, qos: int) -> errors.Error {
-        if self.handle == 0 {
+        if !self.connected {
             return errors.New("invalid client")
         }
-        n := str.Len(payload)
-        // retain=false: do not instruct the broker to retain this message.
-        rc := mosquitto_publish(self.handle, 0, topic, n, payload, qos, false)
-        if rc == 0 {
-            return errors.New("")
+        if qos < 0 || qos > 2 {
+            return errors.New("invalid qos")
         }
-        return errors.New("publish failed")
+        if qos == 2 {
+            return errors.New("qos 2 not supported")
+        }
+        topicLen := str.Len(topic)
+        payloadLen := str.Len(payload)
+        pid := 0
+        bodyLen := 2 + topicLen + payloadLen
+        if qos == 1 {
+            pid = self.allocPacketId()
+            bodyLen = bodyLen + 2
+        }
+        body := libc.malloc(bodyLen + 1)
+        pos := writeUtf(body, 0, topic)
+        if qos == 1 {
+            Skink_mem_write_byte(body, int64(pos), (pid >> 8) & 255)
+            Skink_mem_write_byte(body, int64(pos + 1), pid & 255)
+            pos = pos + 2
+        }
+        if payloadLen > 0 {
+            libc.memcpy(string(int64(body) + int64(pos)), payload, int64(payloadLen))
+        }
+        typeFlags := (pktPublish << 4) | (qos << 1)
+        serr := self.sendPacket(typeFlags, body, bodyLen)
+        libc.free(body)
+        if serr.message != "" {
+            return errors.New("publish failed")
+        }
+        if qos == 1 {
+            // Wait for the matching PUBACK, pumping inbound packets in
+            // the meantime. The socket timeout is 1s per read and
+            // pumpUntil bounds the total iterations, so this terminates.
+            self.conn.SetTimeouts(1000, 1000)
+            wbody, _, werr := self.pumpUntil(pktPuback, pid, 10)
+            if werr.message != "" {
+                return errors.New("publish failed (no PUBACK)")
+            }
+            libc.free(wbody)
+        }
+        return errors.None()
     }
 
-    // Subscribe registers interest in a topic at the given QoS level.
+    // Subscribe registers interest in a topic filter at the given QoS
+    // level and waits for the broker's SUBACK, returning an error if the
+    // broker reports failure (granted QoS 0x80) or no matching SUBACK
+    // arrives in time.
     pub fn Subscribe(self: *Client, topic: string, qos: int) -> errors.Error {
-        if self.handle == 0 {
+        if !self.connected {
             return errors.New("invalid client")
         }
-        rc := mosquitto_subscribe(self.handle, 0, topic, qos)
-        if rc == 0 {
-            return errors.New("")
+        if qos < 0 {
+            qos = 0
         }
-        return errors.New("subscribe failed")
+        if qos > 1 {
+            qos = 1
+        }
+        pid := self.allocPacketId()
+        topicLen := str.Len(topic)
+        bodyLen := 2 + 2 + topicLen + 1
+        body := libc.malloc(bodyLen + 1)
+        Skink_mem_write_byte(body, int64(0), (pid >> 8) & 255)
+        Skink_mem_write_byte(body, int64(1), pid & 255)
+        pos := writeUtf(body, 2, topic)
+        Skink_mem_write_byte(body, int64(pos), qos)
+        // SUBSCRIBE fixed header carries the required 0010 flags nibble.
+        serr := self.sendPacket((pktSubscribe << 4) | 2, body, bodyLen)
+        libc.free(body)
+        if serr.message != "" {
+            return errors.New("subscribe failed")
+        }
+        self.conn.SetTimeouts(1000, 1000)
+        wbody, wlen, werr := self.pumpUntil(pktSuback, pid, 10)
+        if werr.message != "" {
+            return errors.New("subscribe failed (no SUBACK)")
+        }
+        granted := 128
+        if wlen >= 3 {
+            granted = Skink_mem_byte(wbody, int64(2))
+        }
+        libc.free(wbody)
+        if granted == 128 {
+            return errors.New("subscribe failed (broker rejected)")
+        }
+        return errors.None()
     }
 
-    // Loop runs a single iteration of the MQTT network loop for the given
-    // timeout (in milliseconds), processing one packet.
+    // Unsubscribe removes a subscription for the exact topic filter and
+    // waits for the broker's UNSUBACK.
+    pub fn Unsubscribe(self: *Client, topic: string) -> errors.Error {
+        if !self.connected {
+            return errors.New("invalid client")
+        }
+        pid := self.allocPacketId()
+        topicLen := str.Len(topic)
+        bodyLen := 2 + 2 + topicLen
+        body := libc.malloc(bodyLen + 1)
+        Skink_mem_write_byte(body, int64(0), (pid >> 8) & 255)
+        Skink_mem_write_byte(body, int64(1), pid & 255)
+        writeUtf(body, 2, topic)
+        // UNSUBSCRIBE fixed header carries the required 0010 flags.
+        serr := self.sendPacket((pktUnsubscribe << 4) | 2, body, bodyLen)
+        libc.free(body)
+        if serr.message != "" {
+            return errors.New("unsubscribe failed")
+        }
+        self.conn.SetTimeouts(1000, 1000)
+        wbody, _, werr := self.pumpUntil(pktUnsuback, pid, 10)
+        if werr.message != "" {
+            return errors.New("unsubscribe failed (no UNSUBACK)")
+        }
+        libc.free(wbody)
+        return errors.None()
+    }
+
+    // Loop services the network for up to timeout milliseconds: it emits
+    // a PINGREQ keepalive if the connection has been idle for the
+    // configured keepalive interval, then reads and dispatches inbound
+    // packets (inbound PUBLISH messages go to the OnMessage callback)
+    // until no more data is immediately available. Returns an error if
+    // the broker closes the connection or sends malformed/truncated
+    // data; a quiet connection is not an error.
     pub fn Loop(self: *Client, timeout: int) -> errors.Error {
-        if self.handle == 0 {
+        if !self.connected {
             return errors.New("invalid client")
         }
-        rc := mosquitto_loop(self.handle, timeout, 1)
-        if rc == 0 {
-            return errors.New("")
+        // Keepalive: if we have sent nothing for `keepalive` seconds,
+        // emit a PINGREQ so the broker does not drop the session. The
+        // PINGRESP itself is acknowledged silently by handlePacket.
+        if self.keepalive > 0 {
+            now := time.Timestamp()
+            if now - self.lastSendUnix >= self.keepalive {
+                perr := self.sendPacket(pktPingreq << 4, "", 0)
+                if perr.message != "" {
+                    return errors.New("loop failed (ping)")
+                }
+            }
         }
-        return errors.New("loop failed")
+        if timeout < 1 {
+            timeout = 1
+        }
+        self.conn.SetTimeouts(timeout, 1000)
+        for {
+            tf, body, blen, st := self.readPacket()
+            if st == rdTimeout {
+                // No more data within the timeout: normal, quiet exit.
+                return errors.None()
+            }
+            if st == rdClosed {
+                self.connected = false
+                return errors.New("loop failed (broker closed connection)")
+            }
+            if st == rdMalformed {
+                return errors.New("loop failed (malformed packet)")
+            }
+            if st != rdOK {
+                return errors.New("loop failed (truncated packet)")
+            }
+            herr := self.handlePacket(tf, body, blen)
+            libc.free(body)
+            if herr.message != "" {
+                return herr
+            }
+            // After the first packet, only drain immediately-available
+            // data so Loop honors its timeout budget.
+            self.conn.SetTimeouts(20, 1000)
+        }
+        return errors.None()
     }
 
-    // Close destroys the underlying mosquitto handle and releases resources.
+    // Close releases the underlying socket (if still open) and marks the
+    // client invalid. It is safe to call without Disconnect, though
+    // Disconnect first is the clean MQTT shutdown.
     pub fn Close(self: *Client) {
         if self.handle != 0 {
-            mosquitto_destroy(self.handle)
-            // Null out the handle so subsequent calls fail safely.
+            if self.connected {
+                self.conn.Close()
+                self.connected = false
+            }
             self.handle = 0
         }
     }
 }
 
-// NewClient initializes the mosquitto library and creates a new MQTT client
-// with the given client ID, broker host, and port.
-pub fn NewClient(clientId: string, host: string, port: int) -> (Client, errors.Error) {
-    // Initialize the mosquitto library once per client creation.
-    mosquitto_lib_init()
-    // clean_session=true: the broker will not persist session state.
-    handle := mosquitto_new(clientId, true, 0)
-    if handle == 0 {
-        return Client{handle: 0, host: host, port: port}, errors.New("client creation failed")
+// writeUtf encodes an MQTT UTF-8 string field (2-byte big-endian
+// length prefix followed by the bytes) into buf at pos and returns
+// the position past its end.
+fn writeUtf(buf: string, pos: int, s: string) -> int {
+    n := str.Len(s)
+    Skink_mem_write_byte(buf, int64(pos), (n >> 8) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 1), n & 255)
+    if n > 0 {
+        libc.memcpy(string(int64(buf) + int64(pos + 2)), s, int64(n))
     }
-    return Client{handle: handle, host: host, port: port}, errors.New("")
+    return pos + 2 + n
+}
+
+// copyBytes copies n raw bytes from src into a freshly malloc'd,
+// NUL-terminated buffer.
+fn copyBytes(src: string, n: int) -> string {
+    out := libc.malloc(n + 1)
+    if n > 0 {
+        libc.memcpy(out, src, int64(n))
+    }
+    Skink_mem_write_byte(out, int64(n), 0)
+    return out
+}
+
+// NewClient creates a new MQTT client with the given client ID, broker
+// host, and port. No network activity happens until Connect is called.
+pub fn NewClient(clientId: string, host: string, port: int) -> (Client, errors.Error) {
+    if str.Len(clientId) == 0 {
+        return Client{handle: 0, host: host, port: port}, errors.New("client creation failed (empty client id)")
+    }
+    c := Client{
+        handle: 1,
+        host: host,
+        port: port,
+        clientId: clientId,
+        keepalive: 60,
+        nextPacketId: 1,
+        connected: false,
+        lastSendUnix: 0,
+        lastPubAck: 0,
+        hasOnMessage: false,
+    }
+    return c, errors.None()
 }
 
 // Connect is a convenience wrapper matching the book's
-// `mqtt.Connect(host, port)` usage: it creates a client with a generated
+// `mqtt.Connect(host, port)` usage: it creates a client with a fixed
 // id and connects to the broker.
 pub fn Connect(host: string, port: int) -> (Client, errors.Error) {
     c, err := NewClient("skink-client", host, port)
@@ -151,10 +684,11 @@ pub fn Connect(host: string, port: int) -> (Client, errors.Error) {
     if cerr.message != "" {
         return c, cerr
     }
-    return c, errors.New("")
+    return c, errors.None()
 }
 
-// Cleanup releases all mosquitto library resources. Call once at program exit.
+// Cleanup is retained for API compatibility with the original
+// libmosquitto-backed module. The pure-Skink implementation holds no
+// global state, so it is a no-op.
 pub fn Cleanup() {
-    mosquitto_lib_cleanup()
 }

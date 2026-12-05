@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module testing
 
@@ -43,9 +35,12 @@ pub fn Reset() {
     failed = false
 }
 
-// Errorf records a test failure and prints a message.
+// Errorf records a test failure and prints a message. The message is
+// newline-terminated: print() does not emit one, which concatenated every
+// failure line into a single unreadable line and broke line-oriented
+// output parsers (IDE test integrations).
 pub fn Errorf(msg: string) {
-    print("FAIL: " + msg)
+    println("FAIL: " + msg)
     failed = true
     failCount = failCount + 1
 }
@@ -66,13 +61,37 @@ pub fn Fail() {
     failCount = failCount + 1
 }
 
-// FailNow marks the test as failed and stops execution immediately.
-// This mirrors Go's testing.FailNow() semantics: the test is marked
-// failed and the process aborts via Skink_test_failnow.
+// FailNow marks the test as failed and aborts the current test function
+// immediately by panicking, mirroring Go's testing.FailNow semantics:
+// only the current test stops. When the test runs under a harness that
+// invokes it through RunProtected (both run_tests.sh and skink_test.sh
+// generate such harnesses), execution continues with the next test. The
+// previous implementation _exit(1)ed the whole process, killing the
+// test binary and every remaining test in it (prod_fixes.md #17).
 pub fn FailNow() {
     failed = true
     failCount = failCount + 1
-    Skink_test_failnow("FailNow called")
+    panic("testing.FailNow")
+}
+
+// RunProtected invokes f and converts any panic — a testing.FailNow
+// abort or an unexpected crash — into a recorded test failure instead
+// of a process abort. Generated test harnesses wrap every test function
+// in it so one panicking test can no longer kill an entire suite
+// binary. Failures already recorded by the test itself (failed == true)
+// are not double-counted.
+pub fn RunProtected(f: fn()) {
+    defer fn() {
+        r := recover()
+        if r != nil {
+            print("FAIL: panic in test: " + r + "\n")
+            if !failed {
+                failed = true
+                failCount = failCount + 1
+            }
+        }
+    }()
+    f()
 }
 
 // recordPass increments the pass counter.

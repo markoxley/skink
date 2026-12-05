@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module yaml_test
 
@@ -325,5 +317,353 @@ pub fn TestYamlAutoAPIRoundTrip() {
     }
     if len(dst.ports) != 2 || dst.ports[0] != 1 || dst.ports[1] != 2 {
         Errorf("round trip should preserve the slice")
+    }
+}
+
+// --- Exact integer precision (numRaw lexeme) regressions ---
+// Guard the comp_error.md #161-class defect as applied to YAML: numbers
+// were parsed through an int32 digit loop (overflow beyond ~2^31) and
+// re-marshalled through float64/int truncation, so integers beyond 2^53
+// — and even beyond 2^31 — lost precision silently in both directions.
+// These tests mirror the json_test.skink precision suite.
+
+// yamlBigExpect builds 9007199254740993 (2^53 + 2, not exactly
+// representable in float64) from parts — integer literals this large
+// are risky in the current compiler.
+fn yamlBigExpect() -> int64 {
+    return int64(9007199) * int64(1000000000) + int64(254740993)
+}
+
+// yamlMaxExpect builds math.MaxInt64 (9223372036854775807) from parts.
+fn yamlMaxExpect() -> int64 {
+    return int64(922337203685477580) * int64(10) + int64(7)
+}
+
+// TestYamlInt64Precision guards the big-integer parse regression: the
+// exact digits of a 9007199254740993 scalar must survive parsing
+// (AsInt64) and re-marshalling verbatim.
+pub fn TestYamlInt64Precision() {
+    v, err := yaml.Unmarshal("id: 9007199254740993\n")
+    if err.message != "" {
+        Errorf("unmarshal should succeed")
+        return
+    }
+    id := yaml.ObjectGet(v, "id")
+    if yaml.IsInt(id) == false {
+        Errorf("integer lexeme should report IsInt true")
+    }
+    if yaml.AsInt64(id) != yamlBigExpect() {
+        Errorf("AsInt64 should recover the exact integer beyond 2^53")
+    }
+    if str.Equal(yaml.RawNumber(id), "9007199254740993") == false {
+        Errorf("RawNumber should preserve the exact source digits")
+    }
+    // Marshal of the whole mapping must preserve the exact digits.
+    s := yaml.MarshalValue(v)
+    if str.Contains(s, "9007199254740993") == false {
+        Errorf("marshal should emit the exact integer digits, got " + s)
+    }
+    // FromInt64 must marshal exactly as well.
+    v2 := yaml.FromInt64(yamlBigExpect())
+    if str.Equal(yaml.MarshalValue(v2), "9007199254740993") == false {
+        Errorf("FromInt64 should marshal the exact digits")
+    }
+    if yaml.IsInt(v2) == false {
+        Errorf("FromInt64 value should report IsInt true")
+    }
+    if yaml.AsInt64(v2) != yamlBigExpect() {
+        Errorf("FromInt64 should round-trip through AsInt64")
+    }
+}
+
+// TestYamlInt64Boundaries guards exact round-trips at the int64
+// extremes — the values most exposed to float64 approximation and
+// literal-overflow bugs.
+pub fn TestYamlInt64Boundaries() {
+    v, err := yaml.Unmarshal("v: 9223372036854775807\n")
+    if err.message != "" {
+        Errorf("unmarshal max should succeed")
+        return
+    }
+    fv := yaml.ObjectGet(v, "v")
+    if yaml.AsInt64(fv) != yamlMaxExpect() {
+        Errorf("maxInt64 should parse exactly")
+    }
+    exact, ok := yaml.AsInt64Ok(fv)
+    if ok == false || exact != yamlMaxExpect() {
+        Errorf("maxInt64 should report exact through AsInt64Ok")
+    }
+    s := yaml.MarshalValue(v)
+    if str.Contains(s, "9223372036854775807") == false {
+        Errorf("maxInt64 should marshal exactly, got " + s)
+    }
+
+    v2, err2 := yaml.Unmarshal("v: -9223372036854775808\n")
+    if err2.message != "" {
+        Errorf("unmarshal min should succeed")
+        return
+    }
+    fv2 := yaml.ObjectGet(v2, "v")
+    minExpect := -yamlMaxExpect() - int64(1)
+    if yaml.AsInt64(fv2) != minExpect {
+        Errorf("minInt64 should parse exactly")
+    }
+    // minInt64's magnitude is not representable as a positive int64, so
+    // this guards the negative-accumulation parse path specifically.
+    exactmin, okmin := yaml.AsInt64Ok(fv2)
+    if okmin == false || exactmin != minExpect {
+        Errorf("minInt64 should report exact through AsInt64Ok")
+    }
+    if str.Equal(yaml.MarshalValue(yaml.FromInt64(minExpect)), "-9223372036854775808") == false {
+        Errorf("FromInt64(minInt64) should marshal exactly")
+    }
+    s2 := yaml.MarshalValue(v2)
+    if str.Contains(s2, "-9223372036854775808") == false {
+        Errorf("minInt64 should marshal exactly, got " + s2)
+    }
+}
+
+// TestYamlBeyondInt64Lexeme guards the documented saturation behavior
+// for integer lexemes outside the int64 range: parsing must not crash,
+// the exact lexeme is preserved verbatim (so no data is ever corrupted
+// on the wire), and AsInt64 saturates while AsInt64Ok reports
+// inexactness.
+pub fn TestYamlBeyondInt64Lexeme() {
+    v, err := yaml.Unmarshal("99999999999999999999999")
+    if err.message != "" {
+        Errorf("huge integer lexeme should parse without error")
+        return
+    }
+    if str.Equal(yaml.MarshalValue(v), "99999999999999999999999") == false {
+        Errorf("huge integer lexeme should re-marshal verbatim")
+    }
+    if yaml.AsInt64(v) != yamlMaxExpect() {
+        Errorf("overflowing positive lexeme should saturate to maxInt64")
+    }
+    _, ok := yaml.AsInt64Ok(v)
+    if ok {
+        Errorf("overflowing lexeme should report inexact through AsInt64Ok")
+    }
+    nv, nerr := yaml.Unmarshal("-99999999999999999999999")
+    if nerr.message != "" {
+        Errorf("huge negative integer lexeme should parse without error")
+        return
+    }
+    if yaml.AsInt64(nv) != -yamlMaxExpect()-int64(1) {
+        Errorf("overflowing negative lexeme should saturate to minInt64")
+    }
+    if str.Equal(yaml.MarshalValue(nv), "-99999999999999999999999") == false {
+        Errorf("huge negative lexeme should re-marshal verbatim")
+    }
+}
+
+// TestYamlFloatRoundTrip guards the shortest-round-trip float
+// formatting regression: the old floatToString emitted only the integer
+// part of a float (int32-truncated, at that), so EVERY fractional value
+// and most large ones were destroyed on marshal. Every finite float64
+// must now round-trip exactly.
+pub fn TestYamlFloatRoundTrip() {
+    cases := ["0.1", "1.5e300", "-2.5e-10", "3.141592653589793", "8.25", "0.0001"]
+    for i := 0; i < len(cases); i = i + 1 {
+        src := cases[i]
+        v, err := yaml.Unmarshal(src)
+        if err.message != "" {
+            Errorf("unmarshal should succeed for " + src)
+            continue
+        }
+        out := yaml.MarshalValue(v)
+        v2, err2 := yaml.Unmarshal(out)
+        if err2.message != "" {
+            Errorf("marshal output should reparse for " + src + ": " + out)
+            continue
+        }
+        if yaml.AsNumber(v2) != yaml.AsNumber(v) {
+            Errorf("float should round-trip exactly for " + src + ", got " + out)
+        }
+    }
+    // 0.1 must print in its canonical short form.
+    v01, _ := yaml.Unmarshal("0.1")
+    if str.Equal(yaml.MarshalValue(v01), "0.1") == false {
+        Errorf("0.1 should marshal as 0.1, got " + yaml.MarshalValue(v01))
+    }
+    // FromNumber values (no lexeme) use the same exact formatting.
+    if str.Equal(yaml.MarshalValue(yaml.FromNumber(1.5)), "1.5") == false {
+        Errorf("FromNumber(1.5) should marshal as 1.5")
+    }
+    if str.Equal(yaml.MarshalValue(yaml.FromNumber(42.0)), "42") == false {
+        Errorf("FromNumber(42.0) should marshal as 42")
+    }
+    // pi must survive a FromNumber round-trip exactly (this is the
+    // value the old truncation could never represent).
+    pi := 3.141592653589793
+    pout := yaml.MarshalValue(yaml.FromNumber(pi))
+    pv, perr := yaml.Unmarshal(pout)
+    if perr.message != "" {
+        Errorf("pi marshal output should reparse: " + pout)
+    } else {
+        if yaml.AsNumber(pv) != pi {
+            Errorf("pi should round-trip exactly, got " + pout)
+        }
+    }
+}
+
+// TestYamlNonFinite guards the YAML-specific deviation from json: NaN
+// and infinities are representable in YAML, so they marshal as the YAML
+// 1.2 core-schema tokens ".nan"/".inf"/"-.inf" and parse back as
+// non-finite numbers rather than collapsing to null.
+pub fn TestYamlNonFinite() {
+    z := 0.0
+    nan := z / z
+    if str.Equal(yaml.MarshalValue(yaml.FromNumber(nan)), ".nan") == false {
+        Errorf("NaN should marshal as .nan")
+    }
+    inf := 1.0 / z
+    if str.Equal(yaml.MarshalValue(yaml.FromNumber(inf)), ".inf") == false {
+        Errorf("+Inf should marshal as .inf")
+    }
+    ninf := -1.0 / z
+    if str.Equal(yaml.MarshalValue(yaml.FromNumber(ninf)), "-.inf") == false {
+        Errorf("-Inf should marshal as -.inf")
+    }
+    // And the tokens parse back into non-finite numbers.
+    v, err := yaml.Unmarshal(".inf")
+    if err.message != "" {
+        Errorf(".inf should parse")
+        return
+    }
+    pv := yaml.AsNumber(v)
+    if pv * 0.0 == 0.0 {
+        Errorf(".inf should parse to an infinite value")
+    }
+    vn, _ := yaml.Unmarshal(".nan")
+    nv := yaml.AsNumber(vn)
+    if nv == nv {
+        Errorf(".nan should parse to a NaN value")
+    }
+}
+
+// TestYamlScalarKinds guards the numeric-lexeme classifier: genuine
+// numbers parse as numbers while lookalike strings (dates, version
+// strings, trailing garbage) remain strings — the strict whole-lexeme
+// validation regression.
+pub fn TestYamlScalarKinds() {
+    // Exponent float lexemes are numbers in YAML's core schema (the old
+    // parser treated "1e3" as a string — a documented behavior change).
+    v, _ := yaml.Unmarshal("1e3")
+    if yaml.AsNumber(v) != 1000.0 {
+        Errorf("1e3 should parse as the number 1000")
+    }
+    // Date-like and version-like scalars must stay strings.
+    d, _ := yaml.Unmarshal("2024-01-01")
+    if str.Equal(yaml.AsString(d), "2024-01-01") == false {
+        Errorf("2024-01-01 should remain a string")
+    }
+    ver, _ := yaml.Unmarshal("1.2.3")
+    if str.Equal(yaml.AsString(ver), "1.2.3") == false {
+        Errorf("1.2.3 should remain a string")
+    }
+}
+
+// YamlInt64Box exercises the struct marshal/unmarshal path for int64
+// fields.
+pub struct YamlInt64Box {
+    id: int64
+    ts: int64
+}
+
+// TestYamlStructInt64Field guards the struct-path regression: int64
+// fields previously passed through float64 in both directions,
+// corrupting values beyond 2^53.
+pub fn TestYamlStructInt64Field() {
+    var src YamlInt64Box
+    src.id = yamlBigExpect()
+    src.ts = yamlMaxExpect()
+    s, err := yaml.MarshalStruct(reflect.TypeOf<YamlInt64Box>(src), int64(&src))
+    if err.message != "" {
+        Errorf("MarshalStruct should succeed")
+        return
+    }
+    if str.Contains(s, "9007199254740993") == false {
+        Errorf("struct marshal should emit exact int64 digits, got " + s)
+    }
+    if str.Contains(s, "9223372036854775807") == false {
+        Errorf("struct marshal should emit exact maxInt64 digits, got " + s)
+    }
+    var dst YamlInt64Box
+    err = yaml.UnmarshalStruct(s, reflect.TypeOf<YamlInt64Box>(dst), int64(&dst))
+    if err.message != "" {
+        Errorf("UnmarshalStruct should succeed")
+        return
+    }
+    if dst.id != yamlBigExpect() || dst.ts != yamlMaxExpect() {
+        Errorf("int64 struct fields should round-trip exactly")
+    }
+    // Negative int64 through the auto API.
+    var neg YamlInt64Box
+    neg.id = -yamlMaxExpect() - int64(1)
+    s2, err2 := yaml.Marshal(&neg)
+    if err2.message != "" {
+        Errorf("Marshal(&neg) should succeed")
+        return
+    }
+    if str.Contains(s2, "-9223372036854775808") == false {
+        Errorf("Marshal(&neg) should emit exact minInt64 digits, got " + s2)
+    }
+    var dst2 YamlInt64Box
+    err2 = yaml.UnmarshalInto(s2, &dst2)
+    if err2.message != "" {
+        Errorf("UnmarshalInto should succeed")
+        return
+    }
+    if dst2.id != -yamlMaxExpect()-int64(1) {
+        Errorf("minInt64 struct field should round-trip exactly")
+    }
+}
+
+// YamlFloatBox exercises the struct marshal/unmarshal path for float
+// fields.
+pub struct YamlFloatBox {
+    a: float
+    b: float
+    c: float
+    d: float
+}
+
+// TestYamlStructFloatField guards struct float fields round-tripping
+// exactly through the shortest-round-trip formatting (the old yaml
+// emitted only the integer part of every float field — 0.1 became 0,
+// pi became 3).
+pub fn TestYamlStructFloatField() {
+    var src YamlFloatBox
+    src.a = 0.1
+    src.b = 3.141592653589793
+    src.c = 1.5e300
+    src.d = -2.5e-10
+    s, err := yaml.Marshal(&src)
+    if err.message != "" {
+        Errorf("Marshal should succeed")
+        return
+    }
+    // The shortest-form check: 0.1 must not balloon into 17 digits.
+    if str.Contains(s, "0.1\n") == false && str.Contains(s, "a: 0.1") == false {
+        Errorf("0.1 should marshal in shortest form, got " + s)
+    }
+    var dst YamlFloatBox
+    err = yaml.UnmarshalInto(s, &dst)
+    if err.message != "" {
+        Errorf("UnmarshalInto should succeed on own output, got " + s)
+        return
+    }
+    if dst.a != 0.1 {
+        Errorf("float field a should round-trip exactly")
+    }
+    if dst.b != 3.141592653589793 {
+        Errorf("float field b (pi) should round-trip exactly")
+    }
+    if dst.c != 1.5e300 {
+        Errorf("float field c (1.5e300) should round-trip exactly")
+    }
+    if dst.d != -2.5e-10 {
+        Errorf("float field d (-2.5e-10) should round-trip exactly")
     }
 }

@@ -21,10 +21,16 @@ STDLIB_DIR   ?= $(SKINK_PREFIX)/std
 LSP_DIR      ?= $(abspath ../tools/skink-lsp)
 SCALES_DIR   ?= $(abspath ../tools/scales)
 SKINKJS_DIR  ?= $(abspath ../tools/skinkjs)
+SKINKCOV_DIR ?= $(abspath ../tools/skinkcov)
 
-# Compiler and tool settings
+# Compiler and tool settings. The self-hosted compiler must be built from a
+# known stage-0 release rather than whatever skink happens to be on PATH:
+# otherwise clean checkouts are unbootstrappable and different machines can
+# silently compile different compilers. The pin can still be overridden
+# explicitly with `make STAGE0=/path/to/skink` for cross/bootstrap work.
 SKINK_BIN   := skink
-STAGE0      ?= $(shell command -v skink 2>/dev/null || echo "./skink")
+STAGE0      ?= ./stage0/skink
+STAGE0_VERSION_FILE := stage0.version
 CLANG       ?= clang
 
 # Version file handling
@@ -32,15 +38,15 @@ VERSION_FILE := version.txt
 VERSION_SKINK := version.skink
 
 # Read the current version for display and seeding
-VERSION     ?= $(shell cat $(VERSION_FILE) 2>/dev/null || echo "0.1.7")
+VERSION     ?= $(shell cat $(VERSION_FILE) 2>/dev/null || echo "0.0.0-dev")
 
 # Helper: use sudo if not running as root
 SUDO        := $(shell if [ `id -u` -ne 0 ]; then echo sudo; fi)
 
-# Source directories
-BOOTSTRAP_HOME ?= ./bootstrap-home
-# Install the live std/ + std/runtime/ (what release.sh ships) rather than
-# the bootstrap mirrors — the bootstrap copy is only for stage-0 builds.
+# Source directories. `std/` is the single canonical SKINK_HOME layout: it
+# contains both the standard-library modules and runtime/. The historical
+# bootstrap-home/ and top-level runtime/ mirrors only duplicated these files
+# and made drift possible.
 STD_DIR        ?= ./std
 RUNTIME_DIR    ?= ./std/runtime
 
@@ -63,9 +69,57 @@ RUNTIME_VENDOR := $(wildcard $(RUNTIME_DIR)/vendor/*.h)
 # Default goal must be set before the first concrete target
 .DEFAULT_GOAL := all
 
-# Create an initial version.txt if it does not exist
+# Download the pinned stage-0 compiler. Only the exact `./skink` archive
+# member is extracted, so even a malformed release tarball cannot use tar
+# path traversal here. The published SHA-256 checksum is verified before
+# extraction. This target is deliberately small and independent of install.sh:
+# it is a bootstrap step, not a user installation.
+./stage0/skink: $(STAGE0_VERSION_FILE)
+	@set -e; \
+	version=$$(cat $(STAGE0_VERSION_FILE)); \
+	case "$$(uname -s)" in \
+		Linux) os=linux ;; \
+		Darwin) os=darwin ;; \
+		*) echo "unsupported stage-0 bootstrap OS: $$(uname -s)" >&2; exit 1 ;; \
+	esac; \
+	case "$$(uname -m)" in \
+		x86_64|amd64) arch=x86_64 ;; \
+		arm64|aarch64) arch=arm64 ;; \
+		*) echo "unsupported stage-0 bootstrap architecture: $$(uname -m)" >&2; exit 1 ;; \
+	esac; \
+	archive="skink-$${version}-$${os}-$${arch}.tar.gz"; \
+	url="https://github.com/markoxley/skink/releases/download/v$${version}/$${archive}"; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	echo "Downloading pinned stage-0 compiler v$$version ($$os/$$arch)..."; \
+	curl -fsSL -o "$$tmpdir/$$archive" "$$url"; \
+	curl -fsSL -o "$$tmpdir/$$archive.sha256" "$$url.sha256"; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		(cd "$$tmpdir" && sha256sum -c "$$archive.sha256"); \
+	elif command -v shasum >/dev/null 2>&1; then \
+		(cd "$$tmpdir" && shasum -a 256 -c "$$archive.sha256"); \
+	else \
+		echo "sha256sum or shasum is required to verify stage0" >&2; exit 1; \
+	fi; \
+	mkdir -p "$$tmpdir/extract" ./stage0; \
+	tar -xzf "$$tmpdir/$$archive" -C "$$tmpdir/extract" ./skink; \
+	install -m 755 "$$tmpdir/extract/skink" ./stage0/skink; \
+	./stage0/skink -v >/dev/null; \
+	echo "stage0 ready: ./stage0/skink v$$version"
+
+ifeq ($(STAGE0),./stage0/skink)
+STAGE0_PREREQ := ./stage0/skink
+else
+STAGE0_PREREQ :=
+endif
+
+# version.txt is release-controlled source input. Refuse to invent a
+# version silently: a missing file indicates a broken checkout or release
+# tree, and falling back to a stale hard-coded version produced incorrect
+# compiler version strings in the past.
 $(VERSION_FILE):
-	@echo "0.1.7" > $@
+	@echo "error: $(VERSION_FILE) is missing; restore it before building" >&2
+	@exit 1
 
 # Generate the Skink version module from version.txt
 $(VERSION_SKINK): $(VERSION_FILE)
@@ -80,17 +134,9 @@ $(VERSION_SKINK): $(VERSION_FILE)
 	@echo '// Author:  Mark Oxley' >> $@
 	@echo '// Created: 2026' >> $@
 	@echo '//' >> $@
-	@echo '// Licensed under the Apache License, Version 2.0 (the "License");' >> $@
-	@echo '// you may not use this file except in compliance with the License.' >> $@
-	@echo '// You may obtain a copy of the License at' >> $@
+	@echo '// SPDX-License-Identifier: MIT' >> $@
 	@echo '//' >> $@
-	@echo '//     http://www.apache.org/licenses/LICENSE-2.0' >> $@
-	@echo '//' >> $@
-	@echo '// Unless required by applicable law or agreed to in writing, software' >> $@
-	@echo '// distributed under the License is distributed on an "AS IS" BASIS,' >> $@
-	@echo '// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.' >> $@
-	@echo '// See the License for the specific language governing permissions and' >> $@
-	@echo '// limitations under the License.' >> $@
+	@echo '// See the LICENSE file in the repository root for the full license text.' >> $@
 	@echo '' >> $@
 	@echo 'module version' >> $@
 	@echo '' >> $@
@@ -101,7 +147,7 @@ $(VERSION_SKINK): $(VERSION_FILE)
 bump-version: $(VERSION_FILE)
 	@awk -F. '{print $$1"."$$2"."($$3+1)}' $(VERSION_FILE) > $(VERSION_FILE).tmp && mv $(VERSION_FILE).tmp $(VERSION_FILE)
 
-.PHONY: all build stage1 stage2 lsp-build scales-build skinkjs-build install install-only install-files install-deps uninstall clean help release dist check-bootstrap-sync sync-bootstrap
+.PHONY: all build stage1 stage2 test test-asan test-valgrind test-fuzz coverage check lsp-build scales-build skinkjs-build skinkcov-build install install-only install-files install-deps uninstall clean help release dist
 
 # Default target: build stage 1 self-hosted compiler
 all: build
@@ -133,17 +179,46 @@ install-deps:
 
 build: stage1
 
+# Canonical test entry points. `run_tests.sh` is the repository-suite runner;
+# keep these targets thin so CI, contributors, and release automation all use
+# exactly the same compiler binary and SKINK_HOME layout.
+test: build
+	@bash run_tests.sh
+
+test-asan: build
+	@ASAN=1 bash run_tests.sh
+
+test-valgrind: build
+	@VALGRIND=1 bash run_tests.sh
+
+# Deeper parser fuzzing. The normal suite uses a small iteration count so
+# CI stays fast; this target raises it through SKINK_FUZZ_ITERATIONS.
+test-fuzz: build
+	@SKINK_HOME=$(CURDIR)/std SKINK_FUZZ_ITERATIONS=$${SKINK_FUZZ_ITERATIONS:-1000} ./$(SKINK_BIN) -t std/fuzz_test.skink
+
+# Coverage uses the same full suite as `make test`, compiled with -cov and
+# merged by the sibling skinkcov tool. coverage-baseline.txt is the ratchet:
+# lower total coverage fails the run.
+coverage: build skinkcov-build
+	@SKINK_COV=1 SKINKCOV=$(CURDIR)/../tools/skinkcov/skinkcov bash run_tests.sh
+
+# `make check` is the CI-oriented gate: build and run the full test suite
+# once. Since std/ is now canonical, there is no bootstrap mirror to verify.
+check: test
+
 # Stage 1: Build the pure Skink compiler driver using stage 0
 stage1: $(SKINK_BIN)
 
-# Runtime sources linked into headless binaries (excludes ui_rt.c).
-BOOTSTRAP_RT := $(filter-out $(BOOTSTRAP_HOME)/runtime/ui_rt.c,$(wildcard $(BOOTSTRAP_HOME)/runtime/*.c)) $(BOOTSTRAP_HOME)/runtime/template_bridge.ll
+# Runtime sources linked into headless binaries (excludes ui_rt.c). These
+# are the live std/runtime sources — the exact files installed and shipped —
+# so stage-1 and stage-2 now test the same runtime users receive.
+LIVE_RT      := $(filter-out $(RUNTIME_DIR)/ui_rt.c,$(RUNTIME_FILES)) $(RUNTIME_DIR)/template_bridge.ll
 CLANG_LIBS   := -lpthread -ldl -lm -lssl -lcrypto -lz -lsqlite3
 
-$(SKINK_BIN): skink.skink $(STD_FILES) $(RUNTIME_FILES) $(VERSION_SKINK)
+$(SKINK_BIN): skink.skink $(STD_FILES) $(RUNTIME_FILES) $(VERSION_SKINK) | $(STAGE0_PREREQ)
 	@echo "Building Stage 1 self-hosted skink compiler..."
-	SKINK_HOME=$(BOOTSTRAP_HOME) $(STAGE0) -emit-ll skink.skink > $(SKINK_BIN).ll
-	$(CLANG) -Wno-override-module -march=native -O2 -o $(SKINK_BIN) $(SKINK_BIN).ll $(BOOTSTRAP_RT) $(CLANG_LIBS)
+	SKINK_HOME=$(CURDIR)/std $(STAGE0) -emit-ll skink.skink > $(SKINK_BIN).ll
+	$(CLANG) -Wno-override-module -march=native -O2 -o $(SKINK_BIN) $(SKINK_BIN).ll $(LIVE_RT) $(CLANG_LIBS)
 	@rm -f $(SKINK_BIN).ll
 	@echo "Built: $(SKINK_BIN)"
 
@@ -153,11 +228,11 @@ stage2: | $(SKINK_BIN)
 	@echo "Regenerating version module..."
 	@$(MAKE) $(VERSION_SKINK)
 	@echo "Building Stage 2 self-hosted skink compiler with Stage 1 binary..."
-	SKINK_HOME=$(BOOTSTRAP_HOME) ./$(SKINK_BIN) -emit-ll skink.skink > $(SKINK_BIN)_stage2.ll
-	$(CLANG) -Wno-override-module -march=native -O2 -o $(SKINK_BIN)_stage2 $(SKINK_BIN)_stage2.ll $(BOOTSTRAP_RT) $(CLANG_LIBS)
+	SKINK_HOME=$(CURDIR)/std ./$(SKINK_BIN) -emit-ll skink.skink > $(SKINK_BIN)_stage2.ll
+	$(CLANG) -Wno-override-module -march=native -O2 -o $(SKINK_BIN)_stage2 $(SKINK_BIN)_stage2.ll $(LIVE_RT) $(CLANG_LIBS)
 	@rm -f $(SKINK_BIN)_stage2.ll
 	@echo "Verifying Stage 2 binary..."
-	SKINK_HOME=$(BOOTSTRAP_HOME) ./$(SKINK_BIN)_stage2 -check skink.skink
+	SKINK_HOME=$(CURDIR)/std ./$(SKINK_BIN)_stage2 -check skink.skink
 	@cp -f $(SKINK_BIN)_stage2 $(SKINK_BIN)
 	@rm -f $(SKINK_BIN)_stage2
 	@echo "Stage 2 self-hosted compiler verified and updated: $(SKINK_BIN)"
@@ -187,10 +262,18 @@ else
 	@echo "skinkjs not found at $(SKINKJS_DIR), skipping skinkjs build"
 endif
 
-# Install the whole toolset — compiler, LSP, formatter, scales, skinkjs, harness scripts,
-# stdlib, and C runtime — into the same $SKINK_PREFIX layout install.sh
-# uses, so `skink`, `skink-lsp`, `skinkfmt`, `scales`, and `skinkjs` all live in one bin dir.
-install: build lsp-build scales-build skinkjs-build install-files
+# Build the skinkcov coverage reporter if the sibling skinkcov repo is present.
+skinkcov-build: | $(SKINK_BIN)
+ifneq ($(wildcard $(SKINKCOV_DIR)/Makefile),)
+	@$(MAKE) -C $(SKINKCOV_DIR) SKINK=$(CURDIR)/$(SKINK_BIN) SKINK_HOME=$(CURDIR)/std build
+else
+	@echo "skinkcov not found at $(SKINKCOV_DIR), skipping skinkcov build"
+endif
+
+# Install the whole toolset — compiler, LSP, formatter, scales, skinkjs,
+# skinkcov, harness scripts, stdlib, and C runtime — into the same
+# $SKINK_PREFIX layout install.sh uses.
+install: build lsp-build scales-build skinkjs-build skinkcov-build install-files
 	@echo ""
 	@echo "Installation complete: toolset in $(BINDIR), stdlib in $(STDLIB_DIR)."
 	@echo "Point SKINK_HOME at $(STDLIB_DIR) (install.sh-style export does this)."
@@ -233,6 +316,12 @@ install-files:
 	else \
 	    echo "  (skinkjs binary not found at $(SKINKJS_DIR), skipped)"; \
 	fi
+	@if [ -f "$(SKINKCOV_DIR)/skinkcov" ]; then \
+	    cp -f "$(SKINKCOV_DIR)/skinkcov" $(BINDIR)/ && chmod 755 $(BINDIR)/skinkcov; \
+	    echo "  installed skinkcov"; \
+	else \
+	    echo "  (skinkcov binary not found at $(SKINKCOV_DIR), skipped)"; \
+	fi
 	@echo "Installing standard library to $(STDLIB_DIR)..."
 	rm -rf $(STDLIB_DIR)
 	install -d $(STDLIB_DIR)
@@ -266,6 +355,7 @@ uninstall:
 	rm -f $(BINDIR)/skinkfmt
 	rm -f $(BINDIR)/scales
 	rm -f $(BINDIR)/skinkjs
+	rm -f $(BINDIR)/skinkcov
 	@echo "Removing $(STDLIB_DIR)..."
 	rm -rf $(STDLIB_DIR)
 	@echo "Uninstall complete."
@@ -283,50 +373,18 @@ release:
 # Alias for release
 dist: release
 
-# Check that std/ and bootstrap-home/std/ are in sync.
-# The bootstrap compiler uses bootstrap-home/std/ to build the stage-1
-# compiler. If std/ and bootstrap-home/std/ diverge, the bootstrap compiler
-# and the stage-2 compiler can produce different results. This target
-# verifies they match. Run `make sync-bootstrap` to fix any divergence.
-#
-# We only compare .skink source files (excluding build artifacts like
-# __skink_test_bin and checker_installed.skink which are generated during
-# testing and should not be tracked).
-check-bootstrap-sync:
-	@echo "Checking std/ vs bootstrap-home/std/ sync..."
-	@diff -rq std/ bootstrap-home/std/ --exclude='__skink_test_bin' --exclude='checker_installed.skink' --exclude='*.o' --exclude='*.ll' && \
-		echo "std/ and bootstrap-home/std/ are in sync." || \
-		(echo "ERROR: std/ and bootstrap-home/std/ are out of sync." && \
-		 echo "Run 'make sync-bootstrap' to copy std/ to bootstrap-home/std/." && exit 1)
-	@echo "Checking std/runtime/ vs runtime/ and bootstrap-home/runtime/ sync..."
-	@diff -rq std/runtime/ runtime/ && \
-		diff -rq std/runtime/ bootstrap-home/runtime/ && \
-		echo "runtime copies are in sync." || \
-		(echo "ERROR: runtime copies are out of sync." && \
-		 echo "Run 'make sync-bootstrap' to propagate std/runtime/." && exit 1)
-
-# Sync std/ and std/runtime/ to bootstrap-home/std/ and bootstrap-home/runtime/.
-# Per AGENTS.md: changes to std/*.skink must be copied to bootstrap-home/std/,
-# and changes to std/runtime/ must be copied to bootstrap-home/runtime/.
-# The top-level runtime/ is what the built compiler links when SKINK_HOME is
-# the repo root — it must mirror std/runtime/ or test binaries silently link
-# a stale runtime.
-sync-bootstrap:
-	@echo "Syncing std/ to bootstrap-home/std/..."
-	@cp -r std/. bootstrap-home/std/
-	@cp -r std/runtime/* bootstrap-home/runtime/
-	@cp -r std/runtime/* runtime/
-	@echo "Sync complete."
-
 help:
 	@echo "Skink-Pure Build System (v$(VERSION))"
 	@echo "Targets:"
 	@echo "  make              - Build self-hosted skink binary"
 	@echo "  make stage2       - Self-compile with stage 1 compiler"
+	@echo "  make test         - Build and run the full test suite"
+	@echo "  make test-asan    - Run the full test suite with AddressSanitizer"
+	@echo "  make test-valgrind - Run the full test suite under valgrind"
+	@echo "  make check        - Build plus full test suite"
+	@echo "  make coverage     - Run instrumented tests and aggregate coverage"
 	@echo "  make install      - Build + install toolset to ~/.local/skink (override: SKINK_PREFIX=...)"
 	@echo "  make install-only - Install without rebuilding"
 	@echo "  make uninstall    - Remove toolset and stdlib from SKINK_PREFIX"
 	@echo "  make release      - Build distributable archive (dist/)"
-	@echo "  make check-bootstrap-sync - Verify std/ and bootstrap-home/std/ match"
-	@echo "  make sync-bootstrap - Copy std/ to bootstrap-home/std/"
 	@echo "  make clean        - Remove build artifacts and dist/"

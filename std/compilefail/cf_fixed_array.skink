@@ -1,5 +1,6 @@
 // expect: fixed-size arrays
 module main
+// main exercises the rejected construct (expect: fixed-size arrays).
 fn main() -> int {
     var a [3]int
     return 0

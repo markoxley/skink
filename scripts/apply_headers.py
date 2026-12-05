@@ -6,7 +6,10 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path("/home/mark/Documents/GitHub/skink")
+# The repository root is either supplied explicitly or inferred from this
+# script's location (<repo>/scripts/apply_headers.py). The previous hard-coded
+# developer-machine path made the script a silent no-op everywhere else.
+REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 
 PROJECT_LINES = [
     "A self-hosted, statically-typed programming language",
@@ -14,24 +17,16 @@ PROJECT_LINES = [
     "modern ergonomics and a Go-inspired syntax.",
 ]
 
-APACHE_LINES = [
-    'Licensed under the Apache License, Version 2.0 (the "License");',
-    "you may not use this file except in compliance with the License.",
-    "You may obtain a copy of the License at",
+MIT_LINES = [
+    "SPDX-License-Identifier: MIT",
     "",
-    "    http://www.apache.org/licenses/LICENSE-2.0",
-    "",
-    "Unless required by applicable law or agreed to in writing, software",
-    'distributed under the License is distributed on an "AS IS" BASIS,',
-    "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.",
-    "See the License for the specific language governing permissions and",
-    "limitations under the License.",
+    "See the LICENSE file in the repository root for the full license text.",
 ]
 
 
 def comment_char_for(path: Path) -> str:
     ext = path.suffix
-    if ext in (".skink", ".c"):
+    if ext in (".skink", ".c", ".h"):
         return "//"
     if ext == ".ll":
         return ";"
@@ -54,7 +49,7 @@ def build_header(relpath: str, purpose: str, ch: str) -> str:
     lines.append(f"{ch} Author:  Mark Oxley")
     lines.append(f"{ch} Created: 2026")
     lines.append(f"{ch}")
-    for al in APACHE_LINES:
+    for al in MIT_LINES:
         if al == "":
             lines.append(f"{ch}")
         else:
@@ -101,7 +96,7 @@ def has_canonical_header(lines: list[str], ch: str) -> bool:
         and "Purpose:" in joined
         and "Author:" in joined
         and "Created: 2026" in joined
-        and "Licensed under the Apache License" in joined
+        and "SPDX-License-Identifier: MIT" in joined
     )
 
 
@@ -128,7 +123,7 @@ def is_minimal_license_block(block: list[str], ch: str) -> bool:
     """Detect a bare copyright+license block without the full project/file fields."""
     joined = "\n".join(block)
     has_copyright = "Copyright" in joined
-    has_license = "Licensed under" in joined or "Apache License" in joined
+    has_license = "Licensed under" in joined or "SPDX-License-Identifier" in joined
     has_full = "File:" in joined and "Purpose:" in joined
     return has_copyright and has_license and not has_full
 
@@ -197,12 +192,14 @@ def process_file(path: Path) -> tuple[bool, str]:
 
 
 def find_source_files() -> list[Path]:
-    exts = {".skink", ".c", ".ll", ".sh"}
+    exts = {".skink", ".c", ".h", ".ll", ".sh"}
+    skip_dirs = {".git", ".pi-build", "dist", "artifacts", "bootstrap-home-arm64", "coverage"}
     files = []
-    for root, _dirs, names in os.walk(REPO):
-        # Skip git and build artifacts.
-        if "/.git/" in root or root.endswith("/.git"):
-            continue
+    for root, dirs, names in os.walk(REPO):
+        # Prune generated/vendor trees rather than merely skipping their files
+        # after descent; besides being faster, this prevents third-party
+        # sysroot headers from being rewritten as project sources.
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
         for name in names:
             p = Path(root) / name
             if p.suffix in exts and not p.is_symlink():

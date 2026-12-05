@@ -9,22 +9,16 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module db
 
 import "std/str"
+import "std/strconv"
 import "std/errors"
+import "std/pg"
 
 // SQLite C runtime wrappers (compiler/runtime/db_rt.c).
 extern fn Skink_db_open(filename: string) -> int64
@@ -57,9 +51,79 @@ pub struct Result {
     affected: int64  // the affected
     stmt: int64  // the statement
     hasRow: bool  // whether row
+    // PostgreSQL driver state (all additive — unused on the sqlite path).
+    // The pg flow mirrors sqlite's prepare-then-bind-then-step pattern:
+    // Query stores the SQL, Bind* accumulates parameters, and the first
+    // Next executes the query (simple protocol when no parameters were
+    // bound, extended Parse/Bind/Describe/Execute/Sync otherwise) and
+    // materializes every row. Execution errors surface through Scan and
+    // the connection's LastError because Next has no error return.
+    pgActive: bool  // whether this result belongs to the postgres driver
+    pgRes: pg.Result  // the materialized pg result rows
+    pgConn: *pg.Conn  // the connection to execute on (points into Connection.pgc)
+    pgSQL: string  // the pending SQL text
+    pgParams: []string  // accumulated text-format bind parameters
+    pgNulls: []bool  // per-parameter NULL flags
+    pgRow: int  // the current row index into pgRes (-1 before first Next)
+    pgDone: bool  // whether the query has been executed
+    pgErr: string  // the execution error message, if any
+
+    // pgExecute runs the pending query once, lazily, on first use.
+    fn pgExecute(self: *Result) {
+        if self.pgDone {
+            return
+        }
+        self.pgDone = true
+        self.pgRow = -1
+        var res pg.Result
+        var err errors.Error
+        if len(self.pgParams) == 0 {
+            res, err = self.pgConn.Query(self.pgSQL)
+        } else {
+            res, err = self.pgConn.QueryParamsNulls(self.pgSQL, self.pgParams, self.pgNulls)
+        }
+        if err.message != "" {
+            self.pgErr = err.message
+            return
+        }
+        self.pgRes = res
+        self.affected = res.affected
+        // Mirror column metadata into the shared facade fields so
+        // ColumnCount/ColumnName work unchanged.
+        for i := 0; i < len(res.columns); i = i + 1 {
+            self.columns = append(self.columns, res.columns[i])
+        }
+    }
+
+    // pgSetParam stores one 1-indexed bind parameter, growing the
+    // parameter slices as needed.
+    fn pgSetParam(self: *Result, idx: int, value: string, isNull: bool) {
+        for len(self.pgParams) < idx {
+            self.pgParams = append(self.pgParams, "")
+            self.pgNulls = append(self.pgNulls, false)
+        }
+        if idx >= 1 {
+            self.pgParams[idx - 1] = value
+            self.pgNulls[idx - 1] = isNull
+        }
+    }
 
     // Next advances the result to the next row and reports whether one exists.
     pub fn Next(self: *Result) -> bool {
+        if self.pgActive {
+            self.pgExecute()
+            if str.Len(self.pgErr) > 0 {
+                self.hasRow = false
+                return false
+            }
+            if self.pgRow + 1 < self.pgRes.nrows {
+                self.pgRow = self.pgRow + 1
+                self.hasRow = true
+                return true
+            }
+            self.hasRow = false
+            return false
+        }
         if self.stmt == int64(0) {
             self.hasRow = false
             return false
@@ -76,7 +140,19 @@ pub struct Result {
     }
 
     // Scan returns column idx's value as a string.
+    // On the postgres driver SQL NULL scans as an empty string
+    // (indistinguishable from empty text through this facade — use the
+    // std/pg API directly when NULL-vs-empty matters).
     pub fn Scan(self: Result, idx: int) -> (string, errors.Error) {
+        if self.pgActive {
+            if str.Len(self.pgErr) > 0 {
+                return "", errors.New(self.pgErr)
+            }
+            if self.hasRow == false {
+                return "", errors.New("Scan called before Next")
+            }
+            return self.pgRes.Value(self.pgRow, idx), errors.New("")
+        }
         if self.stmt == int64(0) {
             return "", errors.New("no active query")
         }
@@ -87,7 +163,16 @@ pub struct Result {
     }
 
     // BindText binds a string value to the 1-indexed parameter slot.
+    // On the postgres driver parameters bind to $1..$n placeholders in
+    // text format (injection-safe — the server never re-parses them as SQL).
     pub fn BindText(self: *Result, idx: int, value: string) -> errors.Error {
+        if self.pgActive {
+            if self.pgDone {
+                return errors.New("cannot bind after execution")
+            }
+            self.pgSetParam(idx, value, false)
+            return errors.New("")
+        }
         if self.stmt == int64(0) {
             return errors.New("no active statement")
         }
@@ -99,6 +184,13 @@ pub struct Result {
 
     // BindInt binds an integer value to the 1-indexed parameter slot.
     pub fn BindInt(self: *Result, idx: int, value: int) -> errors.Error {
+        if self.pgActive {
+            if self.pgDone {
+                return errors.New("cannot bind after execution")
+            }
+            self.pgSetParam(idx, strconv.Itoa(value), false)
+            return errors.New("")
+        }
         if self.stmt == int64(0) {
             return errors.New("no active statement")
         }
@@ -110,6 +202,13 @@ pub struct Result {
 
     // BindInt64 binds a 64-bit integer value to the 1-indexed parameter slot.
     pub fn BindInt64(self: *Result, idx: int, value: int64) -> errors.Error {
+        if self.pgActive {
+            if self.pgDone {
+                return errors.New("cannot bind after execution")
+            }
+            self.pgSetParam(idx, strconv.Itoa64(value), false)
+            return errors.New("")
+        }
         if self.stmt == int64(0) {
             return errors.New("no active statement")
         }
@@ -121,6 +220,13 @@ pub struct Result {
 
     // BindFloat binds a double value to the 1-indexed parameter slot.
     pub fn BindFloat(self: *Result, idx: int, value: float) -> errors.Error {
+        if self.pgActive {
+            if self.pgDone {
+                return errors.New("cannot bind after execution")
+            }
+            self.pgSetParam(idx, strconv.FormatFloat(value, 15), false)
+            return errors.New("")
+        }
         if self.stmt == int64(0) {
             return errors.New("no active statement")
         }
@@ -132,6 +238,13 @@ pub struct Result {
 
     // BindNull binds a NULL value to the 1-indexed parameter slot.
     pub fn BindNull(self: *Result, idx: int) -> errors.Error {
+        if self.pgActive {
+            if self.pgDone {
+                return errors.New("cannot bind after execution")
+            }
+            self.pgSetParam(idx, "", true)
+            return errors.New("")
+        }
         if self.stmt == int64(0) {
             return errors.New("no active statement")
         }
@@ -142,7 +255,20 @@ pub struct Result {
     }
 
     // Reset clears bindings and resets the statement for re-execution.
+    // On the postgres driver Reset clears accumulated bind parameters
+    // and marks the query for re-execution on the next Next.
     pub fn Reset(self: *Result) -> errors.Error {
+        if self.pgActive {
+            var emptyParams []string
+            var emptyNulls []bool
+            self.pgParams = emptyParams
+            self.pgNulls = emptyNulls
+            self.pgDone = false
+            self.pgErr = ""
+            self.pgRow = -1
+            self.hasRow = false
+            return errors.New("")
+        }
         if self.stmt == int64(0) {
             return errors.New("no active statement")
         }
@@ -168,7 +294,14 @@ pub struct Result {
 
     // Close finalizes the prepared statement early, releasing it before
     // the rows are fully consumed. Safe to call after Next has finished.
+    // On the postgres driver rows are already fully materialized in
+    // memory, so Close simply drops the reference to them.
     pub fn Close(self: *Result) {
+        if self.pgActive {
+            self.pgActive = false
+            self.hasRow = false
+            return
+        }
         if self.stmt != int64(0) {
             Skink_db_finalize(self.stmt)
             self.stmt = int64(0)
@@ -177,16 +310,28 @@ pub struct Result {
     }
 }
 
-// Connection is a SQLite database connection.
+// Connection is a database connection. driver selects the backend:
+// "sqlite3" uses the built-in SQLite binding; "postgres"/"pg"/"postgresql"
+// use the pure-Skink PostgreSQL wire-protocol client in std/pg.
 pub struct Connection {
     driver: string  // the driver
     dsn: string  // the dsn
     handle: int64  // the handle
+    // PostgreSQL driver state (additive — untouched on the sqlite path).
+    pgc: pg.Conn  // the embedded postgres connection when pgOpen is true
+    pgOpen: bool  // whether this connection uses the postgres driver
 
     // Exec executes a SQL statement that returns no rows.
     pub fn Exec(self: *Connection, sql: string) -> (Result, errors.Error) {
         var emptyRows []Row
         var emptyCols []string
+        if self.pgOpen {
+            affected, err := self.pgc.Exec(sql)
+            if err.message != "" {
+                return Result{rows: emptyRows, columns: emptyCols, affected: int64(0), stmt: int64(0), hasRow: false}, err
+            }
+            return Result{rows: emptyRows, columns: emptyCols, affected: affected, stmt: int64(0), hasRow: false}, errors.New("")
+        }
         if self.handle == int64(0) {
             return Result{rows: emptyRows, columns: emptyCols, affected: int64(0), stmt: int64(0), hasRow: false}, errors.New("not connected")
         }
@@ -195,9 +340,18 @@ pub struct Connection {
     }
 
     // Query executes sql and returns the resulting rows.
+    // On the postgres driver the query is not executed yet: it runs on
+    // the first Next after any Bind* calls, mirroring the sqlite
+    // prepare/bind/step flow. Use $1..$n placeholders with Bind* — never
+    // "?" (that is sqlite syntax). Column metadata becomes available
+    // once execution has happened (first Next).
     pub fn Query(self: *Connection, sql: string) -> (Result, errors.Error) {
         var emptyRows []Row
         var emptyCols []string
+        if self.pgOpen {
+            r := Result{rows: emptyRows, columns: emptyCols, affected: int64(0), stmt: int64(0), hasRow: false, pgActive: true, pgConn: &self.pgc, pgSQL: sql, pgRow: -1, pgDone: false, pgErr: ""}
+            return r, errors.New("")
+        }
         if self.handle == int64(0) {
             return Result{rows: emptyRows, columns: emptyCols, affected: int64(0), stmt: int64(0), hasRow: false}, errors.New("not connected")
         }
@@ -214,6 +368,11 @@ pub struct Connection {
 
     // Close releases the connection and its resources.
     pub fn Close(self: *Connection) -> errors.Error {
+        if self.pgOpen {
+            self.pgc.Close()
+            self.pgOpen = false
+            return errors.New("")
+        }
         if self.handle != int64(0) {
             rc := Skink_db_close(self.handle)
             self.handle = int64(0)
@@ -227,6 +386,9 @@ pub struct Connection {
 
     // LastError returns the most recent error message.
     pub fn LastError(self: Connection) -> string {
+        if self.pgOpen {
+            return self.pgc.LastError()
+        }
         if self.handle == int64(0) {
             return "not connected"
         }
@@ -234,8 +396,22 @@ pub struct Connection {
     }
 }
 
-// Open creates a database connection.
+// Open creates a database connection. Supported drivers: "sqlite3"
+// (dsn is a file path or ":memory:") and "postgres"/"pg"/"postgresql"
+// (dsn is a PostgreSQL connection string — see std/pg.ParseDSN; note
+// the connection is plaintext and should only be used on trusted
+// networks or localhost).
 pub fn Open(driver: string, dsn: string) -> (Connection, errors.Error) {
+    if str.Equal(driver, "postgres") || str.Equal(driver, "pg") || str.Equal(driver, "postgresql") {
+        conn := Connection{driver: driver, dsn: dsn, handle: int64(0), pgOpen: false}
+        pgc, err := pg.Connect(dsn)
+        if err.message != "" {
+            return conn, err
+        }
+        conn.pgc = pgc
+        conn.pgOpen = true
+        return conn, errors.New("")
+    }
     if driver != "sqlite3" {
         return Connection{driver: driver, dsn: dsn, handle: int64(0)}, errors.New("unsupported driver")
     }

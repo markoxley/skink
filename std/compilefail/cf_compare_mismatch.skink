@@ -1,5 +1,6 @@
 // expect: cannot compare
 module main
+// main exercises the rejected construct (expect: cannot compare).
 fn main() -> int {
     if 5 == "five" {
         return 1

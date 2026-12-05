@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module errors_test
 
@@ -59,11 +51,13 @@ pub fn TestWrap() {
         Errorf("Wrap should include the original message")
     }
 }
+// test returns a zero int and a nil error value — exercises the error type in multi-return.
 fn test() -> (int, error) {
     var err error
     return 0, err
 }
 
+// test2 propagates test's error with ? and returns a nil error — exercises error propagation.
 fn test2() -> (int, error) {
     v := test()?
     var err error

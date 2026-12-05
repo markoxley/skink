@@ -9,7 +9,9 @@
 //          consts and a private function used by cross-module regression
 //          tests (const visibility, private-name collisions).
 //
-// Licensed under the Apache License, Version 2.0.
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 
 module regress_helper
 
@@ -90,6 +92,7 @@ pub struct RHReq {
     val: int
 }
 
+// RHResp is a small response fixture struct carrying an ok flag.
 pub struct RHResp {
     ok: bool
 }

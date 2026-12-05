@@ -16,27 +16,21 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_semantics_test
 
 import "testing"
 import "std/str"
 import "std/strconv"
+import "std/errors"
 
 // semPanic records the last panic message captured by a test helper.
 var semPanic: string
 
+// semSave records a recovered panic message into semPanic.
 fn semSave(m: string) {
     semPanic = m
 }
@@ -461,6 +455,60 @@ pub fn TestNilComparisons() {
     testing.AssertTrue(p != nil, "non-nil pointer")
 }
 
+// TestNilComparisonsExtended guards the centralized nilability rule
+// (isNilableType in std/checker.skink): set, tensor, fn, error, and
+// any are all nilable — they lower to nullable pointers, except error
+// which lowers to the errors.Error struct shape whose null-or-empty
+// message the emitter's nil probe reads. Before the centralization,
+// set/tensor/interface were missing from the nil-comparison whitelist
+// and named error structs were accepted merely for having ANY field
+// named `message`.
+pub fn TestNilComparisonsExtended() {
+    var st set<int>
+    testing.AssertTrue(st == nil, "nil set")
+    testing.AssertFalse(st != nil, "nil set not non-nil")
+    var t tensor<int>
+    testing.AssertTrue(t == nil, "nil tensor")
+    var f fn() -> int
+    testing.AssertTrue(f == nil, "nil fn value")
+    var e error
+    testing.AssertTrue(e == nil, "zero error compares nil")
+    var a any
+    testing.AssertTrue(a == nil, "nil any")
+}
+
+// TestNilAssignmentNilable guards nil ASSIGNABILITY to the full
+// nilable-type set (isNilableType via checkerIsAssignable): nil must be
+// assignable to set, tensor, fn, error, and any destinations — not just
+// the pointer/slice/map/chan subset the pre-fix isAssignable accepted.
+pub fn TestNilAssignmentNilable() {
+    var st set<int> = nil
+    testing.AssertTrue(st == nil, "nil assigned to set")
+    var t tensor<int> = nil
+    testing.AssertTrue(t == nil, "nil assigned to tensor")
+    var f fn() -> int = nil
+    testing.AssertTrue(f == nil, "nil assigned to fn")
+    var e error = nil
+    testing.AssertTrue(e == nil, "nil assigned to error")
+    var a any = nil
+    testing.AssertTrue(a == nil, "nil assigned to any")
+}
+
+// TestErrorInterfaceNilAndAssign guards the tightened error-interface
+// rules: a genuine error struct (errors.Error carries `message:
+// string` plus an `Error` method returning string) must remain
+// assignable to the builtin error type, and error values must stay
+// nil-comparable. Regression guard for the vacuous error-interface fix
+// — `var e error = errors.New("x")` and `err == nil` are the canonical
+// patterns that had to keep working.
+pub fn TestErrorInterfaceNilAndAssign() {
+    var e error = errors.New("boom")
+    testing.AssertFalse(e == nil, "non-empty error is not nil")
+    testing.AssertTrue(e != nil, "non-empty error != nil")
+    var empty error
+    testing.AssertTrue(empty == nil, "zero error is nil")
+}
+
 // === String byte semantics ===
 
 // TestStringIndexByteValue verifies s[i] yields the byte value at i.
@@ -506,6 +554,7 @@ pub fn TestStringLexicographicOrder() {
 
 var semDeferLog: string
 
+// semDeferAppend appends s to semDeferLog — records defer execution order.
 fn semDeferAppend(s: string) {
     semDeferLog = str.Concat(semDeferLog, s)
 }
@@ -770,4 +819,239 @@ pub fn TestShortCircuitSideEffects() {
     r4 := false || bump()
     testing.AssertEqualInt(2, called, "false || evaluates rhs")
     testing.AssertTrue(r3 && r4 && r2 && !r1, "results correct")
+}
+
+// csEmptySlicePair returns an empty slice through the multi-return error
+// path — the shape std/fs.ReadDir uses. The empty literal is typeless
+// and soundly assignable to any slice type.
+fn csEmptySlicePair(fail: bool) -> ([]int, errors.Error) {
+    if fail {
+        return [], errors.New("boom")
+    }
+    out := make([]int, 0)
+    return out, errors.New("")
+}
+
+// csEmptySliceAnnotated returns the empty literal through an annotated
+// variable and a plain return position.
+fn csEmptySliceAnnotated() -> []string {
+    var empty []string = []
+    if len(empty) != 0 {
+        return empty
+    }
+    return []
+}
+
+// csTakesSlice accepts a typed slice parameter.
+fn csTakesSlice(xs: []int) -> int {
+    return len(xs)
+}
+
+// TestEmptyLiteralAssignability guards the typeless-empty-literal rule:
+// zero-element composite literals are soundly assignable to any slice/
+// map/set type even though unannotated empties type as collections of
+// `any` (the strict any-narrowing removal would otherwise reject the
+// ubiquitous `return [], err` idiom — comp_error.md-class regression).
+pub fn TestEmptyLiteralAssignability() {
+    xs, err := csEmptySlicePair(true)
+    testing.AssertEqualInt(0, len(xs), "empty slice literal len")
+    testing.AssertTrue(err.message != "", "error propagated")
+    ys, err2 := csEmptySlicePair(false)
+    testing.AssertEqualInt(0, len(ys), "non-error path len")
+    testing.AssertTrue(err2.message == "", "no error")
+    testing.AssertEqualInt(0, len(csEmptySliceAnnotated()), "annotated empty")
+    testing.AssertEqualInt(0, csTakesSlice([]), "empty literal call argument")
+    var zs []int = []
+    testing.AssertEqualInt(0, len(zs), "annotated var empty literal")
+    zs = []
+    testing.AssertEqualInt(0, len(zs), "assignment empty literal")
+}
+
+// TestEmptyLiteralNewlineBoundary guards the parser newline-disambiguation
+// regression behind the "base element of getelementptr must be sized"
+// emitter defect: an empty array literal `[]` at the end of a line must NOT
+// swallow the NEXT statement's leading identifier as a `[]Type` element-type
+// annotation. Before the fix the type lookahead in parsePrimary crossed the
+// newline (newlines are otherwise insignificant trivia), so `xs := []`
+// followed by `ys := xs` parsed as the typed empty array `[]ys` — the
+// literal then carried a bogus arrayType naming a non-type symbol, the
+// emitter lowered it to a never-declared `%struct.ys` (or worse, when the
+// next line was a cross-module call like `testing.AssertTrue(...)`, the
+// callee's qualified name became the element type and the rest of the
+// statement vanished from the program entirely). The newline must be a hard
+// boundary for the type lookahead.
+pub fn TestEmptyLiteralNewlineBoundary() {
+    xs := []
+    ys := xs
+    testing.AssertEqualInt(0, len(ys), "empty literal then ident-led statement")
+    var ws []int = []
+    testing.AssertTrue(true, "call after annotated empty literal var")
+    testing.AssertEqualInt(0, len(ws), "annotated empty literal survives following call")
+}
+
+// TestTypedEmptyArraySyntax is the positive counterpart of
+// TestEmptyLiteralNewlineBoundary: the same-line typed forms must still
+// parse — the bare `[]Type` empty literal, the `[]Type{...}` literal with
+// elements, and multi-line element lists (where the newline boundary falls
+// after the element type, not before it).
+pub fn TestTypedEmptyArraySyntax() {
+    xs := []int
+    testing.AssertEqualInt(0, len(xs), "bare []Type empty literal")
+    ys := []int{1, 2, 3}
+    testing.AssertEqualInt(3, len(ys), "typed literal with elements")
+    zs := []int{
+        4,
+        5,
+    }
+    testing.AssertEqualInt(2, len(zs), "multi-line typed literal")
+}
+
+// === Match last-arm guard evaluation (emitter defect: the final arm's
+// `if` guard was never evaluated because the emitter treated the last
+// arm as a no-fallthrough fast path) ===
+//
+// Regression guards: an unmatching final guarded arm must NOT execute —
+// control falls through the match without running any arm body (the
+// match-expression result alloca keeps its zero value in expression
+// position). A matching final guarded arm must still execute.
+
+// csGuardedWildFalse runs a match whose last (wildcard) arm carries a
+// guard that evaluates false; returns the sentinel the arms write.
+fn csGuardedWildFalse(x: int) -> int {
+    ran := 0
+    match x {
+        1 => { ran = 1 },
+        _ if x == 999 => { ran = 2 },
+    }
+    return ran
+}
+
+// csGuardedWildTrue is the true-guard counterpart of csGuardedWildFalse.
+fn csGuardedWildTrue(x: int) -> int {
+    ran := 0
+    match x {
+        1 => { ran = 1 },
+        _ if x == 5 => { ran = 2 },
+    }
+    return ran
+}
+
+// TestMatchLastWildcardGuardFalse guards the regression: the final
+// wildcard arm's `if` guard must be evaluated; when false the body does
+// not execute and control falls through the match.
+pub fn TestMatchLastWildcardGuardFalse() {
+    testing.AssertEqualInt(0, csGuardedWildFalse(5), "false-guarded final wildcard arm must not execute")
+}
+
+// TestMatchLastWildcardGuardTrue guards the regression: the final
+// wildcard arm's guard evaluating true must still run the body.
+pub fn TestMatchLastWildcardGuardTrue() {
+    testing.AssertEqualInt(2, csGuardedWildTrue(5), "true-guarded final wildcard arm must execute")
+}
+
+// csShape is a tagged-union fixture for guarded last-arm match tests.
+enum csShape {
+    csCircle(float)
+    csSquare(float)
+}
+
+// csGuardedTULast runs a tagged-union match whose final variant arm
+// carries the guard `w > limit`; returns the sentinel the arms write.
+fn csGuardedTULast(w: float, limit: float) -> int {
+    s := csSquare(w)
+    ran := 0
+    match s {
+        csCircle(r) => { ran = 1 },
+        csSquare(v) if v > limit => { ran = 2 },
+    }
+    return ran
+}
+
+// TestMatchLastVariantGuardFalse guards the regression: a final
+// tagged-union variant arm whose guard is false must not execute even
+// though its pattern matches the subject's tag.
+pub fn TestMatchLastVariantGuardFalse() {
+    testing.AssertEqualInt(0, csGuardedTULast(3.0, 100.0), "false-guarded final variant arm must not execute")
+}
+
+// TestMatchLastVariantGuardTrue guards the regression: a final
+// tagged-union variant arm whose guard is true must execute.
+pub fn TestMatchLastVariantGuardTrue() {
+    testing.AssertEqualInt(2, csGuardedTULast(3.0, 1.0), "true-guarded final variant arm must execute")
+}
+
+// TestMatchNonLastArmGuardStillWorks is a control test: guards on
+// non-final arms were always evaluated and must stay that way.
+pub fn TestMatchNonLastArmGuardStillWorks() {
+    x := 5
+    ran := 0
+    match x {
+        5 if x > 100 => { ran = 1 },
+        _ => { ran = 2 },
+    }
+    testing.AssertEqualInt(2, ran, "non-final arm false guard falls to wildcard")
+}
+
+// === Escaped-variable reference leak (emitter defect: `n := T{...};
+// p := &n` never released the escaped variable's own reference at scope
+// exit because emitAddressOf marked the variable borrowed, leaking one
+// reference per object and permanently rooting it for the cycle
+// collector) ===
+
+// csLeakNode is a reference-counted heap node fixture.
+struct csLeakNode {
+    id: int
+    next: *csLeakNode
+}
+
+// csMakeEscapedNode exercises the leaking idiom: a struct-literal
+// variable whose address is taken, then the derived pointer deleted.
+fn csMakeEscapedNode() {
+    n := csLeakNode{id: 1, next: nil}
+    p := &n
+    delete(p)
+}
+
+// csMakeEscapedNodeNoDelete exercises the idiom without delete: both
+// the variable's own reference and the derived pointer's reference must
+// be released at scope exit.
+fn csMakeEscapedNodeNoDelete() {
+    n := csLeakNode{id: 2, next: nil}
+    p := &n
+    _ = p.id
+}
+
+// TestEscapedVarReferenceReleased guards the regression: after the
+// escaped variable's scope exits and the derived pointer is deleted,
+// the object must be fully reclaimed (live-object delta of zero).
+pub fn TestEscapedVarReferenceReleased() {
+    testing.Reset()
+    base := testing.LiveObjects()
+    csMakeEscapedNode()
+    after := testing.LiveObjects()
+    testing.AssertEqualInt(0, int(after - base), "escaped-variable object fully reclaimed after delete")
+}
+
+// TestEscapedVarReferenceReleasedNoDelete guards the regression: even
+// without an explicit delete, scope exit must release both the
+// variable's own reference and the derived pointer's reference.
+pub fn TestEscapedVarReferenceReleasedNoDelete() {
+    testing.Reset()
+    base := testing.LiveObjects()
+    csMakeEscapedNodeNoDelete()
+    after := testing.LiveObjects()
+    testing.AssertEqualInt(0, int(after - base), "escaped-variable object fully reclaimed at scope exit")
+}
+
+// TestEscapedVarWriteThrough guards against over-release in the fixed
+// path: writes through the derived pointer must remain visible to the
+// variable while both are live, and the object must survive until the
+// last reference dies.
+pub fn TestEscapedVarWriteThrough() {
+    n := csLeakNode{id: 10, next: nil}
+    p := &n
+    p.id = 42
+    testing.AssertEqualInt(42, n.id, "write through &n visible to variable")
+    n.id = 7
+    testing.AssertEqualInt(7, p.id, "variable write visible through pointer")
 }

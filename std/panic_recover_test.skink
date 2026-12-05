@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module panic_recover_test
 
@@ -28,10 +20,12 @@ import "std/str"
 
 var prMsg: string
 
+// recSave records a recovered panic message into prMsg.
 fn recSave(m: string) {
     prMsg = m
 }
 
+// willPanic panics with "boom" after installing a recover defer that captures the message.
 fn willPanic() {
     defer fn() {
         recSave(recover())
@@ -48,10 +42,12 @@ pub fn TestRecoverMessage() {
 
 var prOrder: int
 
+// defA appends digit 1 to prOrder — records defer execution order.
 fn defA() {
     prOrder = prOrder * 10 + 1
 }
 
+// defB appends digit 2 to prOrder, plus 9 if recover() caught a panic.
 fn defB() {
     prOrder = prOrder * 10 + 2
     r := recover()
@@ -60,6 +56,7 @@ fn defB() {
     }
 }
 
+// panicWithTwoDefers panics with two defers installed — tests LIFO defer order during panic unwind.
 fn panicWithTwoDefers() {
     defer defA()
     defer defB()

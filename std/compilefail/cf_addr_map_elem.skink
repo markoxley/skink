@@ -1,5 +1,6 @@
 // expect: cannot take the address of a map element
 module main
+// main exercises the rejected construct (expect: cannot take the address of a map element).
 fn main() -> int {
     m := make(map[string]int)
     m["a"] = 1

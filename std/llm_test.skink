@@ -5,29 +5,151 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/llm_test.skink
-// Purpose: Skink module for llm test.
+// Purpose: Regression tests for std/llm. Covers the original native-stub
+//          behavior (LoadModel failure paths) plus the HTTP backend: a
+//          loopback mock server validates the exact request JSON the client
+//          POSTs and answers with crafted OpenAI-compatible responses —
+//          happy-path chat, multi-turn serialization, embeddings, unicode,
+//          chunked transfer encoding, auth headers, 401/500 error statuses,
+//          malformed JSON, truncated bodies, slow servers (timeout), and
+//          connection-refused handling.
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module llm_test
 import "std/llm"
+import "std/net"
 import "std/str"
+import "std/time"
+import "std/fmt"
 import "testing"
+
+// --- Mock server harness ---------------------------------------------------
+//
+// The mock is a raw TCP loopback server (net.Listen/Accept) running in a
+// spawned thread. It handles exactly one connection per instance: it reads
+// the full request (headers + Content-Length body), captures the raw bytes
+// into mockCapture for later assertion, optionally sleeps, then writes the
+// canned raw response. Tests are sequential and synchronize on mockDone,
+// so the shared globals never race.
+
+var mockResponse = ""
+var mockCapture = ""
+var mockDelayMs = 0
+var mockDone chan<int>
+
+// mockRequestComplete reports whether data holds a complete HTTP request:
+// the header terminator plus Content-Length bytes of body.
+fn mockRequestComplete(data: string) -> bool {
+    hdrEnd := str.IndexOf(data, "\r\n\r\n")
+    if hdrEnd < 0 {
+        return false
+    }
+    clIdx := str.IndexOf(data, "Content-Length: ")
+    if clIdx < 0 {
+        // No body expected — headers alone are complete.
+        return true
+    }
+    i := clIdx + 16
+    cl := 0
+    n := str.Len(data)
+    for i < n && data[i] >= 48 && data[i] <= 57 {
+        cl = cl * 10 + (data[i] - 48)
+        i = i + 1
+    }
+    return str.Len(data) >= hdrEnd + 4 + cl
+}
+
+// mockServeOne serves one HTTP connection on the given port.
+fn mockServeOne(port: int) {
+    listener, lerr := net.Listen("127.0.0.1", port)
+    if lerr.message != "" {
+        mockCapture = "LISTEN-FAILED"
+        mockDone <- 1
+        return
+    }
+    conn, aerr := net.Accept(listener)
+    if aerr.message != "" {
+        mockCapture = "ACCEPT-FAILED"
+        listener.Close()
+        mockDone <- 1
+        return
+    }
+    conn.SetTimeout(5000)
+    data := ""
+    for i := 0; i < 200; i = i + 1 {
+        chunk, rerr := conn.Recv(4096)
+        if rerr.message != "" {
+            break
+        }
+        data = str.Concat(data, chunk)
+        if mockRequestComplete(data) {
+            break
+        }
+    }
+    mockCapture = data
+    if mockDelayMs > 0 {
+        time.SleepMs(mockDelayMs)
+    }
+    conn.SendAll(mockResponse, str.Len(mockResponse))
+    conn.Close()
+    listener.Close()
+    mockDone <- 1
+}
+
+// startMock spawns the one-shot mock server on port with the given raw
+// response and waits briefly for the listener to come up.
+fn startMock(port: int, response: string) {
+    mockResponse = response
+    mockCapture = ""
+    mockDelayMs = 0
+    mockDone = make(chan<int>)
+    spawn mockServeOne(port)
+    // Give the spawned thread a moment to reach listen(); the client connect
+    // retries in net would be racy otherwise, so additionally the tests use
+    // ports the client dials after this short settle delay.
+    time.SleepMs(100)
+}
+
+// mockURL builds the backend base URL for a mock port.
+fn mockURL(port: int) -> string {
+    return str.Concat("http://127.0.0.1:", fmt.Itoa(port))
+}
+
+// resetConfig restores deterministic global backend configuration.
+fn resetConfig() {
+    llm.SetBackend("http://localhost:8080")
+    llm.SetAPIKey("")
+    llm.SetModel("default")
+    llm.SetTimeoutMs(30000)
+}
+
+// chatResponseJSON wraps content in an OpenAI chat.completion body and a
+// complete HTTP/1.1 response with Content-Length framing.
+fn chatResponseJSON(content: string) -> string {
+    body := str.Concat("{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":", content)
+    body = str.Concat(body, "},\"finish_reason\":\"stop\"}]}")
+    return httpResponseString(body)
+}
+
+// httpResponseString frames body in a 200 OK response with Content-Length.
+fn httpResponseString(body: string) -> string {
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+    resp = str.Concat(resp, fmt.Itoa(str.Len(body)))
+    resp = str.Concat(resp, "\r\n\r\n")
+    resp = str.Concat(resp, body)
+    return resp
+}
+
+// --- Original native-stub regression tests ---------------------------------
 
 // TestLoadModelFail verifies that loading a non-existent model fails gracefully.
 pub fn TestLoadModelFail() {
+    resetConfig()
     ctx, err := llm.LoadModel("nonexistent.gguf", 512)
     if err.message == "" {
         Errorf("LoadModel with bad path should return error")
@@ -39,6 +161,7 @@ pub fn TestLoadModelFail() {
 
 // TestLoadModelMetadata verifies metadata is preserved even on failure.
 pub fn TestLoadModelMetadata() {
+    resetConfig()
     ctx, err := llm.LoadModel("nonexistent.gguf", 512)
     if err.message == "" {
         Errorf("LoadModel with bad path should return error")
@@ -51,20 +174,26 @@ pub fn TestLoadModelMetadata() {
     }
 }
 
-// TestGenerateInvalid verifies Generate on an invalid context returns error.
+// TestGenerateInvalid verifies Generate on a zero-handle context surfaces a
+// clean error (with no server listening on the default backend it is a
+// connection error; either way it must not crash or hang).
 pub fn TestGenerateInvalid() {
+    resetConfig()
+    llm.SetTimeoutMs(1000)
     ctx, err0 := llm.LoadModel("nonexistent.gguf", 512)
     if err0.message == "" {
         Errorf("LoadModel with bad path should return error")
     }
     _, err := ctx.Generate("hello", 10)
     if err.message == "" {
-        Errorf("Generate on invalid context should return error")
+        Errorf("Generate with no backend server should return error")
     }
+    resetConfig()
 }
 
 // TestClose verifies Close frees resources and zeros the handle.
 pub fn TestClose() {
+    resetConfig()
     ctx, err0 := llm.LoadModel("nonexistent.gguf", 512)
     if err0.message == "" {
         Errorf("LoadModel with bad path should return error")
@@ -75,28 +204,429 @@ pub fn TestClose() {
     }
 }
 
-// TestChatCompletion verifies basic prompt formatting.
-pub fn TestChatCompletion() {
-    ctx, err0 := llm.LoadModel("nonexistent.gguf", 512)
-    if err0.message == "" {
-        Errorf("LoadModel with bad path should return error")
-    }
-    var msgs []llm.ChatMessage
-    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
-    _, err := llm.ChatCompletion(&ctx, msgs, 10)
-    if err.message == "" {
-        Errorf("ChatCompletion on invalid context should return error")
-    }
-}
-
-// TestEmbeddingsInvalid verifies Embeddings on invalid context returns empty slice.
+// TestEmbeddingsInvalid verifies Embeddings on a zero-handle context with no
+// reachable server returns an empty slice rather than crashing.
 pub fn TestEmbeddingsInvalid() {
+    resetConfig()
+    llm.SetTimeoutMs(1000)
     ctx, err0 := llm.LoadModel("nonexistent.gguf", 512)
     if err0.message == "" {
         Errorf("LoadModel with bad path should return error")
     }
     embs := ctx.Embeddings("hello")
     if len(embs) != 0 {
-        Errorf("Embeddings on invalid context should return empty slice")
+        Errorf("Embeddings with no backend server should return empty slice")
     }
+    resetConfig()
+}
+
+// --- HTTP backend configuration tests --------------------------------------
+
+// TestBackendConfigDefaults verifies the documented default configuration
+// and the setter/getter round trips, including trailing-slash stripping.
+pub fn TestBackendConfigDefaults() {
+    resetConfig()
+    testing.AssertEqualString("http://localhost:8080", llm.Backend(), "default backend is llama-server")
+    llm.SetBackend("http://example.com/")
+    testing.AssertEqualString("http://example.com", llm.Backend(), "trailing slash stripped")
+    llm.SetModel("gpt-mock")
+    testing.AssertEqualString("gpt-mock", llm.Model(), "model round trip")
+    resetConfig()
+}
+
+// --- Mock-server happy paths ------------------------------------------------
+
+// TestChatCompletionHappyPath verifies a chat completion round trip: the
+// mock validates the exact request JSON shape (model, messages array with
+// role/content, max_tokens) and the client parses choices[0].message.content.
+pub fn TestChatCompletionHappyPath() {
+    resetConfig()
+    port := 18101
+    startMock(port, chatResponseJSON("\"Hello there!\""))
+    llm.SetBackend(mockURL(port))
+    llm.SetModel("test-model")
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    content, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 42, model: ""})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "chat completion should succeed")
+    testing.AssertEqualString("Hello there!", content, "parsed content")
+    // Validate the exact request structure the mock received.
+    testing.AssertContains(mockCapture, "POST /v1/chat/completions HTTP/1.1", "chat endpoint path")
+    testing.AssertContains(mockCapture, "Content-Type: application/json", "json content type")
+    testing.AssertContains(mockCapture, "\"model\":\"test-model\"", "model field")
+    testing.AssertContains(mockCapture, "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]", "messages array shape")
+    testing.AssertContains(mockCapture, "\"max_tokens\":42", "max_tokens field")
+    resetConfig()
+}
+
+// TestChatMultiTurn verifies multi-turn message arrays serialize in order
+// with correct roles, and that a temperature option is emitted.
+pub fn TestChatMultiTurn() {
+    resetConfig()
+    port := 18102
+    startMock(port, chatResponseJSON("\"ok\""))
+    llm.SetBackend(mockURL(port))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "system", content: "be terse"})
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "first"})
+    msgs = append(msgs, llm.ChatMessage{role: "assistant", content: "second"})
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "third"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.5, maxTokens: 0, model: "multi-model"})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "multi-turn chat should succeed")
+    testing.AssertContains(mockCapture, "{\"role\":\"system\",\"content\":\"be terse\"},{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"second\"},{\"role\":\"user\",\"content\":\"third\"}", "multi-turn ordering")
+    testing.AssertContains(mockCapture, "\"temperature\":0.5", "temperature emitted")
+    testing.AssertContains(mockCapture, "\"model\":\"multi-model\"", "model override")
+    // maxTokens 0 means the field is omitted entirely.
+    if str.Contains(mockCapture, "max_tokens") {
+        Errorf("max_tokens should be omitted when 0")
+    }
+    resetConfig()
+}
+
+// TestChatCompletionContextAPI verifies the original ChatCompletion(ctx,...)
+// entry point routes to the HTTP backend for zero-handle contexts.
+pub fn TestChatCompletionContextAPI() {
+    resetConfig()
+    port := 18103
+    startMock(port, chatResponseJSON("\"ctx-reply\""))
+    llm.SetBackend(mockURL(port))
+    ctx, _ := llm.LoadModel("nonexistent.gguf", 512)
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    content, err := llm.ChatCompletion(&ctx, msgs, 10)
+    <-mockDone
+    testing.AssertEqualString("", err.message, "ctx ChatCompletion should succeed via HTTP")
+    testing.AssertEqualString("ctx-reply", content, "ctx ChatCompletion content")
+    resetConfig()
+}
+
+// TestGenerateTextHappyPath verifies prompt completions use /v1/completions
+// and parse choices[0].text.
+pub fn TestGenerateTextHappyPath() {
+    resetConfig()
+    port := 18104
+    body := "{\"choices\":[{\"text\":\"completed text\",\"index\":0}]}"
+    startMock(port, httpResponseString(body))
+    llm.SetBackend(mockURL(port))
+    llm.SetModel("gen-model")
+    text, err := llm.GenerateText("once upon a", 16)
+    <-mockDone
+    testing.AssertEqualString("", err.message, "generate should succeed")
+    testing.AssertEqualString("completed text", text, "completion text")
+    testing.AssertContains(mockCapture, "POST /v1/completions HTTP/1.1", "completions endpoint path")
+    testing.AssertContains(mockCapture, "\"prompt\":\"once upon a\"", "prompt field")
+    testing.AssertContains(mockCapture, "\"max_tokens\":16", "max_tokens field")
+    resetConfig()
+}
+
+// TestEmbeddingsHappyPath verifies embedding float array parsing including
+// negative and exponent-form numbers.
+pub fn TestEmbeddingsHappyPath() {
+    resetConfig()
+    port := 18105
+    body := "{\"object\":\"list\",\"data\":[{\"index\":0,\"embedding\":[0.5,-1.25,3e2]}]}"
+    startMock(port, httpResponseString(body))
+    llm.SetBackend(mockURL(port))
+    embs, err := llm.Embed("embed me")
+    <-mockDone
+    testing.AssertEqualString("", err.message, "embed should succeed")
+    testing.AssertEqualInt(3, len(embs), "embedding length")
+    if len(embs) == 3 {
+        testing.AssertEqualFloat(0.5, embs[0], "embedding[0]")
+        testing.AssertEqualFloat(-1.25, embs[1], "embedding[1]")
+        testing.AssertEqualFloat(300.0, embs[2], "embedding[2] exponent lexeme")
+    }
+    testing.AssertContains(mockCapture, "POST /v1/embeddings HTTP/1.1", "embeddings endpoint path")
+    testing.AssertContains(mockCapture, "\"input\":\"embed me\"", "input field")
+    resetConfig()
+}
+
+// TestUnicodeRoundTrip verifies unicode content survives JSON escaping on
+// the way out and UTF-8 decoding on the way back.
+pub fn TestUnicodeRoundTrip() {
+    resetConfig()
+    port := 18106
+    startMock(port, chatResponseJSON("\"héllo ☃ — \""))
+    llm.SetBackend(mockURL(port))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "say héllo ☃"})
+    content, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "unicode chat should succeed")
+    testing.AssertEqualString("héllo ☃ — ", content, "unicode round trip")
+    testing.AssertContains(mockCapture, "héllo ☃", "unicode sent in request")
+    resetConfig()
+}
+
+// TestAuthHeader verifies the Authorization: Bearer header is sent exactly
+// when an API key is configured.
+pub fn TestAuthHeader() {
+    resetConfig()
+    port := 18107
+    startMock(port, chatResponseJSON("\"authed\""))
+    llm.SetBackend(mockURL(port))
+    llm.SetAPIKey("secret-key-123")
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "authed chat should succeed")
+    testing.AssertContains(mockCapture, "Authorization: Bearer secret-key-123\r\n", "bearer header present")
+    resetConfig()
+}
+
+// TestNoAuthHeaderByDefault verifies no Authorization header is sent when
+// the API key is empty.
+pub fn TestNoAuthHeaderByDefault() {
+    resetConfig()
+    port := 18108
+    startMock(port, chatResponseJSON("\"anon\""))
+    llm.SetBackend(mockURL(port))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "anon chat should succeed")
+    if str.Contains(mockCapture, "Authorization") {
+        Errorf("no Authorization header expected without API key")
+    }
+    resetConfig()
+}
+
+// TestChunkedResponse verifies chunked transfer-encoded responses are
+// de-framed before JSON parsing.
+pub fn TestChunkedResponse() {
+    resetConfig()
+    port := 18109
+    body := chatResponseJSON("\"chunked-reply\"")
+    // Strip the identity framing and re-frame as two chunks.
+    bodyStart := str.IndexOf(body, "\r\n\r\n") + 4
+    jsonBody := str.Substr(body, bodyStart, str.Len(body) - bodyStart)
+    half := str.Len(jsonBody) / 2
+    part1 := str.Substr(jsonBody, 0, half)
+    part2 := str.Substr(jsonBody, half, str.Len(jsonBody) - half)
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    resp = str.Concat(resp, hexHelper(str.Len(part1)))
+    resp = str.Concat(resp, "\r\n")
+    resp = str.Concat(resp, part1)
+    resp = str.Concat(resp, "\r\n")
+    resp = str.Concat(resp, hexHelper(str.Len(part2)))
+    resp = str.Concat(resp, "\r\n")
+    resp = str.Concat(resp, part2)
+    resp = str.Concat(resp, "\r\n0\r\n\r\n")
+    startMock(port, resp)
+    llm.SetBackend(mockURL(port))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    content, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "chunked chat should succeed")
+    testing.AssertEqualString("chunked-reply", content, "chunked content parsed")
+    resetConfig()
+}
+
+// hexHelper formats n as lowercase hex (for chunk sizes) using a byte
+// builder — string(int) casts are not single-byte conversions in Skink.
+fn hexHelper(n: int) -> string {
+    if n == 0 {
+        return "0"
+    }
+    b := str.NewBuilder(16)
+    var digits []int
+    m := n
+    for m > 0 {
+        d := m % 16
+        c := 48 + d
+        if d >= 10 {
+            c = 87 + d
+        }
+        digits = append(digits, c)
+        m = m / 16
+    }
+    for i := len(digits) - 1; i >= 0; i = i - 1 {
+        str.WriteByte(&b, digits[i])
+    }
+    return str.BuilderValue(b)
+}
+
+// --- Error-path tests -------------------------------------------------------
+
+// TestHTTP401 verifies a 401 response surfaces a clean error including the
+// status code and a body snippet.
+pub fn TestHTTP401() {
+    resetConfig()
+    port := 18110
+    body := "{\"error\":{\"message\":\"Incorrect API key\",\"type\":\"auth\"}}"
+    resp := "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: "
+    resp = str.Concat(resp, fmt.Itoa(str.Len(body)))
+    resp = str.Concat(resp, "\r\n\r\n")
+    resp = str.Concat(resp, body)
+    startMock(port, resp)
+    llm.SetBackend(mockURL(port))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    if err.message == "" {
+        Errorf("401 should produce error")
+    }
+    testing.AssertContains(err.message, "401", "error mentions status")
+    testing.AssertContains(err.message, "Incorrect API key", "error includes body snippet")
+    resetConfig()
+}
+
+// TestHTTP500 verifies a 500 response surfaces a clean error.
+pub fn TestHTTP500() {
+    resetConfig()
+    port := 18111
+    llm.SetBackend("http://127.0.0.1:18111")
+    body := "internal server error"
+    resp := "HTTP/1.1 500 Internal Server Error\r\nContent-Length: "
+    resp = str.Concat(resp, fmt.Itoa(str.Len(body)))
+    resp = str.Concat(resp, "\r\n\r\n")
+    resp = str.Concat(resp, body)
+    startMock(port, resp)
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    if err.message == "" {
+        Errorf("500 should produce error")
+    }
+    testing.AssertContains(err.message, "500", "error mentions status")
+    resetConfig()
+}
+
+// TestMalformedJSON verifies a 200 response with a non-JSON body produces a
+// clean parse error, not a crash.
+pub fn TestMalformedJSON() {
+    resetConfig()
+    port := 18112
+    llm.SetBackend("http://127.0.0.1:18112")
+    startMock(port, httpResponseString("this is not json at all"))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    if err.message == "" {
+        Errorf("malformed JSON should produce error")
+    }
+    testing.AssertContains(err.message, "malformed JSON", "error mentions malformed JSON")
+    resetConfig()
+}
+
+// TestTruncatedResponse verifies a response cut off mid-body produces a
+// clean error rather than a hang or crash.
+pub fn TestTruncatedResponse() {
+    resetConfig()
+    port := 18113
+    llm.SetBackend("http://127.0.0.1:18113")
+    // Advertise a large Content-Length but close after a partial JSON body.
+    resp := "HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"cut"
+    startMock(port, resp)
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    if err.message == "" {
+        Errorf("truncated response should produce error")
+    }
+    resetConfig()
+}
+
+// TestConnectionRefused verifies connecting to a dead port produces a clean
+// error quickly (no hang).
+pub fn TestConnectionRefused() {
+    resetConfig()
+    llm.SetBackend("http://127.0.0.1:19949")
+    llm.SetTimeoutMs(1000)
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    if err.message == "" {
+        Errorf("connection refused should produce error")
+    }
+    _, err2 := llm.GenerateText("hello", 5)
+    if err2.message == "" {
+        Errorf("connection refused in GenerateText should produce error")
+    }
+    _, err3 := llm.Embed("hello")
+    if err3.message == "" {
+        Errorf("connection refused in Embed should produce error")
+    }
+    resetConfig()
+}
+
+// TestSlowServerTimeout verifies a server that never answers within the
+// configured timeout produces a clean error instead of hanging.
+pub fn TestSlowServerTimeout() {
+    resetConfig()
+    port := 18114
+    llm.SetBackend("http://127.0.0.1:18114")
+    startMock(port, chatResponseJSON("\"too-late\""))
+    mockDelayMs = 2000
+    llm.SetTimeoutMs(300)
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    if err.message == "" {
+        Errorf("slow server should produce timeout error")
+    }
+    resetConfig()
+}
+
+// TestEmptyInputs verifies local validation of empty prompts/messages/text
+// without any network traffic.
+pub fn TestEmptyInputs() {
+    resetConfig()
+    _, err := llm.GenerateText("", 5)
+    if err.message == "" {
+        Errorf("empty prompt should produce error")
+    }
+    var msgs []llm.ChatMessage
+    _, err2 := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    if err2.message == "" {
+        Errorf("empty messages should produce error")
+    }
+    _, err3 := llm.Embed("")
+    if err3.message == "" {
+        Errorf("empty embed text should produce error")
+    }
+}
+
+// TestMissingChoices verifies a well-formed JSON body without a choices
+// array produces a clean shape error.
+pub fn TestMissingChoices() {
+    resetConfig()
+    port := 18115
+    llm.SetBackend("http://127.0.0.1:18115")
+    startMock(port, httpResponseString("{\"unexpected\":true}"))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    if err.message == "" {
+        Errorf("missing choices should produce error")
+    }
+    testing.AssertContains(err.message, "choices", "error mentions choices")
+    resetConfig()
+}
+
+// TestSpecialCharactersEscaping verifies quotes, backslashes, newlines, and
+// control characters in message content are correctly JSON-escaped.
+pub fn TestSpecialCharactersEscaping() {
+    resetConfig()
+    port := 18116
+    llm.SetBackend("http://127.0.0.1:18116")
+    startMock(port, chatResponseJSON("\"escaped-ok\""))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "quote\"backslash\\newline\ntab\t"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    testing.AssertEqualString("", err.message, "escaping chat should succeed")
+    testing.AssertContains(mockCapture, "quote\\\"backslash\\\\newline\\ntab\\t", "escaped JSON content")
+    resetConfig()
 }

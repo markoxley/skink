@@ -229,3 +229,89 @@ guard manually.
 **API naming.** `str.HasPrefix` does not exist (use `s[0] == 35` /
 `str.IndexOf == 0`); `fs.WriteFile` does not exist (it's `io.WriteFile` /
 `fs.WriteAll`).
+
+## #161a — stdlib gaps: time/JSON/testing — FIXED 2026-12-05
+
+The #161 items are resolved, closing the documented workarounds:
+
+- **`time.NowUnixNano` monotonic vs epoch:** split into `time.NowUnixNano()` (now genuinely CLOCK_REALTIME epoch nanoseconds) and `time.MonotonicNano()` (CLOCK_MONOTONIC, correct for elapsed measurement). All in-repo elapsed-time callers (benchmark, context deadlines, select tests, tensor seeding, web session expiry) migrated to `MonotonicNano`. Regression: `std/time_test.skink` `TestNowUnixNano` (epoch-magnitude bound) / `TestMonotonicNano` (strictly increasing across sleep).
+- **`std/json` precision:** numbers preserve exact source lexemes (`Value.numRaw`); integer lexemes marshal verbatim at any magnitude; `AsInt64`/`AsInt64Ok`/`FromInt64`/`IsInt`/`GetInt64`/`RawNumber` added (minInt64-exact negative-accumulation parse/format, saturation beyond int64); float formatting is shortest-round-trip verified by reparse (1-17 significant digits); NaN/±Inf emit `null`. Struct int fields marshal/unmarshal exactly beyond 2^53. Same treatment ported to yaml (`.nan`/`.inf` forms) and xml (xs:double forms, `xmlFloatToString`). Regressions: `TestInt64Precision`/`TestInt64Boundaries`/`TestFloatRoundTrip`/`TestStructInt64Field` in json/yaml/xml tests.
+- **`strconv` minInt64:** `Itoa64` extracted digits from the negated value — `0 - minInt64` overflows back negative, producing empty output; `ParseInt64` accumulated positively, rejecting the valid minInt64 literal. Both rewritten with negative/unsigned accumulation (two's-complement-exact). Regression: `TestInt64MinMaxRoundTrip`.
+- **`testing` assert-abort:** `testing.FailNow` previously `_exit(1)`ed the whole test binary (prod_fixes.md #17). It now panics, and generated harnesses (run_tests.sh + skink_test.sh) invoke every test through `testing.RunProtected`, which recovers the panic, records the failure, and CONTINUES THE SUITE — unexpected panics in any test likewise convert to per-test failures instead of killing the runner. Regression: harness probe suites; the protection was verified end-to-end (panic in one test, subsequent tests still execute).
+
+## #162 — integer literal overflow + mixed-width truncation — FIXED 2026-12-05
+
+- **Severity:** high — silent miscompilation class: literals silently wrapped, mixed-width arithmetic silently truncated.
+- **Literal checking:** the checker's literal parsing was rewritten around uint64 accumulation with pre-multiplication overflow detection, covering decimal/hex/binary/octal/underscore-separated forms, parenthesized and unary-signed literals, and const aliases (depth-limited). Range checks now apply to ALL widths including 64-bit signed/unsigned (the width-64 exemption is gone), and are enforced in annotated declarations, inferred declarations (`x := lit` infers 32-bit int), module-level variables, constants, returns, call arguments, conversions, and infix operands against the other operand's width. Overflow produces `constant overflows <type>` compile errors. Compilefail regressions: `cf_intlit_{inferred_dec,inferred_var,i64,u64_neg,bin_oct,underscore,paren,infix_i32,global,const}.skink`.
+- **Mixed-width arithmetic:** `checkArith`/`checkPower`/`checkBitwise` returned the LEFT operand type unconditionally — `int16(30000) + int32(10000)` truncated to int16 (-25536). They now return the wider integer type (equal-width mixed signedness chooses unsigned, matching the emitter's unsigned opcode selection, C-style). The emitter correspondingly prefers the checker's recorded type for integer infix results (structural inference cannot see widening when the narrower operand is leftmost) and unifies operand widths to the widest of operands/result rather than only promoting on an i64 result; `**` power coerces operands to the widest type before emission and `@llvm.pow.f64` is robustly declared. Positive regressions in `std/compiler_narrow_int_test.skink` (binary/octal boundaries, underscores, int64 max, mixed-width widening).
+
+## #163 — `any`/`nil`/`error` type-safety holes — FIXED 2026-12-05
+
+- **Severity:** high — type-system soundness holes permitting silent memory-unsafe behavior.
+- **any-narrowing removed:** implicit `any` → integer/float conversion and `map[any]V` → `map[K]V` / `[]any` → `[]T` narrowing are gone — `any` is a top type: in yes, out never implicitly. Compilefail: `cf_any_to_int/float/slice_narrowing/map_narrowing`.
+- **Empty-literal rule (sound replacement):** zero-element composite literals are typeless — `return [], err`, `var xs []int = []`, and `takes([])` remain legal because an empty literal carries no element that could witness the mismatch. Implemented as expression-aware `emptyLitCompatible`/`assignableExpr` wired into return statements, annotated declarations, assignments, and call arguments. Regression: `TestEmptyLiteralAssignability`.
+- **Nil assignability:** nil now reaches every genuinely nilable type — pointers, slices, sets, tensors, channels, maps, functions, interfaces, `any`, and real error values — via centralized `isNilableType`. TK_TEMPLATE is deliberately excluded (documented). Compilefail: `cf_nil_int/struct/message_int/message_nonerror`.
+- **Error interface tightened:** assigning to the builtin `error` type requires a genuinely error-like source — a struct with BOTH a `message: string` field AND an `Error()` method returning string (one pointer level unwrapped), closing the vacuous zero-method interface check that accepted arbitrary structs. Non-nil `error == error` comparisons are rejected (compare with nil) — they previously lowered to invalid struct comparison. Compilefail: `cf_error_struct_assign`, `cf_error_eq`. Canonical patterns (`errors.New`, `err == nil`, `?` propagation) verified unchanged. Emitter: storing nil into a by-value error aggregate emits `zeroinitializer`, not the invalid `store %struct.* null`. Regressions: `TestNilComparisonsExtended`/`TestNilAssignmentNilable`/`TestErrorInterfaceNilAndAssign`.
+
+## #164 — escaped-variable reference leak + final match-arm guards — FIXED 2026-12-05
+
+- **Escape leak:** `emitAddressOf` unconditionally marked `&x` locals borrowed, suppressing the variable's scope-exit release — but for struct-pointer variables `&n` returns the RC object itself and every consumer retains its own reference, so the object permanently leaked (rc≥1 forever, externally-rooted against the cycle collector, `delete` unable to reclaim). Borrowed marking is now skipped for struct-pointer variables. Regressions: `TestEscapedVarReferenceReleased[NoDelete]` (live-object delta 0), `TestEscapedVarWriteThrough`.
+- **Match guards:** `emitMatchExpr` emitted the final arm unconditionally — a guarded final arm (wildcard or variant) executed even when its guard was false. Only UNGUARDED wildcard arms skip checks now; all other arms evaluate pattern test and guard, falling through the match when nothing matches. Regressions: `TestMatchLast{Wildcard,Variant}Guard{False,True}`.
+
+## #165 — runtime concurrency remediation — FIXED 2026-12-05
+
+- **Silent spawn failure:** `Skink_spawn` now panics on allocation/thread-creation failure instead of leaving futures permanently unresolved.
+- **Select busy-poll:** the 100µs polling loop is replaced by a global condition variable + sequence counter; readiness changes publish wakeups after send/receive/close/receiver registration (outside channel locks — no lock-order inversion). Timeouts use absolute CLOCK_REALTIME deadlines with the documented -1/0/>0 semantics; nil-channel cases never fire, nil close panics, nil send/receive block forever. Regression: `std/select_block_test.skink` (blocking accuracy, close wakeups, rendezvous, nil cases).
+- **ARC cycle collection + weak references:** `Skink_rc_collect_cycles` implements mark/sweep over the conserved object graph (Tarjan-based detection shared with the reporter; roots = vertices with external references plus legacy slice-view backings; weakrefs contribute no edges), with the quiescent-point thread-safety contract and conservative-scanning caveats documented in `std/runtime/rc_rt.c`. `std/mem` exposes `CollectCycles`/`WeakMake`/`WeakGet` — weak references zero atomically with target destruction inside the registry critical section. Regression: `std/rc_cycle_test.skink` (14 tests — simple/self cycles, partial rooting, channel-hidden objects, weak upgrade live/dead).
+
+## #166 — parser strictness + driver/runtime hygiene — FIXED 2026-12-05
+
+- Malformed ruleset/rule/service syntax is now diagnosed instead of silently skipped: missing names, missing `when`, non-integer priorities, invalid actions, non-rule/non-function body tokens all produce errors with recovery. Compilefail: `cf_ruleset_{junk,noname}`, `cf_rule_{missing_when,bad_priority,bad_action}`, `cf_service_{junk,noname}`; positive service syntax coverage in `std/rules_test.skink`.
+- The driver normalizes `SKINK_HOME` path separators for Windows; runtime linking uses canonical `std/runtime` only; the dead pure-stub `mqtt_rt.c` shim is removed (MQTT is now pure Skink over `std/net`).
+
+## #167 — array-literal newline fusion in the parser — FIXED 2026-12-05
+
+- **Severity:** high — silent miscompilation: statements vanish from the program.
+- **Symptom:** `xs := []` at end of line, followed by a statement beginning with an identifier (e.g. `testing.AssertTrue(...)`), compiled to invalid LLVM IR (`base element of getelementptr must be sized`); the following statement disappeared from the program entirely.
+- **Root cause:** the `[]Type`/`[]Type{...}` type lookahead in `parsePrimary` skipped ALL trivia including newlines. Since newlines are otherwise insignificant in Skink, `xs := []` newline `foo.Bar()` produced the same token stream as the bare typed empty array `xs := []foo.Bar` — the next statement's leading expression was swallowed as the array's element type, carrying a bogus `arrayType` naming a non-type symbol, which the emitter lowered to a never-declared `%struct.foo_Bar`.
+- **Fix:** `peekPastTriviaIsTypeStart` treats a newline or semicolon before the would-be type token as a hard boundary — the bracket pair is then a plain empty array literal and the type-looking token belongs to the next statement. Same-line typed forms (`[]int`, `[]string{...}`, multi-line element lists) are unaffected because no newline intervenes before the type token.
+- **Regression:** `TestEmptyLiteralNewlineBoundary` / `TestTypedEmptyArraySyntax` in `std/compiler_semantics_test.skink`.
+
+## #168 — shift/bitwise results not narrowed to checker width — FIXED 2026-12-05
+
+- **Severity:** high — invalid LLVM IR (compile failure) on narrow-int shift/bitwise expressions.
+- **Symptom:** `int(int16(100) >> 2)` failed in clang with `'%r13' defined with type 'i32' but expected 'i16'` (`sext i16 %r13 to i32` applied to an i32 register).
+- **Root cause:** the mixed-width widening work unified infix operands to the widest of operand/result widths — for shifts the count operand is typically an i32 literal, so `int16 >> i32` unified to an i32 operation. Arithmetic ops (`+ - * / %`) truncate the wide result back to the checker's result width via `emitNarrowIntResult`, but the bitwise (`& | ^`) and shift (`<< >>`) paths returned the wide register raw. Downstream consumers, trusting the checker's narrower type, then emitted width-mismatched sext/trunc — invalid IR.
+- **Fix:** bitwise and shift results are wrapped in `emitNarrowIntResult` exactly like arithmetic. Operating wide and truncating matches C integer-promotion semantics (the shift-count guard limit is the wide width's, as in C).
+- **Regression:** `std/compiler_narrow_int_test.skink` (`int16(100) >> 2`, `uint8(128) >> 1`) — compile-failures before the fix, green after; full `compiler_semantics_test` suite (which embedded the same pattern) restored to green.
+
+## #169 — passByRef struct receivers in spawn thunks leak retained fields — OPEN (tracked, bounded)
+
+- **Severity:** low — bounded leak in a narrow pattern: `spawn` of a method value whose receiver is a pass-by-value struct with reference-counted fields.
+- **Status:** OPEN — documented in `std/emitter.skink` (~line 12744). The thunk releases per-argument references correctly, but the passByRef struct receiver's retained FIELDS need a field-by-field walk that the thunk text stream cannot emit cheaply.
+- **Impact:** objects reachable only through such a receiver leak for process lifetime; the cycle collector cannot help because the surplus refcount makes them look externally rooted.
+- **Workaround:** spawn closures capturing pointer receivers (`*T`) rather than value receivers, or pass the receiver as an explicit pointer argument.
+- **Why deferred:** outside the 2026-12-04 review scope; the fix requires emitting a type-driven field-release walk inside spawn thunk synthesis. Tracked here per the review's "deferred items need tracking" requirement.
+
+## #170 — time.Duration float accessors truncate to integer units — FIXED 2026-12-05
+
+- **Severity:** medium — silent precision loss in a core API.
+- **Symptom:** `time.FromMinutes(90).Hours()` returned `1.0` instead of `1.5`; any sub-unit fraction was destroyed in `Seconds()`/`Minutes()`/`Hours()`.
+- **Root cause:** the accessors computed integer division FIRST — `float(int(self.nanoseconds / Second))` — truncating to whole units before converting to float.
+- **Fix:** convert to float first, then divide: `float(self.nanoseconds) / float(Second)`.
+- **Regression:** `std/time_test.skink` `TestDurationConversions`/`TestDurationTruncation` — found by the 2026-12-05 coverage-expansion test campaign.
+
+## #171 — math.NormalCDF approximation drops its own correction term — FIXED 2026-12-05
+
+- **Severity:** medium — statistically wrong results (>1% error at one sigma: returned 0.8314 for the exact 0.8413).
+- **Root cause:** the tanh-based erf approximation implemented only `tanh(2/sqrt(pi) * z)`, dropping the `(1 + 0.044715 z^2)` correction term its own comment described — and even the full approximation is crude.
+- **Fix:** use libm's exact `erf` (C99), consistent with the module's existing extern pattern for the other transcendental functions.
+- **Regression:** `std/math_test.skink` `TestNormalCDF` (exact one-sigma landmarks) — found by the same coverage-expansion campaign.
+
+## #172 — testing.Errorf output not newline-terminated; harnesses emit no per-test results — FIXED 2026-12-05
+
+- **Severity:** low-medium — illegible output and broken IDE test attribution.
+- **Symptom:** assertion failure lines concatenated onto a single output line (`...should failFAIL: AssertFalse failed...`); editor integrations parsing test output could not attribute per-test results because the harness never printed any.
+- **Root cause:** `testing.Errorf` used `print` (no newline) instead of a newline-terminated write, and the generated harness mains only tracked a boolean — emitting nothing per test.
+- **Fix:** `Errorf` uses `println`; both harness generators (`run_tests.sh`, `skink_test.sh`) now print `PASS <TestName>` / `FAIL <TestName>` per test function — the documented per-test reporting contract (see docs/testing.md). Assertion-level `FAIL: <message>` output remains diagnostic-only so intentional-failure negative tests (testing_test) are not misattributed.
+- **Verification:** IDE parser simulation against real harness output — 29/29 testing_test functions correctly pass, and a probe with a genuine failure attributes `FAIL` to exactly the failing test while subsequent tests still run.

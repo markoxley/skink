@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 // fs_rt.c — Platform-agnostic filesystem runtime for Skink.
 //
@@ -995,6 +987,7 @@ int Skink_fs_seek64(void *fp, int64_t offset, int whence) {
 #endif
 }
 
+// Skink_fs_tell64 returns the current 64-bit file position of fp.
 int64_t Skink_fs_tell64(void *fp) {
 #ifdef _WIN32
   return (int64_t)_ftelli64((FILE *)fp);

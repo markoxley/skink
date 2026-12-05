@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 /*
  * Skink compression runtime bindings.
@@ -53,6 +45,7 @@
  *   a wrapped negative bound previously produced an undersized/NULL
  *   destination and a zlib write into it; comp_error.md #154).
  */
+// Skink_compress_bound returns the maximum compressed size for srcLen bytes, or -1 for negative/overflowing lengths.
 int Skink_compress_bound(int srcLen) {
   if (srcLen < 0 || srcLen > INT32_MAX / 2)
     return -1;
@@ -75,6 +68,7 @@ int Skink_compress_bound(int srcLen) {
  * Returns:
  *   The number of bytes written to `dest` on success, or -1 on failure.
  */
+// Skink_compress compresses srcLen bytes from src into dest (default zlib level); dest must be at least Skink_compress_bound(srcLen) bytes.
 int Skink_compress(const char *src, int srcLen, char *dest, int destCap) {
   /* Negative lengths/capacities would become huge uLong values in zlib,
    * reading/writing far outside the caller's buffers (comp_error.md
@@ -107,6 +101,7 @@ int Skink_compress(const char *src, int srcLen, char *dest, int destCap) {
  * Returns:
  *   The number of bytes written to `dest` on success, or -1 on failure.
  */
+// Skink_uncompress decompresses srcLen bytes from src into dest (capacity destCap); returns bytes written or -1 on failure.
 int Skink_uncompress(const char *src, int srcLen, char *dest, int destCap) {
   /* Negative lengths/capacities would become huge uLong values in zlib
    * (comp_error.md #154). Defense in depth — std/compress validates. */
@@ -136,6 +131,7 @@ int Skink_uncompress(const char *src, int srcLen, char *dest, int destCap) {
  * Returns:
  *   The 32-bit CRC checksum as a signed integer.
  */
+// Skink_crc32 returns the standalone CRC-32 checksum of len bytes at data.
 int Skink_crc32(const char *data, int len) {
   if (len < 0)
     return 0;

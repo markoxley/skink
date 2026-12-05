@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 // LLVM IR emitter for Skink, written in Skink.
 //
@@ -1250,6 +1242,9 @@ struct EscapeScan {
     captured: map[string]bool  // the captured
 }
 
+// collectEscapedVars scans a statement list for locals whose address is
+// taken (&x) or that are captured by a closure, so the emitter can box
+// them into RC heap blocks that outlive the stack frame.
 fn collectEscapedVars(stmts: []ast.Stmt) -> EscapeScan {
     out := EscapeScan{}
     out.escaped = make(map[string]bool)
@@ -1421,6 +1416,11 @@ fn isOwnedExternResult(name: string) -> bool {
         str.Equal(name, "Skink_rc_alloc_typed")
 }
 
+// exprProducesOwned reports whether evaluating e yields a freshly owned
+// reference (constructor/call result) that the caller must release, as
+// opposed to a borrowed view of existing storage. Type casts are
+// deliberately excluded: a cast may return its operand unchanged, so
+// releasing the "result" would drop an un-owned reference.
 fn exprProducesOwned(cg: *CodeGen, e: ast.Expr) -> bool {
     if isConstructorExpr(cg, e) {
         return true
@@ -3917,6 +3917,11 @@ fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName
     return r
 }
 
+// emitMapIndex emits a map read m[k]: bucket lookup through the typed
+// map layout with the reflect-aware key hash/compare, producing the value
+// or the value type's zero when the key is absent. keyTypeName carries
+// the reflect hint ("string" for provable string keys) through from the
+// caller's type resolution.
 fn emitMapIndex(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: string, valLL: string, keyTypeName: string) -> string {
     mtName := mapTypeName(keyLL, valLL)
     emitMapTypeDecl(cg, mtName, keyLL, valLL)
@@ -5484,6 +5489,16 @@ fn emitStore(cg: *CodeGen, llType: string, valReg: string, ptrType: string, ptrR
             effVal = zv
         }
     }
+    // Assigning nil to a by-value aggregate (e.g. `var e error = nil`)
+    // must not emit `store %struct.* null` — null is only valid for
+    // pointer types. The nil aggregate is its zeroinitializer (an empty
+    // error message), matching the nil-comparison lowering.
+    if str.Equal(effVal, "null") && !str.EndsWith(llType, "*") {
+        zv := zeroValueForLLType(llType)
+        if !str.Equal(zv, "") {
+            effVal = zv
+        }
+    }
     parts := []string{}
     parts = append(parts, "  store ")
     parts = append(parts, llType)
@@ -5620,6 +5635,9 @@ fn emitGuardedShift(cg: *CodeGen, op: string, llType: string, left: string, righ
     return res
 }
 
+// emitBinaryOp emits a single LLVM binary instruction for op on the
+// operand registers. Integer division/remainder get a divide-by-zero
+// panic guard and shifts a shift-amount guard before the operation.
 fn emitBinaryOp(cg: *CodeGen, op: string, llType: string, left: string, right: string) -> string {
     isDiv := str.Equal(op, "sdiv") || str.Equal(op, "udiv") || str.Equal(op, "srem") || str.Equal(op, "urem")
     if isDiv && !str.Equal(llType, "double") && !str.Equal(llType, "float") {
@@ -6257,6 +6275,10 @@ fn emitRet(cg: *CodeGen, llType: string, val: string) {
 // (comp_error.md #150). The checker rejects such programs first with the
 // same cap; this guard keeps the emitter from crashing regardless.
 const maxEmitExprDepth = 200
+// emitExpression is the central expression code generator: it dispatches
+// on the expression kind and returns the register holding the result.
+// Recursion depth is capped because deeply nested malformed input once
+// overflowed the emitter's stack.
 fn emitExpression(cg: *CodeGen, e: ast.Expr) -> string {
     cg.emitDepth = cg.emitDepth + 1
     if cg.emitDepth > maxEmitExprDepth {
@@ -6446,8 +6468,26 @@ fn emitAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
     if e.kind == ast.EX_IDENT {
         sv, ok := lookupVar(cg, e.ident)
         if ok {
-            // Mark variable as borrowed so it won't be released at scope exit
-            markBorrowed(cg, e.ident)
+            // Mark variable as borrowed so it won't be released at scope
+            // exit — EXCEPT struct-pointer variables. For those, `&x`
+            // returns the RC object pointer itself (not the address of
+            // the variable's storage), and every consumer of that value
+            // retains its own reference on the object (assignment,
+            // return, spawn packing, field stores). The variable's own
+            // reference must therefore still be released at scope exit;
+            // suppressing that release leaked exactly one reference per
+            // object in the `n := T{...}; p := &n` idiom, permanently
+            // rooting the object against the cycle collector even after
+            // `delete(p)`. Non-struct pointer types keep the borrowed
+            // marking because `&x` on them yields the address of the
+            // variable's slot: a copy of the pointer stashed in an outer
+            // variable can outlive an inner scope within the same frame
+            // (LLVM allocas are frame-wide), so releasing the pointee at
+            // the inner scope exit could dangle those reads.
+            isStructPtrVar := str.StartsWith(sv.llType, "%struct.") && str.EndsWith(sv.llType, "*")
+            if !isStructPtrVar {
+                markBorrowed(cg, e.ident)
+            }
             if sv.escaped || str.Len(sv.heapSlot) > 0 {
                 // &ptr on a boxed struct-pointer variable still returns the
                 // object pointer — the value stored inside the box — not the
@@ -7001,9 +7041,10 @@ fn emitErrorProp(cg: *CodeGen, e: ast.Expr) -> string {
 }
 
 // emitPowerOp implements the ** operator. For floating-point operands it
-// uses llvm.pow.f64. For integer operands it emits a simple multiplication
-// loop. The exponent is assumed to be a non-negative integer for the
-// integer case.
+// uses llvm.pow.f64. For integer operands it emits a multiplication loop
+// (exponentiation by squaring). The loop condition is `exp > 0`, so a
+// negative integer exponent yields 1 — the initial accumulator value —
+// rather than a reciprocal; this is documented behavior for integer power.
 fn emitPowerOp(cg: *CodeGen, left: string, right: string, operandType: string) -> string {
     // Floating-point power: use llvm.pow.f64
     if str.Equal(operandType, "double") {
@@ -7159,9 +7200,24 @@ fn emitNegShiftGuard(cg: *CodeGen, shiftReg: string, llType: string) {
 // bit width yields the Go-defined result (0 for shl/lshr, sign-extension
 // for ashr) — a select discards the UB instruction's poison result.
 fn emitCheckedShift(cg: *CodeGen, op: string, llType: string, left: string, right: string) -> string {
+    return emitCheckedShiftWidth(cg, op, llType, left, right, llvmIntWidth(llType))
+}
+
+// emitCheckedShiftWidth is emitCheckedShift with an explicit guard width.
+// The shift itself executes at llType width (operands arrive sign/zero
+// extended), but the oversized-count guard must use the width of the
+// expression's RESULT type when that is narrower: `int8(100) << 9` is an
+// int8 operation whose count (9) exceeds the int8 width (8), so it yields
+// 0 even though the count is in range for the i32 the operands are
+// computed in. guardWidth <= 0 or >= the llType width degenerates to the
+// llType width.
+fn emitCheckedShiftWidth(cg: *CodeGen, op: string, llType: string, left: string, right: string, guardWidth: int) -> string {
     width := llvmIntWidth(llType)
     if width == 0 {
         return emitBinaryOp(cg, op, llType, left, right)
+    }
+    if guardWidth > 0 && guardWidth < width {
+        width = guardWidth
     }
     emitNegShiftGuard(cg, right, llType)
     norm := emitBinaryOp(cg, op, llType, left, right)
@@ -7177,6 +7233,27 @@ fn emitCheckedShift(cg: *CodeGen, op: string, llType: string, left: string, righ
     result := nextReg(cg)
     emitfmt(cg, "  %s = select i1 %s, %s %s, %s %s\n", []string{result, wideCmp, llType, wide, llType, norm})
     return result
+}
+
+// emitNarrowIntResult truncates an integer arithmetic/bitwise result that
+// was computed at opWidth back to the checker's result width when that is
+// narrower. Width adoption in the checker types narrow arithmetic on a
+// fitting-literal operand at the narrow width (`int8(127) + 1` is int8),
+// but the operation itself executes at the widest operand width (integer
+// literals still emit i32), so the widened computation's high bits would
+// otherwise leak into consumers — the value must wrap at the result width
+// (`int8(127) + 1 == -128`, not 128). Truncation is width-correct for all
+// ring and bitwise operations, and for division/remainder because in-range
+// narrow operands are numerically identical in every width.
+fn emitNarrowIntResult(cg: *CodeGen, reg: string, opType: string, resultType: string) -> string {
+    rw := llvmIntWidth(resultType)
+    ow := llvmIntWidth(opType)
+    if rw > 0 && ow > 0 && rw < ow {
+        tr := nextReg(cg)
+        emitfmt(cg, "  %s = trunc %s %s to %s\n", []string{tr, opType, reg, resultType})
+        return tr
+    }
+    return reg
 }
 
 // emitInfixExpr handles binary infix expressions.
@@ -7323,9 +7400,61 @@ fn emitInfixExpr(cg: *CodeGen, e: ast.Expr) -> string {
         return emitStringConcat(cg, left, right)
     }
 
-    // Power operator: ** — right-associative exponentiation
+    // Power operator: ** — right-associative exponentiation. Unlike the
+    // other binary operators (which pass through the float/integer
+    // width-unification blocks below), ** returns early, so operand
+    // coercion must happen here: mixed operands otherwise produce invalid
+    // IR (an i64 exponent stored into an i32 alloca, or an i32 exponent
+    // passed to llvm.pow.f64).
     if str.Equal(op, "**") {
-        return emitPowerOp(cg, left, right, operandType)
+        powLeftType := exprLLType(cg, e.infixLeft[0])
+        powRightType := exprLLType(cg, e.infixRight[0])
+        if str.Equal(powLeftType, "") {
+            powLeftType = "i32"
+        }
+        if str.Equal(powRightType, "") {
+            powRightType = "i32"
+        }
+        if str.Equal(powLeftType, "double") || str.Equal(powRightType, "double") ||
+           str.Equal(powLeftType, "float") || str.Equal(powRightType, "float") {
+            // Float power: both operands go in as double (llvm.pow.f64).
+            if str.Equal(powLeftType, "float") {
+                extL := nextReg(cg)
+                emitfmt(cg, "  %s = fpext float %s to double\n", []string{extL, left})
+                left = extL
+            } else if !str.Equal(powLeftType, "double") {
+                left = emitCastToDouble(cg, left, powLeftType)
+            }
+            if str.Equal(powRightType, "float") {
+                extR := nextReg(cg)
+                emitfmt(cg, "  %s = fpext float %s to double\n", []string{extR, right})
+                right = extR
+            } else if !str.Equal(powRightType, "double") {
+                right = emitCastToDouble(cg, right, powRightType)
+            }
+            return emitPowerOp(cg, left, right, "double")
+        }
+        // Integer power: unify operand widths to the widest of the two
+        // operand types and the checker's result type (the checker widens
+        // ** to the wider operand; either operand may still be narrower —
+        // e.g. an int literal exponent emits i32 against an i64 base).
+        powIntType := powLeftType
+        if llvmIntWidth(powRightType) > llvmIntWidth(powIntType) {
+            powIntType = powRightType
+        }
+        if llvmIntWidth(resultType) > llvmIntWidth(powIntType) {
+            powIntType = resultType
+        }
+        if llvmIntWidth(powIntType) == 0 {
+            powIntType = "i32"
+        }
+        if str.StartsWith(powLeftType, "i") && !str.EndsWith(powLeftType, "*") && !str.Equal(powLeftType, powIntType) {
+            left = coerceExprToParamType(cg, left, powLeftType, powIntType, e.infixLeft[0])
+        }
+        if str.StartsWith(powRightType, "i") && !str.EndsWith(powRightType, "*") && !str.Equal(powRightType, powIntType) {
+            right = coerceExprToParamType(cg, right, powRightType, powIntType, e.infixRight[0])
+        }
+        return emitPowerOp(cg, left, right, powIntType)
     }
 
     // Float arithmetic and comparisons. Treat the expression as double if
@@ -7436,9 +7565,21 @@ fn emitInfixExpr(cg: *CodeGen, e: ast.Expr) -> string {
 
     integerType := operandType
 
-    // Integer promotion: if the result type is i64, operate at i64.
-    if str.Equal(resultType, "i64") {
-        integerType = "i64"
+    // Operate at the widest of the operand and result widths: the
+    // checker widens mixed-width integer arithmetic to the wider operand
+    // type (int16 + int32 is int32), but operands can also arrive wider
+    // than the structural left type when literals or unary expressions
+    // emit at i32. Widening only on an i64 result silently truncated the
+    // wider operand for sub-64 mixes (comp_error.md-class defect).
+    // Non-integer types yield width 0 from llvmIntWidth and never win.
+    if llvmIntWidth(leftType) > llvmIntWidth(integerType) {
+        integerType = leftType
+    }
+    if llvmIntWidth(rightType) > llvmIntWidth(integerType) {
+        integerType = rightType
+    }
+    if llvmIntWidth(resultType) > llvmIntWidth(integerType) {
+        integerType = resultType
     }
 
     // Unify integer operand widths: literals and unary exprs emit i32,
@@ -7489,33 +7630,35 @@ fn emitInfixExpr(cg: *CodeGen, e: ast.Expr) -> string {
     // unsigned (C-style usual arithmetic conversions).
     unsignedOps := exprIsUnsignedInt(cg, e.infixLeft[0]) || exprIsUnsignedInt(cg, e.infixRight[0])
 
-    // Integer arithmetic
+    // Integer arithmetic. Results are truncated back to the checker's
+    // result width when narrower than the operation width — width-adopted
+    // narrow arithmetic must wrap at the narrow width.
     if str.Equal(op, "+") {
-        return emitBinaryOp(cg, "add", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "add", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "-") {
-        return emitBinaryOp(cg, "sub", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "sub", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "*") {
-        return emitBinaryOp(cg, "mul", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "mul", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "/") {
         // Division by zero and INT_MIN / -1 are LLVM UB — panic instead
         // (comp_error.md #150).
         emitIntDivRemGuard(cg, left, right, integerType, unsignedOps)
         if unsignedOps {
-            return emitBinaryOp(cg, "udiv", integerType, left, right)
+            return emitNarrowIntResult(cg, emitBinaryOp(cg, "udiv", integerType, left, right), integerType, resultType)
         }
-        return emitBinaryOp(cg, "sdiv", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "sdiv", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "%") {
         // Remainder by zero and INT_MIN % -1 are LLVM UB — panic instead
         // (comp_error.md #150).
         emitIntDivRemGuard(cg, left, right, integerType, unsignedOps)
         if unsignedOps {
-            return emitBinaryOp(cg, "urem", integerType, left, right)
+            return emitNarrowIntResult(cg, emitBinaryOp(cg, "urem", integerType, left, right), integerType, resultType)
         }
-        return emitBinaryOp(cg, "srem", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "srem", integerType, left, right), integerType, resultType)
     }
 
     // Integer comparison
@@ -7550,29 +7693,37 @@ fn emitInfixExpr(cg: *CodeGen, e: ast.Expr) -> string {
         return emitBinaryOp(cg, "icmp sge", integerType, left, right)
     }
 
-    // Bitwise
+    // Bitwise and shifts. Like arithmetic, the result is truncated back
+    // to the checker's result width when the unified operation width is
+    // wider — the count operand of a shift is an i32 literal in the
+    // common `int16(x) >> 2` case, which unifies the operation at i32
+    // while the checker types the result as int16. Operating wide and
+    // truncating matches C integer-promotion semantics (the count-range
+    // guard also uses the wide width's limit, as in C). Without the
+    // truncation the downstream consumer saw the narrower checker type
+    // and emitted a width-mismatched sext/trunc — invalid IR.
     if str.Equal(op, "&") {
-        return emitBinaryOp(cg, "and", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "and", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "|") {
-        return emitBinaryOp(cg, "or", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "or", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "^") {
-        return emitBinaryOp(cg, "xor", integerType, left, right)
+        return emitNarrowIntResult(cg, emitBinaryOp(cg, "xor", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, "<<") {
         // Out-of-range shift counts are LLVM UB — panic instead
         // (comp_error.md #150).
-        return emitCheckedShift(cg, "shl", integerType, left, right)
+        return emitNarrowIntResult(cg, emitCheckedShift(cg, "shl", integerType, left, right), integerType, resultType)
     }
     if str.Equal(op, ">>") {
         // Unsigned values need a logical shift (zero-fill); signed values
         // need an arithmetic shift to preserve the sign bit. Out-of-range
         // counts are LLVM UB — panic instead (comp_error.md #150).
         if unsignedOps {
-            return emitCheckedShift(cg, "lshr", integerType, left, right)
+            return emitNarrowIntResult(cg, emitCheckedShift(cg, "lshr", integerType, left, right), integerType, resultType)
         }
-        return emitCheckedShift(cg, "ashr", integerType, left, right)
+        return emitNarrowIntResult(cg, emitCheckedShift(cg, "ashr", integerType, left, right), integerType, resultType)
     }
 
     return "0"
@@ -8661,12 +8812,13 @@ fn emitIfExpr(cg: *CodeGen, e: ast.Expr) -> string {
     return resultReg
 }
 
-// matchExprResultLLType infers the LLVM result type of a match expression
-// from the first arm's body (mirrors matchArmLLType in the Go compiler).
-// Tagged unions / variant patterns with payload bindings are not yet
-// supported by the self-hosted emitter (not needed by the current
-// bootstrap corpus), so only the plain literal/ident pattern case is
-// handled here.
+// matchExprResultLLType infers the LLVM result type of a match expression.
+// The checker's recorded result type is preferred because arm bodies may
+// reference variant-pattern payload bindings that are not in scope in this
+// inference context; only when the checker has no recording does this fall
+// back to the type of the first arm's final expression (which is accurate
+// for plain literal/ident patterns). Variant patterns with payload
+// bindings ARE supported by the emitter — see emitMatchExpr.
 fn matchExprResultLLType(cg: *CodeGen, e: ast.Expr) -> string {
     // Prefer the checker's recorded result type — arm bodies may
     // reference pattern-bound variables that aren't in scope here.
@@ -8910,24 +9062,45 @@ fn emitMatchExpr(cg: *CodeGen, e: ast.Expr) -> string {
     i := 0
     for i < n {
         arm := e.matchExprArms[i]
-        isLast := i == n - 1
-        if isLast || arm.isWildcard {
+        if arm.isWildcard && len(arm.guard) == 0 {
+            // Unguarded wildcard: always matches — emit the body
+            // unconditionally and end the arm chain. This is the ONLY
+            // arm shape emitted without a runtime check: every other
+            // arm (including the last one) must evaluate its pattern
+            // test AND its guard when reached. The previous fast path
+            // also emitted the LAST arm unconditionally ("the last arm
+            // doesn't need a fallthrough check"), which silently
+            // executed the body even when the arm's `if` guard was
+            // false — or when the pattern itself did not match because
+            // an earlier arm's guard failed (guard failure makes static
+            // coverage non-exhaustive at runtime, so the final arm is
+            // reached with a non-matching subject). When no arm matches,
+            // control now falls through the match: the result alloca
+            // keeps its zero value and no arm body executes.
             pushScope(cg)
-            // A last arm may still carry a variant pattern with bindings
-            // (the checker verified coverage); bind its payloads before
-            // emitting the body.
-            if !arm.isWildcard && arm.pattern.kind == ast.PK_VARIANT && subjIsTU {
-                vidx := tuVariantIndex(subjTUDecl, arm.pattern.variantName)
-                if vidx >= 0 {
-                    bindVariantPayloads(cg, subjTUDecl, vidx, subjAlloca, subjectType, arm.pattern.bindings)
-                }
-            }
             emitMatchArmBody(cg, arm.body, resultAlloca, resultType)
             popScope(cg)
             if !cg.terminated {
                 emitBranch(cg, endLabel)
             }
             i = n
+        } else if arm.isWildcard {
+            // Guarded wildcard: the pattern always matches, so the guard
+            // alone decides whether the body runs.
+            guardReg := emitExpression(cg, arm.guard[0])
+            bodyLabel := nextLabel(cg)
+            nextArmLabel := nextLabel(cg)
+            emitCondBranch(cg, guardReg, bodyLabel, nextArmLabel)
+
+            emitLabel(cg, bodyLabel)
+            pushScope(cg)
+            emitMatchArmBody(cg, arm.body, resultAlloca, resultType)
+            popScope(cg)
+            if !cg.terminated {
+                emitBranch(cg, endLabel)
+            }
+            emitLabel(cg, nextArmLabel)
+            i = i + 1
         } else if arm.pattern.kind == ast.PK_RANGE {
             // Range pattern: low..high matches when low <= subject <= high.
             // Emit two comparisons and AND them. Use the subject's actual
@@ -8977,26 +9150,64 @@ fn emitMatchExpr(cg: *CodeGen, e: ast.Expr) -> string {
             emitfmt(cg, "  %s = extractvalue %s %s, 0\n", []string{tagReg, subjectType, subjectReg})
             cmpReg := nextReg(cg)
             emitfmt(cg, "  %s = icmp eq i32 %s, %s\n", []string{cmpReg, tagReg, strconv.Itoa(vidx)})
-            condReg := cmpReg
-            if len(arm.guard) > 0 {
-                guardReg := emitExpression(cg, arm.guard[0])
-                combined := nextReg(cg)
-                emitfmt(cg, "  %s = and i1 %s, %s\n", []string{combined, condReg, guardReg})
-                condReg = combined
-            }
             bodyLabel := nextLabel(cg)
             nextArmLabel := nextLabel(cg)
-            emitCondBranch(cg, condReg, bodyLabel, nextArmLabel)
+            if len(arm.guard) > 0 {
+                // Guarded variant arm: the guard may reference payload
+                // bindings (Circle(r) if r > 0.5), so it must be evaluated
+                // AFTER bindVariantPayloads — which itself may only run when
+                // the tag matches (the payload union interpretation depends
+                // on it). Control flow:
+                //   pred:     br %cmp, %guardBlk, %nextArm
+                //   guardBlk: pushScope + bind payloads, eval guard,
+                //             br %guard, %body, %guardFail
+                //   body:     arm body (bindings in scope), release scope,
+                //             br %end
+                //   guardFail: release the payload bindings (they were
+                //             retained by bind), br %nextArm
+                //   nextArm:  next arm's comparisons...
+                // Both body and guardFail emit the scope deallocations; the
+                // paths are mutually exclusive at runtime so each binding is
+                // released exactly once per entry into guardBlk.
+                guardLabel := nextLabel(cg)
+                guardFailLabel := nextLabel(cg)
+                emitCondBranch(cg, cmpReg, guardLabel, nextArmLabel)
 
-            emitLabel(cg, bodyLabel)
-            pushScope(cg)
-            bindVariantPayloads(cg, subjTUDecl, vidx, subjAlloca, subjectType, arm.pattern.bindings)
-            emitMatchArmBody(cg, arm.body, resultAlloca, resultType)
-            popScope(cg)
-            if !cg.terminated {
-                emitBranch(cg, endLabel)
+                emitLabel(cg, guardLabel)
+                pushScope(cg)
+                bindVariantPayloads(cg, subjTUDecl, vidx, subjAlloca, subjectType, arm.pattern.bindings)
+                guardReg := emitExpression(cg, arm.guard[0])
+                emitCondBranch(cg, guardReg, bodyLabel, guardFailLabel)
+
+                emitLabel(cg, bodyLabel)
+                emitMatchArmBody(cg, arm.body, resultAlloca, resultType)
+                scopeDepthAtArm := cg.scopeDepth
+                popScope(cg)
+                if !cg.terminated {
+                    emitBranch(cg, endLabel)
+                }
+
+                emitLabel(cg, guardFailLabel)
+                // The scope slot backing array entry still holds this arm's
+                // bindings (nothing has pushed over it yet — the next arm
+                // emits after this block), so the fail path can release them.
+                emitDeallocationsForScope(cg, scopeDepthAtArm)
+                emitBranch(cg, nextArmLabel)
+
+                emitLabel(cg, nextArmLabel)
+            } else {
+                emitCondBranch(cg, cmpReg, bodyLabel, nextArmLabel)
+
+                emitLabel(cg, bodyLabel)
+                pushScope(cg)
+                bindVariantPayloads(cg, subjTUDecl, vidx, subjAlloca, subjectType, arm.pattern.bindings)
+                emitMatchArmBody(cg, arm.body, resultAlloca, resultType)
+                popScope(cg)
+                if !cg.terminated {
+                    emitBranch(cg, endLabel)
+                }
+                emitLabel(cg, nextArmLabel)
             }
-            emitLabel(cg, nextArmLabel)
             i = i + 1
         } else if subjIsTU && arm.pattern.kind == ast.PK_IDENT && mapStringDeclHasKeyTU2(cg.tuVariantDecl, arm.pattern.identName) {
             // Bare variant pattern: None, Empty, etc. — tag compare only.
@@ -11875,16 +12086,19 @@ fn emitSliceExpr(cg: *CodeGen, e: ast.Expr) -> string {
         srcLen32 := nextReg(cg)
         emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{srcLen32, srcLen})
 
-        // Determine low (default 0)
+        // Determine low (default 0). Slice bounds coerce like indices —
+        // an int64 bound must truncate to i32 for the bounds check, the
+        // length subtraction, and the GEP offsets below (mirrors the
+        // array-slice path).
         lowVal := "0"
         if len(e.sliceLow) > 0 {
-            lowVal = emitExpression(cg, e.sliceLow[0])
+            lowVal = emitIndexAsI32(cg, emitExpression(cg, e.sliceLow[0]), e.sliceLow[0])
         }
 
         // Determine high (default = strlen)
         highVal := srcLen32
         if len(e.sliceHigh) > 0 {
-            highVal = emitExpression(cg, e.sliceHigh[0])
+            highVal = emitIndexAsI32(cg, emitExpression(cg, e.sliceHigh[0]), e.sliceHigh[0])
         }
 
         // Bounds check: panic on lo < 0, hi < lo, or hi > len.
@@ -17148,6 +17362,11 @@ fn isStringSliceAstType(t: ast.Type) -> bool {
     return e.kind == ast.TY_NAMED && str.Equal(e.name, "string")
 }
 
+// emitRuntimeMain emits the C entry point that initialises the runtime
+// (argc/argv capture, panic handler setup) and invokes the user's main,
+// forwarding argv when main declares the single []string parameter form
+// (comp_error.md #139) and propagating its integer return as the process
+// exit code.
 fn emitRuntimeMain(cg: *CodeGen, decls: []ast.Stmt) {
     // Find the user's main function to determine return type
     mainRetType := "void"
@@ -17330,6 +17549,7 @@ fn emitRuntimeDecls(cg: *CodeGen) {
     emitHeader(cg, "declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)\n")
     emitHeader(cg, "declare void @llvm.memset.p0i8.i64(i8*, i8, i64, i1)\n")
     emitHeader(cg, "declare double @pow(double, double)\n")
+    emitHeader(cg, "declare double @llvm.pow.f64(double, double)\n")
     emitHeader(cg, "declare double @sin(double)\n")
     emitHeader(cg, "declare double @cos(double)\n")
     emitHeader(cg, "declare double @tan(double)\n")
@@ -17665,6 +17885,19 @@ fn exprInfixLLType(cg: *CodeGen, e: ast.Expr) -> string {
     // Set membership (in) produces i1
     if str.Equal(op, "in") {
         return "i1"
+    }
+    // Prefer the checker's recorded result type for integer arithmetic:
+    // mixed-width integer arithmetic widens to the wider operand type in
+    // the checker, which structural inference cannot reproduce when the
+    // narrower operand is on the left (int16 + int32 must be i32, not
+    // i16). Restricted to integer widths — string concat, float
+    // promotion, and pointer arithmetic are already correct structurally.
+    crt := checker.exprTypeLookup(cg.checker, cg.currentFilePath, cg.exprCtx, e.line, e.col)
+    if crt.kind != 0 && crt.kind != checker.TK_UNKNOWN {
+        cll := llvmType(cg, crt)
+        if str.Equal(cll, "i8") || str.Equal(cll, "i16") || str.Equal(cll, "i32") || str.Equal(cll, "i64") {
+            return cll
+        }
     }
     // Arithmetic: promote to double if either operand is float
     lt := exprLLType(cg, e.infixLeft[0])

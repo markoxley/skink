@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 // Runtime wrappers for POSIX network calls (cross-platform: Linux/macOS/Windows).
 
@@ -201,6 +193,7 @@ int Skink_socket_wrap(int domain, int ty, int protocol) {
   return (int)s;
 }
 
+// Skink_accept_wrap accepts a connection on fd, returning -1 for invalid or int-overflowing sockets (Windows variant).
 int Skink_accept_wrap(int fd, char *addr, int *len) {
   SOCKET s = accept((SOCKET)fd, (struct sockaddr *)addr, len);
   if (s == INVALID_SOCKET)
@@ -395,6 +388,7 @@ int Skink_socket_wrap(int domain, int ty, int protocol) {
   return socket(domain, ty, protocol);
 }
 
+// Skink_accept_wrap accepts a connection on fd (POSIX pass-through).
 int Skink_accept_wrap(int fd, char *addr, int *len) {
   return accept(fd, (struct sockaddr *)addr, (socklen_t *)len);
 }

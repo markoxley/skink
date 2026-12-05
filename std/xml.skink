@@ -11,17 +11,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 module xml
 
 import "std/str"
@@ -562,6 +554,238 @@ fn xmlValSize(f: reflect.Field) -> int {
     return 8
 }
 
+// --- Exact float formatting (ported from std/json) ---
+// The helpers below duplicate json.skink's shortest-round-trip float
+// formatting machinery (private there; std/strconv is outside this
+// file's ownership boundary, so duplication is the sanctioned route).
+// XML-specific deviation: non-finite values use the XML Schema
+// xs:double lexical forms "NaN", "INF", "-INF" instead of json's
+// "null" / yaml's ".nan"/".inf" — xmlParseScalar reads them back.
+
+// xmlFloatToString converts a float to its XML text representation using
+// shortest-round-trip formatting: the shortest decimal that parses back
+// to the exact same float64 bits. See json.skink's floatToString for the
+// algorithm — significant-digit counts are tried in increasing order,
+// strconv.FormatFloat produces each candidate at exactly sig significant
+// digits, and strconv.ParseFloat verifies the round-trip; 17 digits
+// always suffice, so the loop terminates by construction.
+fn xmlFloatToString(n: float) -> string {
+    if n == 0.0 {
+        // Covers -0.0 as well: the sign of zero is not preserved.
+        return "0"
+    }
+    if n != n {
+        // NaN — xs:double lexical form.
+        return "NaN"
+    }
+    neg := false
+    a := n
+    if a < 0.0 {
+        neg = true
+        a = -a
+    }
+    if a * 0.0 != 0.0 {
+        // a * 0 is NaN exactly when a is infinite — xs:double lexical
+        // forms.
+        if neg {
+            return "-INF"
+        }
+        return "INF"
+    }
+    // Estimate the decimal exponent e such that 10^e <= a < 10^(e+1).
+    // The normalization arithmetic is inexact, so e can be off by one —
+    // harmless, because the round-trip check below is authoritative.
+    e := 0
+    m := a
+    for m >= 10.0 {
+        m = m / 10.0
+        e = e + 1
+    }
+    for m < 1.0 {
+        m = m * 10.0
+        e = e - 1
+    }
+    if e >= 17 {
+        // Large-magnitude path: every float64 this big is integral, so
+        // FormatFloat(a, 0) is the exact decimal expansion. Candidates
+        // are built in scientific notation by rounding the exact digit
+        // string to sig significant digits, verified by ParseFloat;
+        // falls back to the exact expansion if none verifies.
+        raw := strconv.FormatFloat(a, 0)
+        exp := str.Len(raw) - 1
+        bestSci := raw
+        found := false
+        sig2 := 1
+        for sig2 <= 17 {
+            rd := xmlRoundToSig(raw, sig2)
+            // A rounding carry grows the digit string by one and bumps
+            // the exponent (999.. → 100..).
+            exp2 := exp + str.Len(rd) - sig2
+            rd = xmlStripTrailingZeroDigits(rd)
+            cand := xmlSciCompose(rd, exp2)
+            pv, ok := strconv.ParseFloat(cand)
+            if ok && pv == a {
+                bestSci = cand
+                found = true
+                break
+            }
+            sig2 = sig2 + 1
+        }
+        if !found {
+            bestSci = raw
+        }
+        if neg {
+            bestSci = str.Concat("-", bestSci)
+        }
+        return bestSci
+    }
+    // Try increasing significant-digit counts; keep the first candidate
+    // that reparses to the identical float64.
+    best := "0"
+    sig := 1
+    for sig <= 17 {
+        prec := sig - 1 - e
+        if prec < 0 {
+            prec = 0
+        }
+        if prec > 340 {
+            prec = 340
+        }
+        cand := xmlStripFracZeros(strconv.FormatFloat(a, prec))
+        best = cand
+        pv, ok := strconv.ParseFloat(cand)
+        if ok && pv == a {
+            break
+        }
+        sig = sig + 1
+    }
+    if neg {
+        best = str.Concat("-", best)
+    }
+    return best
+}
+
+// xmlRoundToSig rounds a string of decimal digits to sig significant
+// digits, rounding half up by the first dropped digit. Duplicated from
+// std/json's roundToSig.
+fn xmlRoundToSig(digs: string, sig: int) -> string {
+    n := str.Len(digs)
+    if n <= sig {
+        return digs
+    }
+    prefix := str.Substr(digs, 0, sig)
+    if digs[sig] < 53 { // '5'
+        return prefix
+    }
+    // Increment the retained prefix as a decimal digit string.
+    carry := 1
+    res := ""
+    i := sig - 1
+    for i >= 0 {
+        d := int(prefix[i]) - 48 + carry
+        if d >= 10 {
+            d = d - 10
+            carry = 1
+        } else {
+            carry = 0
+        }
+        res = str.Concat(xmlCharForDigit(d), res)
+        i = i - 1
+    }
+    if carry == 1 {
+        res = str.Concat("1", res)
+    }
+    return res
+}
+
+// xmlStripTrailingZeroDigits removes trailing '0' characters from a
+// digit string, always keeping at least one digit. Duplicated from
+// std/json.
+fn xmlStripTrailingZeroDigits(s: string) -> string {
+    n := str.Len(s)
+    for n > 1 && s[n - 1] == 48 { // '0'
+        n = n - 1
+    }
+    return str.Substr(s, 0, n)
+}
+
+// xmlSciCompose renders a significant-digit string and decimal exponent
+// in scientific notation: "1.5e300", "2e17". Duplicated from std/json.
+fn xmlSciCompose(digits: string, exp: int) -> string {
+    s := str.Substr(digits, 0, 1)
+    if str.Len(digits) > 1 {
+        s = str.Concat(s, ".")
+        s = str.Concat(s, str.Substr(digits, 1, str.Len(digits) - 1))
+    }
+    s = str.Concat(s, "e")
+    s = str.Concat(s, xmlIntToString(exp))
+    return s
+}
+
+// xmlStripFracZeros removes trailing zeros from the fraction part of a
+// plain decimal string (one produced by %.*f formatting). Duplicated
+// from std/json.
+fn xmlStripFracZeros(s: string) -> string {
+    n := str.Len(s)
+    dot := -1
+    for i := 0; i < n; i = i + 1 {
+        if s[i] == 46 { // '.'
+            dot = i
+            break
+        }
+    }
+    if dot < 0 {
+        return s
+    }
+    end := n
+    for end > dot + 1 && s[end - 1] == 48 { // '0'
+        end = end - 1
+    }
+    if end == dot + 1 {
+        // Fraction was all zeros — drop the point as well.
+        return str.Substr(s, 0, dot)
+    }
+    return str.Substr(s, 0, end)
+}
+
+// xmlIntToString converts an integer to its decimal string form.
+// Duplicated from std/json's intToString.
+fn xmlIntToString(n: int) -> string {
+    if n == 0 {
+        return "0"
+    }
+    neg := false
+    if n < 0 {
+        neg = true
+        n = -n
+    }
+    res := ""
+    for n > 0 {
+        d := n % 10
+        res = str.Concat(xmlCharForDigit(d), res)
+        n = n / 10
+    }
+    if neg {
+        res = str.Concat("-", res)
+    }
+    return res
+}
+
+// xmlCharForDigit returns the single-character string for digit 0-9.
+// Duplicated from std/json.
+fn xmlCharForDigit(d: int) -> string {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
 // xmlScalarText renders a scalar value at addr as XML text — the shared
 // representation for element bodies and attribute values.
 fn xmlScalarText(addr: int64, tn: string) -> string {
@@ -570,6 +794,8 @@ fn xmlScalarText(addr: int64, tn: string) -> string {
         return strconv.Itoa(reflect.ReadInt(addr))
     }
     if isz == 8 {
+        // strconv.Itoa64 uses negative accumulation internally, so
+        // minInt64 formats exactly — int64 text is exact end to end.
         return strconv.Itoa64(reflect.ReadInt64(addr))
     }
     if isz == 2 {
@@ -582,7 +808,12 @@ fn xmlScalarText(addr: int64, tn: string) -> string {
         return reflect.ReadString(addr)
     }
     if str.Equal(tn, "float") || str.Equal(tn, "double") {
-        return strconv.FormatFloat(reflect.ReadFloat(addr), 17)
+        // Shortest-round-trip formatting — the previous FormatFloat(f, 17)
+        // emitted 17 FRACTION digits, which is not precision-correct:
+        // tiny magnitudes (|x| < ~1e-17) collapsed to 0.00000000000000000
+        // (total data loss) and large ones ballooned into hundreds of
+        // digits.
+        return xmlFloatToString(reflect.ReadFloat(addr))
     }
     if str.Equal(tn, "bool") {
         if reflect.ReadBool(addr) {
@@ -766,6 +997,23 @@ fn xmlParseScalar(addr: int64, tn: string, text: string, fname: string) -> error
         return errors.None()
     }
     if str.Equal(tn, "float") || str.Equal(tn, "double") {
+        // xs:double non-finite lexical forms — xmlFloatToString emits
+        // these, so they must read back exactly.
+        if str.Equal(s, "NaN") {
+            z := 0.0
+            reflect.WriteFloat(addr, z / z)
+            return errors.None()
+        }
+        if str.Equal(s, "INF") {
+            z := 0.0
+            reflect.WriteFloat(addr, 1.0 / z)
+            return errors.None()
+        }
+        if str.Equal(s, "-INF") {
+            z := 0.0
+            reflect.WriteFloat(addr, -1.0 / z)
+            return errors.None()
+        }
         v, ok := strconv.ParseFloat(s)
         if !ok {
             return errors.New(str.Concat(str.Concat("xml: cannot parse float for field \"", fname), "\""))
@@ -904,6 +1152,9 @@ pub fn UnmarshalInto<T>(data: string, v: *T) -> errors.Error {
     return UnmarshalStruct(data, reflect.TypeOf<T>(*v), int64(v))
 }
 
+// UnmarshalStruct decodes XML text into the struct described by the
+// reflection type t at pointer ptr (passed as int64 for the any-erased
+// interface). This is the explicit entry point behind UnmarshalInto.
 pub fn UnmarshalStruct(s: string, t: reflect.Type, ptr: int64) -> errors.Error {
     root, err := Unmarshal(s)
     if err.message != "" {

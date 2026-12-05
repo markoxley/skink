@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module strconv_test
 
@@ -272,6 +264,7 @@ fn scInvoke(f: fn()) {
     f()
 }
 
+// scFormatTooBig requests an absurd float precision — must panic/error instead of overflowing the format buffer.
 fn scFormatTooBig() {
     _ = strconv.FormatFloat(1.0, 100000)
 }
@@ -284,4 +277,36 @@ pub fn TestFormatFloatPrecisionLimit() {
     if str.Len(scPanicMsg) == 0 {
         Errorf("expected panic: FormatFloat precision > 340")
     }
+}
+
+// TestInt64MinMaxRoundTrip guards the minInt64 defects in Itoa64 and
+// ParseInt64: the most negative int64 has no positive counterpart, so
+// negation-based digit extraction produced empty output and
+// positive-accumulation parsing rejected a valid literal.
+pub fn TestInt64MinMaxRoundTrip() {
+    maxI := int64(9223372036854775807)
+    minI := int64(0) - maxI - int64(1)
+    minStr := strconv.Itoa64(minI)
+    testing.AssertTrue(str.Equal(minStr, "-9223372036854775808"), "Itoa64 minInt64 exact")
+    maxStr := strconv.Itoa64(maxI)
+    testing.AssertTrue(str.Equal(maxStr, "9223372036854775807"), "Itoa64 maxInt64 exact")
+    parsed, ok := strconv.ParseInt64("-9223372036854775808")
+    testing.AssertTrue(ok, "ParseInt64 minInt64 accepted")
+    testing.AssertTrue(parsed == minI, "ParseInt64 minInt64 exact value")
+    parsedMax, ok2 := strconv.ParseInt64("9223372036854775807")
+    testing.AssertTrue(ok2, "ParseInt64 maxInt64 accepted")
+    testing.AssertTrue(parsedMax == maxI, "ParseInt64 maxInt64 exact value")
+    _, okOver := strconv.ParseInt64("9223372036854775808")
+    testing.AssertTrue(!okOver, "ParseInt64 rejects maxInt64+1")
+    _, okUnder := strconv.ParseInt64("-9223372036854775809")
+    testing.AssertTrue(!okUnder, "ParseInt64 rejects minInt64-1")
+    _, okHuge := strconv.ParseInt64("99999999999999999999")
+    testing.AssertTrue(!okHuge, "ParseInt64 rejects far-overflow")
+    // Small-value regression: negative accumulation must not corrupt
+    // ordinary values.
+    testing.AssertTrue(str.Equal(strconv.Itoa64(int64(0)), "0"), "Itoa64 zero")
+    testing.AssertTrue(str.Equal(strconv.Itoa64(int64(42)), "42"), "Itoa64 positive")
+    testing.AssertTrue(str.Equal(strconv.Itoa64(int64(-42)), "-42"), "Itoa64 negative")
+    v, okv := strconv.ParseInt64("-42")
+    testing.AssertTrue(okv && v == int64(-42), "ParseInt64 small negative")
 }

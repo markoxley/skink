@@ -5,7 +5,10 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path("/home/mark/Documents/GitHub/skink")
+# Accept an optional repository root argument; otherwise infer it from
+# <repo>/scripts/audit_comments.py. A hard-coded developer-machine path made
+# the audit report success without scanning anything.
+REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 
 SKINK_FN_RE = re.compile(r"^(pub\s+)?fn\s+(\w+)")
 SKINK_STRUCT_RE = re.compile(r"^(pub\s+)?struct\s+(\w+)")
@@ -61,10 +64,13 @@ def audit_c(path: Path) -> list[tuple[int, str, str]]:
 
 def main() -> int:
     files = sorted(REPO.rglob("*"))
+    skip_dirs = {".git", ".pi-build", "dist", "artifacts", "bootstrap-home-arm64", "coverage"}
     out = []
     total_missing = 0
     for p in files:
         if p.is_symlink() or p.is_dir() or not p.is_file():
+            continue
+        if any(part in skip_dirs for part in p.parts):
             continue
         if p.suffix == ".skink":
             missing = audit_skink(p)

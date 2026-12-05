@@ -9,23 +9,16 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 #include "skink_compat.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // Skink_panic is provided by panic_rt.c; channel operations panic on
 // misuse (send-on-closed, double-close) matching Go semantics.
@@ -66,6 +59,46 @@ typedef struct {
   pthread_cond_t send_cv;
   pthread_cond_t recv_cv;
 } Chan;
+
+// === Select wakeup coordination ===
+//
+// Skink_chan_select must block without busy-polling. All channel state
+// changes that can make a select case ready (send enqueue, recv dequeue,
+// close) are published through a single global condition variable plus a
+// monotonically increasing sequence counter:
+//
+//   g_select_seq — bumped on EVERY channel state change, AFTER the change
+//                  is committed under the channel's own mutex and that
+//                  mutex has been released.
+//
+// Lock-ordering invariant: a thread NEVER holds any ch->mu while acquiring
+// g_select_mu. Select scans channels under each ch->mu but only touches
+// g_select_mu before/after the scan, and the bump happens after the
+// changer has released ch->mu — so the two lock orders can never deadlock.
+//
+// No-missed-wakeup argument: let seq0 be the sequence the selector reads
+// under g_select_mu BEFORE scanning. If the scan (which acquires ch->mu)
+// does not observe some state change C, then the scan's acquisition of
+// ch->mu strictly precedes the changer's release of ch->mu, hence strictly
+// precedes the changer's seq bump — i.e. the bump happens after seq0 was
+// read. When the selector re-acquires g_select_mu to sleep, either the
+// bump already landed (seq != seq0: rescan instead of sleeping) or the
+// selector is already waiting when the bump acquires g_select_mu and the
+// broadcast wakes it. Either way the change is observed within one
+// scan cycle — no wakeup is ever missed.
+static pthread_mutex_t g_select_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_select_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_select_seq = 0;
+
+// select_wake_all publishes a channel state change to all threads blocked
+// in Skink_chan_select. MUST be called after the channel mutex has been
+// released (see the lock-ordering invariant above).
+static void select_wake_all(void) {
+  pthread_mutex_lock(&g_select_mu);
+  g_select_seq++;
+  pthread_cond_broadcast(&g_select_cv);
+  pthread_mutex_unlock(&g_select_mu);
+}
 
 // chan_block_forever parks the calling thread permanently — the Go
 // semantics for a send or receive on a nil channel. There is no object
@@ -182,6 +215,16 @@ void Skink_chan_send(void *ch_ptr, void *val) {
   ch->count++;
   pthread_cond_signal(&ch->recv_cv);
   if (rendezvous) {
+    // Publish the enqueue to blocked selectors BEFORE parking: a select
+    // sleeping on g_select_cv must be woken now, or it could never observe
+    // the handoff this sender is about to wait for (deadlock). Lock
+    // ordering forbids touching g_select_mu while holding ch->mu, so the
+    // mutex is dropped for the publish and re-acquired; the wait loop
+    // below re-checks count/closed under the lock, so any consumption or
+    // close that lands in the gap is handled correctly.
+    pthread_mutex_unlock(&ch->mu);
+    select_wake_all();
+    pthread_mutex_lock(&ch->mu);
     // The send completes only once a receiver has consumed the value.
     // A close during the wait abandons the undelivered value — panic as
     // a send on a closed channel; a consumed send completes normally
@@ -194,8 +237,12 @@ void Skink_chan_send(void *ch_ptr, void *val) {
       Skink_panic((char *)"send on closed channel");
       return;
     }
+    pthread_mutex_unlock(&ch->mu);
+  } else {
+    pthread_mutex_unlock(&ch->mu);
+    // Publish the enqueue to blocked selectors (bounded/unbounded path).
+    select_wake_all();
   }
-  pthread_mutex_unlock(&ch->mu);
 }
 
 // Skink_chan_recv receives a value from the channel, blocking until data is available or the channel is closed.
@@ -207,8 +254,22 @@ void *Skink_chan_recv(void *ch_ptr) {
   pthread_mutex_lock(&ch->mu);
   while (ch->head == NULL && !ch->closed) {
     // Advertise a blocked receiver: select's rendezvous send-readiness
-    // check requires recv_waiters > 0 to fire a cap-0 send case.
+    // check requires recv_waiters > 0 to fire a cap-0 send case. The
+    // registration is itself a readiness-affecting state change — a
+    // select sleeping on g_select_cv with a send-case on this channel
+    // must wake and pair — so it is published through select_wake_all.
+    // Lock ordering forbids the publish under ch->mu, hence the
+    // unlock/publish/relock; the post-relock re-check covers any enqueue
+    // or close landing in the gap (a signal sent in the gap is never
+    // missed because the predicate is re-tested before waiting).
     ch->recv_waiters++;
+    pthread_mutex_unlock(&ch->mu);
+    select_wake_all();
+    pthread_mutex_lock(&ch->mu);
+    if (ch->head != NULL || ch->closed) {
+      ch->recv_waiters--;
+      break;
+    }
     pthread_cond_wait(&ch->recv_cv, &ch->mu);
     ch->recv_waiters--;
   }
@@ -235,6 +296,10 @@ void *Skink_chan_recv(void *ch_ptr) {
   else
     pthread_cond_signal(&ch->send_cv);
   pthread_mutex_unlock(&ch->mu);
+  // Publish the dequeue to blocked selectors: it frees buffer room (or
+  // completes a rendezvous handoff), either of which can make another
+  // thread's select send-case ready.
+  select_wake_all();
   return data;
 }
 
@@ -257,6 +322,9 @@ void Skink_chan_close(void *ch_ptr) {
   pthread_cond_broadcast(&ch->recv_cv);
   pthread_cond_broadcast(&ch->send_cv);
   pthread_mutex_unlock(&ch->mu);
+  // Publish the close: both send- and recv-cases on a closed channel are
+  // select-ready (recv returns the zero value, send panics — Go semantics).
+  select_wake_all();
 }
 
 // Skink_chan_len returns the number of buffered elements in the channel.
@@ -275,77 +343,127 @@ int Skink_chan_len(void *ch_ptr) {
 // variable disables its select case. Receive cases register as
 // recv_waiters for the duration of the call so a rendezvous (cap 0) send
 // — here or in another thread's select — can observe a waiter and pair.
+// select_scan_once performs a single readiness scan over the cases and
+// returns the index of the first ready case, or -1 if none is ready.
+// First-ready scan order is preserved: lower case indices win ties.
+static int select_scan_once(int n, void **chs, int *is_send) {
+  for (int i = 0; i < n; i++) {
+    Chan *ch = (Chan *)chs[i];
+    if (!ch)
+      continue; // nil channel case never fires
+    if (is_send[i]) {
+      // Send readiness by capacity: unbounded (cap < 0) is always
+      // ready; bounded needs buffer room; rendezvous (cap 0) needs a
+      // waiting receiver so the case does not "win" the scan and then
+      // block inside Skink_chan_send while a later ready case starves.
+      // Waiters registered by THIS select's own receive cases on the
+      // same channel do not count — a select cannot rendezvous with
+      // itself (the send would block forever holding the scan).
+      // A closed channel still reports ready so the send panics (Go).
+      int self_waiters = 0;
+      for (int j = 0; j < n; j++) {
+        if (!is_send[j] && chs[j] == chs[i])
+          self_waiters++;
+      }
+      int ready;
+      pthread_mutex_lock(&ch->mu);
+      ready = ch->closed || ch->capacity < 0 ||
+              (ch->capacity > 0 && ch->count < ch->capacity) ||
+              (ch->capacity == 0 && ch->count == 0 &&
+               ch->recv_waiters > self_waiters);
+      pthread_mutex_unlock(&ch->mu);
+      if (ready)
+        return i;
+    } else {
+      int ready;
+      pthread_mutex_lock(&ch->mu);
+      ready = ch->head != NULL || ch->closed;
+      pthread_mutex_unlock(&ch->mu);
+      if (ready)
+        return i;
+    }
+  }
+  return -1;
+}
+
 int Skink_chan_select(int n, void **chs, int *is_send, void **vals,
                       void **out_val, int timeout_ms) {
-  // Select: poll each channel for readiness.
+  // Select: scan each channel for readiness; if nothing is ready, block
+  // on the global select condition variable until any channel state
+  // change is published (see select_wake_all) — no busy-polling.
   // timeout_ms == -1: block forever until a channel is ready
-  // timeout_ms == 0:  poll once, return -1 if nothing ready (non-blocking)
-  // timeout_ms > 0:   poll until timeout expires
-  // For receive: check if data is available or channel is closed.
-  // For send: readiness depends on capacity (see the poll loop below).
+  // timeout_ms == 0:  scan once, return -1 if nothing ready (non-blocking)
+  // timeout_ms > 0:   block until ready or the timeout expires
+  int registered = 0;
   for (int i = 0; i < n; i++) {
     if (!is_send[i] && chs[i]) {
       Chan *c = (Chan *)chs[i];
       pthread_mutex_lock(&c->mu);
       c->recv_waiters++;
       pthread_mutex_unlock(&c->mu);
+      registered = 1;
+    }
+  }
+  // Registering a receive waiter can make a rendezvous send-case in
+  // ANOTHER thread's select ready, so it is published like any other
+  // readiness-affecting state change (all channel mutexes released first).
+  if (registered)
+    select_wake_all();
+
+  // Compute the absolute deadline once. pthread_cond_timedwait waits
+  // against CLOCK_REALTIME, so the deadline is realtime-based and fixed:
+  // spurious (or genuine but unhelpful) wakeups re-scan and then wait out
+  // only the REMAINING time — they never extend the timeout.
+  struct timespec deadline;
+  if (timeout_ms > 0) {
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec += 1;
+      deadline.tv_nsec -= 1000000000L;
     }
   }
 
   int ready_idx = -1;
-  int elapsed = 0;
-  while (ready_idx == -1) {
-    for (int i = 0; i < n; i++) {
-      Chan *ch = (Chan *)chs[i];
-      if (!ch)
-        continue; // nil channel case never fires
-      if (is_send[i]) {
-        // Send readiness by capacity: unbounded (cap < 0) is always
-        // ready; bounded needs buffer room; rendezvous (cap 0) needs a
-        // waiting receiver so the case does not "win" the scan and then
-        // block inside Skink_chan_send while a later ready case starves.
-        // Waiters registered by THIS select's own receive cases on the
-        // same channel do not count — a select cannot rendezvous with
-        // itself (the send would block forever holding the scan).
-        // A closed channel still reports ready so the send panics (Go).
-        int self_waiters = 0;
-        for (int j = 0; j < n; j++) {
-          if (!is_send[j] && chs[j] == chs[i])
-            self_waiters++;
-        }
-        pthread_mutex_lock(&ch->mu);
-        if (ch->closed || ch->capacity < 0 ||
-            (ch->capacity > 0 && ch->count < ch->capacity) ||
-            (ch->capacity == 0 && ch->count == 0 &&
-             ch->recv_waiters > self_waiters)) {
-          ready_idx = i;
-        }
-        pthread_mutex_unlock(&ch->mu);
-        if (ready_idx == i)
-          break;
-      } else {
-        pthread_mutex_lock(&ch->mu);
-        if (ch->head != NULL || ch->closed) {
-          ready_idx = i;
-          pthread_mutex_unlock(&ch->mu);
-          break;
-        }
-        pthread_mutex_unlock(&ch->mu);
-      }
-    }
+  for (;;) {
+    // Read the sequence under g_select_mu BEFORE scanning. If a state
+    // change escapes the scan, its seq bump is serialized after this read
+    // (see the invariant at the top of this file), so the comparison
+    // below either observes seq != seq0 and rescans, or sleeps with the
+    // broadcast guaranteed to arrive afterwards. No missed wakeups.
+    uint64_t seq0;
+    pthread_mutex_lock(&g_select_mu);
+    seq0 = g_select_seq;
+    pthread_mutex_unlock(&g_select_mu);
+
+    ready_idx = select_scan_once(n, chs, is_send);
     if (ready_idx != -1)
       break;
-    // Non-blocking mode: return immediately if nothing ready
+    // Non-blocking mode: return immediately if nothing ready.
     if (timeout_ms == 0)
       break;
-    // Timed mode: check if timeout has elapsed. Compare in 64-bit —
-    // timeout_ms * 10 overflows int32 for timeouts above ~2.1 days,
-    // after which the loop would poll forever (comp_error.md #153).
-    if (timeout_ms > 0 && (int64_t)elapsed >= (int64_t)timeout_ms * 10)
-      break;
-    // Sleep briefly before retrying (100 microseconds)
-    SKINK_USLEEP(100);
-    elapsed++;
+    // Timed mode: stop once the absolute deadline has passed (checked
+    // AFTER at least one scan, so a ready case is never missed even with
+    // a degenerate tiny timeout).
+    if (timeout_ms > 0) {
+      struct timespec now;
+      clock_gettime(CLOCK_REALTIME, &now);
+      if (now.tv_sec > deadline.tv_sec ||
+          (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
+        break;
+    }
+    // Block until any channel state change is published. The seq
+    // re-check and the wait are atomic with respect to the broadcaster
+    // because both happen under g_select_mu.
+    pthread_mutex_lock(&g_select_mu);
+    if (g_select_seq == seq0) {
+      if (timeout_ms < 0)
+        pthread_cond_wait(&g_select_cv, &g_select_mu);
+      else
+        pthread_cond_timedwait(&g_select_cv, &g_select_mu, &deadline);
+    }
+    pthread_mutex_unlock(&g_select_mu);
   }
 
   // Unregister the receive interest registered on entry.
@@ -456,12 +574,20 @@ static void *spawn_trampoline(void *arg) {
   return result;
 }
 
-// Skink_spawn launches a detached thread to execute fn(arg), storing the result in future.
+// Skink_spawn launches a detached thread to execute fn(arg), storing the
+// result in future. Spawn is a fire-and-forget void API with no error
+// return channel: the emitter-generated call sites (spawn statements and
+// async expressions) pass a future whose ONLY setter is the spawned
+// trampoline, so a silent failure would leave every Skink_future_get
+// waiter blocked forever with no diagnostic. Allocation or thread
+// creation failure therefore panics loudly instead of returning silently.
 void Skink_spawn(void *fn, void *arg, void *future) {
   pthread_t tid;
   SpawnArgs *sa = malloc(sizeof(SpawnArgs));
-  if (!sa)
+  if (!sa) {
+    Skink_panic((char *)"spawn failed: out of memory");
     return;
+  }
   sa->fn = (void *(*)(void *))fn;
   sa->arg = arg;
   sa->future = future;
@@ -470,9 +596,12 @@ void Skink_spawn(void *fn, void *arg, void *future) {
   if (future)
     Skink_rc_retain(future);
   if (pthread_create(&tid, NULL, spawn_trampoline, sa) != 0) {
+    // Undo the setup before panicking so the future's reference accounting
+    // stays balanced for whatever the panic handler does afterwards.
     if (future)
       Skink_rc_release(future);
     free(sa);
+    Skink_panic((char *)"spawn failed: thread creation failed");
     return;
   }
   pthread_detach(tid);

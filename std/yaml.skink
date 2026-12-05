@@ -11,21 +11,14 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 module yaml
 
 import "std/str"
 import "std/errors"
+import "std/strconv"
 import "std/reflect"
 import "std/base64"
 
@@ -39,6 +32,14 @@ pub struct Value {
     arr: []Value  // the arr
     objKeys: []string  // the obj keys
     objVals: []Value  // the obj vals
+    // numRaw is the exact source-text lexeme of a number scalar captured
+    // at parse time (empty for Values built by constructors other than
+    // FromInt64, which synthesizes it via int64ToString). float64 cannot
+    // represent integers beyond 2^53 exactly, so the lexeme is the only
+    // lossless record of large integer values — marshalling emits it
+    // verbatim whenever it is an integer lexeme (no '.', 'e', or 'E').
+    // Mirrors the numRaw mechanism in std/json.
+    numRaw: string  // the exact number lexeme, when known
 }
 
 // zeroValue returns a YAML Value initialized to the null kind.
@@ -47,7 +48,7 @@ fn zeroValue() -> Value {
     var emptyArr []Value
     var emptyKeys []string
     var emptyVals []Value
-    return Value{kind: 0, strVal: emptyStr, numVal: 0.0, boolVal: false, arr: emptyArr, objKeys: emptyKeys, objVals: emptyVals}
+    return Value{kind: 0, strVal: emptyStr, numVal: 0.0, boolVal: false, arr: emptyArr, objKeys: emptyKeys, objVals: emptyVals, numRaw: emptyStr}
 }
 
 // Null creates a YAML Value representing a null/empty scalar.
@@ -69,6 +70,116 @@ pub fn FromNumber(n: float) -> Value {
     v.kind = 2
     v.numVal = n
     return v
+}
+
+// FromInt64 creates a YAML Value representing an exact 64-bit integer.
+// Unlike FromNumber (which routes through float64 and silently loses
+// precision beyond 2^53), the value marshals as the exact decimal digits
+// of n because the lexeme is synthesized with int64ToString. The float64
+// approximation remains available through AsNumber for compatibility.
+// Mirrors json.FromInt64.
+pub fn FromInt64(n: int64) -> Value {
+    v := zeroValue()
+    v.kind = 2
+    v.numVal = float(n)
+    v.numRaw = int64ToString(n)
+    return v
+}
+
+// int64ToString renders an int64 in decimal using negative accumulation,
+// so minInt64 (-9223372036854775808) — whose magnitude is not
+// representable as a positive int64 — formats correctly. Duplicated from
+// std/json (private there) because std/strconv is outside this file's
+// ownership boundary.
+fn int64ToString(n: int64) -> string {
+    if n == int64(0) {
+        return "0"
+    }
+    neg := n < int64(0)
+    v := n
+    if !neg {
+        v = int64(0) - v
+    }
+    // v is now zero or negative; extracting digits of its magnitude never
+    // overflows because the negative range is one wider.
+    res := ""
+    for v < int64(0) {
+        digit := int64(0) - (v % int64(10))
+        res = str.Concat(charForDigit(int(digit)), res)
+        v = v / int64(10)
+    }
+    if neg {
+        res = str.Concat("-", res)
+    }
+    return res
+}
+
+// parseInt64Exact parses a validated integer lexeme (optional '-', then
+// decimal digits) into an int64 using negative accumulation so minInt64
+// is exact. Returns ok=false when the magnitude exceeds the int64 range
+// (callers choose saturation or error semantics). Duplicated from
+// std/json.
+fn parseInt64Exact(s: string) -> (int64, bool) {
+    n := str.Len(s)
+    i := 0
+    neg := false
+    if s[0] == 45 { // '-'
+        neg = true
+        i = 1
+    }
+    for i < n && s[i] == 48 { // skip leading zeros
+        i = i + 1
+    }
+    digits := n - i
+    if digits == 0 {
+        // All zeros.
+        return int64(0), true
+    }
+    if digits > 19 {
+        return int64(0), false
+    }
+    if digits == 19 {
+        // 19-digit magnitudes need a lexicographic range check: the digit
+        // strings are the same length, so byte order matches numeric order.
+        limit := "9223372036854775807"
+        if neg {
+            limit = "9223372036854775808"
+        }
+        for k := 0; k < 19; k = k + 1 {
+            c := int(s[i + k])
+            l := int(limit[k])
+            if c > l {
+                return int64(0), false
+            }
+            if c < l {
+                break
+            }
+        }
+    }
+    // Accumulate negatively: the pre-validation above guarantees no
+    // intermediate overflow because the negative range reaches one digit
+    // further.
+    result := int64(0)
+    for i < n {
+        result = result * int64(10) - int64(int(s[i]) - 48)
+        i = i + 1
+    }
+    if !neg {
+        result = int64(0) - result
+    }
+    return result, true
+}
+
+// maxInt64 returns the largest int64 value, built from parts because
+// decimal literals near the int64 boundary are risky in the current
+// compiler.
+fn maxInt64() -> int64 {
+    return int64(922337203685477580) * int64(10) + int64(7)
+}
+
+// minInt64 returns the smallest int64 value (see maxInt64).
+fn minInt64() -> int64 {
+    return -maxInt64() - int64(1)
 }
 
 // FromString creates a YAML Value representing a string scalar.
@@ -108,8 +219,90 @@ pub fn AsBool(v: Value) -> bool {
 }
 
 // AsNumber extracts the floating-point value from a Value of kind 2.
+// Note that integers beyond 2^53 are approximated — use AsInt64 (or
+// RawNumber) when exact integer values matter.
 pub fn AsNumber(v: Value) -> float {
     return v.numVal
+}
+
+// isIntegerLexeme reports whether s is an integer lexeme: an optional
+// leading '-' followed by one or more decimal digits, with no fraction
+// ('.') or exponent ('e'/'E') part. Duplicated from std/json.
+fn isIntegerLexeme(s: string) -> bool {
+    n := str.Len(s)
+    if n == 0 {
+        return false
+    }
+    i := 0
+    if s[0] == 45 { // '-'
+        i = 1
+    }
+    if i >= n {
+        return false
+    }
+    for i < n {
+        c := s[i]
+        if c < 48 || c > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// IsInt reports whether the Value is a number carrying an exact integer
+// lexeme — either parsed from integer source text (e.g. `42`, no fraction
+// or exponent) or created via FromInt64. Float-typed lexemes such as
+// `1e3` report false even when their value is integral; use AsNumber
+// for those. Mirrors json.IsInt.
+pub fn IsInt(v: Value) -> bool {
+    return v.kind == 2 && isIntegerLexeme(v.numRaw)
+}
+
+// AsInt64 extracts the exact 64-bit integer value of a number Value.
+// When the Value carries an integer lexeme it is parsed exactly;
+// lexemes beyond the int64 range SATURATE to max/min-int64 rather than
+// erroring (use AsInt64Ok when the distinction matters — RawNumber
+// always preserves the exact digits). Values without an integer lexeme
+// fall back to truncating the float64 approximation. Mirrors
+// json.AsInt64.
+pub fn AsInt64(v: Value) -> int64 {
+    n, _ := asInt64Impl(v)
+    return n
+}
+
+// AsInt64Ok is like AsInt64 but also reports whether the result is exact:
+// false when an integer lexeme overflowed int64 (saturated result) or the
+// value had no integer lexeme and was truncated from its float64 form.
+pub fn AsInt64Ok(v: Value) -> (int64, bool) {
+    return asInt64Impl(v)
+}
+
+// asInt64Impl implements AsInt64/AsInt64Ok.
+fn asInt64Impl(v: Value) -> (int64, bool) {
+    if isIntegerLexeme(v.numRaw) {
+        // parseInt64Exact handles minInt64 exactly.
+        n, ok := parseInt64Exact(v.numRaw)
+        if ok {
+            return n, true
+        }
+        // Valid digit lexeme that failed to parse — overflow. Saturate.
+        if str.Len(v.numRaw) > 0 && v.numRaw[0] == 45 {
+            return minInt64(), false
+        }
+        return maxInt64(), false
+    }
+    // No exact lexeme: truncate the float64 approximation. This is exact
+    // only when the float itself is integral and inside int64 range.
+    return int64(v.numVal), false
+}
+
+// RawNumber returns the exact source-text lexeme of a parsed number
+// scalar (empty string for non-number Values and for numbers created
+// with FromNumber). This is the lossless representation for integer
+// values beyond the float64 exactness boundary of 2^53.
+pub fn RawNumber(v: Value) -> string {
+    return v.numRaw
 }
 
 // AsString extracts the string value from a Value of kind 3.
@@ -167,6 +360,14 @@ fn marshalValueInternal(v: Value, indent: int) -> string {
         return "false"
     }
     if v.kind == 2 {
+        // Integer lexemes (parsed integer source text or FromInt64
+        // values) emit verbatim so integers beyond 2^53 round-trip
+        // exactly; float64 could not represent them. Non-integer lexemes
+        // and lexeme-less numbers go through shortest-round-trip float
+        // formatting.
+        if isIntegerLexeme(v.numRaw) {
+            return v.numRaw
+        }
         return floatToString(v.numVal)
     }
     if v.kind == 3 {
@@ -243,22 +444,214 @@ fn indentString(n: int) -> string {
     return res
 }
 
-// floatToString converts a float to its YAML string representation.
+// floatToString converts a float to its YAML string representation using
+// shortest-round-trip formatting: the shortest decimal that parses back
+// to the exact same float64 bits. Ported from std/json's implementation
+// (the previous yaml version emitted only the integer part, truncating
+// every fraction and corrupting large integral values through int32 —
+// silent data corruption on nearly every float).
+//
+// Algorithm: estimate the decimal exponent e of |n|, then try increasing
+// significant-digit counts. For each count, strconv.FormatFloat (libc
+// snprintf %.*f, correctly rounded) produces the candidate at precision
+// sig-1-e fraction digits — exactly sig significant digits — and
+// strconv.ParseFloat (libc strtod, correctly rounded) verifies the
+// round-trip. The first verified candidate wins; 17 significant digits
+// always round-trip a float64, so the loop terminates by construction.
+//
+// Output notation is plain decimal for magnitudes below 1e17; larger
+// values use scientific notation ("1.5e300"). YAML-specific deviation
+// from the json port: NaN and infinities ARE representable in YAML, so
+// they emit the YAML 1.2 core-schema tokens ".nan", ".inf", and "-.inf"
+// (which parseScalar reads back) instead of json's "null".
 fn floatToString(n: float) -> string {
     if n == 0.0 {
+        // Covers -0.0 as well: the sign of zero is not preserved, matching
+        // the historical behavior.
         return "0"
     }
-    neg := false
-    if n < 0.0 {
-        neg = true
-        n = -n
+    if n != n {
+        // NaN — YAML core-schema representation.
+        return ".nan"
     }
-    intPart := int(n)
-    res := intToString(intPart)
+    neg := false
+    a := n
+    if a < 0.0 {
+        neg = true
+        a = -a
+    }
+    if a * 0.0 != 0.0 {
+        // a * 0 is NaN exactly when a is infinite — YAML core-schema
+        // representation.
+        if neg {
+            return "-.inf"
+        }
+        return ".inf"
+    }
+    // Estimate the decimal exponent e such that 10^e <= a < 10^(e+1).
+    // The normalization arithmetic is inexact, so e can be off by one —
+    // harmless, because the round-trip check below is authoritative.
+    e := 0
+    m := a
+    for m >= 10.0 {
+        m = m / 10.0
+        e = e + 1
+    }
+    for m < 1.0 {
+        m = m * 10.0
+        e = e - 1
+    }
+    if e >= 17 {
+        // Large-magnitude path: every float64 this big is integral, so
+        // FormatFloat(a, 0) is the exact decimal expansion. Plain output
+        // would be hundreds of digits, so candidates are built in
+        // scientific notation by rounding the exact digit string to sig
+        // significant digits — the same shortest-round-trip iteration,
+        // verified by ParseFloat. Falls back to the exact expansion if
+        // no candidate verifies (round-trip correctness is never at risk,
+        // only brevity).
+        raw := strconv.FormatFloat(a, 0)
+        exp := str.Len(raw) - 1
+        bestSci := raw
+        found := false
+        sig2 := 1
+        for sig2 <= 17 {
+            rd := roundToSig(raw, sig2)
+            // A rounding carry grows the digit string by one and bumps
+            // the exponent (999.. → 100..).
+            exp2 := exp + str.Len(rd) - sig2
+            rd = stripTrailingZeroDigits(rd)
+            cand := sciCompose(rd, exp2)
+            pv, ok := strconv.ParseFloat(cand)
+            if ok && pv == a {
+                bestSci = cand
+                found = true
+                break
+            }
+            sig2 = sig2 + 1
+        }
+        if !found {
+            bestSci = raw
+        }
+        if neg {
+            bestSci = str.Concat("-", bestSci)
+        }
+        return bestSci
+    }
+    // Try increasing significant-digit counts; keep the first candidate
+    // that reparses to the identical float64. `best` also serves as the
+    // 17-digit fallback if verification somehow never passes (extreme
+    // subnormals can exceed the 340-digit precision clamp).
+    best := "0"
+    sig := 1
+    for sig <= 17 {
+        prec := sig - 1 - e
+        if prec < 0 {
+            prec = 0
+        }
+        if prec > 340 {
+            prec = 340
+        }
+        cand := stripFracZeros(strconv.FormatFloat(a, prec))
+        best = cand
+        pv, ok := strconv.ParseFloat(cand)
+        if ok && pv == a {
+            break
+        }
+        sig = sig + 1
+    }
     if neg {
-        res = str.Concat("-", res)
+        best = str.Concat("-", best)
+    }
+    return best
+}
+
+// roundToSig rounds a string of decimal digits (the exact expansion of a
+// positive number, most significant digit first) to sig significant
+// digits, rounding half up by the first dropped digit. The result is sig
+// digits long, or sig+1 when the carry propagates past the most
+// significant digit (999.. → 100..) — callers adjust the exponent.
+// Duplicated from std/json.
+fn roundToSig(digs: string, sig: int) -> string {
+    n := str.Len(digs)
+    if n <= sig {
+        return digs
+    }
+    prefix := str.Substr(digs, 0, sig)
+    if digs[sig] < 53 { // '5'
+        return prefix
+    }
+    // Increment the retained prefix as a decimal digit string.
+    carry := 1
+    res := ""
+    i := sig - 1
+    for i >= 0 {
+        d := int(prefix[i]) - 48 + carry
+        if d >= 10 {
+            d = d - 10
+            carry = 1
+        } else {
+            carry = 0
+        }
+        res = str.Concat(charForDigit(d), res)
+        i = i - 1
+    }
+    if carry == 1 {
+        res = str.Concat("1", res)
     }
     return res
+}
+
+// stripTrailingZeroDigits removes trailing '0' characters from a digit
+// string, always keeping at least one digit. Duplicated from std/json.
+fn stripTrailingZeroDigits(s: string) -> string {
+    n := str.Len(s)
+    for n > 1 && s[n - 1] == 48 { // '0'
+        n = n - 1
+    }
+    return str.Substr(s, 0, n)
+}
+
+// sciCompose renders a significant-digit string and decimal exponent in
+// scientific notation: "1.5e300", "2e17". The digit string must carry no
+// sign; the exponent is non-negative in the only caller (large-magnitude
+// floats). Duplicated from std/json.
+fn sciCompose(digits: string, exp: int) -> string {
+    s := str.Substr(digits, 0, 1)
+    if str.Len(digits) > 1 {
+        s = str.Concat(s, ".")
+        s = str.Concat(s, str.Substr(digits, 1, str.Len(digits) - 1))
+    }
+    s = str.Concat(s, "e")
+    s = str.Concat(s, intToString(exp))
+    return s
+}
+
+// stripFracZeros removes trailing zeros from the fraction part of a
+// plain decimal string (one produced by %.*f formatting). Integer digits
+// are never touched, and a bare trailing decimal point is dropped.
+// Duplicated from std/json.
+fn stripFracZeros(s: string) -> string {
+    n := str.Len(s)
+    dot := -1
+    for i := 0; i < n; i = i + 1 {
+        if s[i] == 46 { // '.'
+            dot = i
+            break
+        }
+    }
+    if dot < 0 {
+        return s
+    }
+    end := n
+    for end > dot + 1 && s[end - 1] == 48 { // '0'
+        end = end - 1
+    }
+    if end == dot + 1 {
+        // Fraction was all zeros — drop the point as well.
+        return str.Substr(s, 0, dot)
+    }
+    return str.Substr(s, 0, end)
 }
 
 // intToString converts a non-negative integer to its decimal string form.
@@ -313,9 +706,14 @@ pub fn Unmarshal(s: string) -> (Value, errors.Error) {
     if n > 100000 {
         return Null(), errors.New("YAML input too large: exceeds 100000 lines")
     }
-    // Check if first line looks like an array (starts with -)
+    // Check if first line looks like an array (starts with "- " or is a
+    // lone "-"). A bare '-' followed by a digit/letter is NOT a sequence
+    // marker — it is a negative scalar like "-2.5e-10", which the old
+    // test misrouted into parseArrayLines (silently dropping the sign,
+    // so negative numbers could never round-trip at document root).
     first := trimLeft(lines[0])
-    if str.Len(first) > 0 && first[0] == 45 {
+    if str.Len(first) > 0 && first[0] == 45 &&
+       (str.Len(first) == 1 || first[1] == 32 || first[1] == 9) {
         return parseArrayLines(lines, 0, n, 0), errors.New("")
     }
     // If single line without a colon, treat as scalar
@@ -358,6 +756,14 @@ fn countIndent(s: string) -> int {
 }
 
 // parseScalar interprets a trimmed string as null, bool, number, or string.
+// Number recognition validates the ENTIRE scalar as a numeric lexeme
+// (the old parseInt loop overflowed int32 beyond ~2^31 and silently
+// treated every fractional/exponent value as a string). Integer lexemes
+// capture their exact digits in numRaw so values beyond 2^53 survive
+// round-trips; float lexemes parse through strconv.ParseFloat (libc
+// strtod, correctly rounded). The YAML core-schema non-finite tokens
+// ".nan"/".inf"/"-.inf" (any capitalization) are recognized as well —
+// floatToString emits them.
 fn parseScalar(s: string) -> Value {
     trimmed := trimLeft(s)
     // Null variants: "null", empty, or "~"
@@ -372,39 +778,105 @@ fn parseScalar(s: string) -> Value {
     if str.Equal(trimmed, "false") || str.Equal(trimmed, "False") || str.Equal(trimmed, "FALSE") {
         return FromBool(false)
     }
-    // Try parse number
-    n := parseInt(trimmed)
-    if n != 0 || (str.Len(trimmed) > 0 && trimmed[0] == 48) {
-        return FromNumber(float(n))
+    // YAML core-schema non-finite tokens (case-insensitive per spec).
+    if str.Equal(trimmed, ".nan") || str.Equal(trimmed, ".NaN") || str.Equal(trimmed, ".NAN") {
+        return FromNumber(nanValue())
+    }
+    if str.Equal(trimmed, ".inf") || str.Equal(trimmed, ".Inf") || str.Equal(trimmed, ".INF") {
+        return FromNumber(infValue())
+    }
+    if str.Equal(trimmed, "-.inf") || str.Equal(trimmed, "-.Inf") || str.Equal(trimmed, "-.INF") {
+        return FromNumber(-infValue())
+    }
+    // Numeric lexemes: integer or float. Anything else is a string.
+    kind := classifyNumericLexeme(trimmed)
+    if kind == 1 || kind == 2 {
+        // ParseFloat (strtod) is correctly rounded, so even integers too
+        // large for float64 at least approximate to the nearest float64
+        // (the old int32 digit loop overflowed into garbage beyond
+        // ~2^31). The exact digits always live in numRaw regardless.
+        f, _ := strconv.ParseFloat(trimmed)
+        v := FromNumber(f)
+        v.numRaw = trimmed
+        return v
     }
     // Fall back to string
     return FromString(trimmed)
 }
 
-// parseInt parses a string of decimal digits (optionally prefixed with '-')
-// into an int. Returns 0 if the string is not a valid integer.
-fn parseInt(s: string) -> int {
-    n := 0
-    neg := false
+// nanValue produces a float64 NaN without a hardware constant.
+fn nanValue() -> float {
+    z := 0.0
+    return z / z
+}
+
+// infValue produces float64 positive infinity without a hardware constant.
+fn infValue() -> float {
+    z := 0.0
+    return 1.0 / z
+}
+
+// classifyNumericLexeme reports whether s is a valid YAML plain-scalar
+// numeric lexeme: 0 = not numeric, 1 = integer (optional '-', digits
+// only), 2 = float (digits with a fraction and/or exponent part).
+// Validation is strict — the whole scalar must be consumed — so strings
+// like "2024-01-01", "1.2.3", or "12ab" stay strings. Exponent forms
+// ("1e3", "1.5E-2") are YAML floats, matching the spec's core schema;
+// note this means a scalar like "1e3" that the OLD parser treated as a
+// string now parses as the number 1000. Leading-'+' forms are NOT
+// treated as numbers (consistent with the historical parser).
+fn classifyNumericLexeme(s: string) -> int {
+    n := str.Len(s)
+    if n == 0 {
+        return 0
+    }
     i := 0
-    if i < str.Len(s) && s[i] == 45 {
-        neg = true
+    if s[0] == 45 { // '-'
+        i = 1
+    }
+    digitsStart := i
+    for i < n && s[i] >= 48 && s[i] <= 57 {
         i = i + 1
     }
-    for i < str.Len(s) {
-        c := s[i]
-        if c >= 48 && c <= 57 {
-            n = n * 10 + int(c - 48)
+    intDigits := i - digitsStart
+    if intDigits == 0 {
+        return 0
+    }
+    if i == n {
+        // Pure integer lexeme.
+        return 1
+    }
+    isFloat := false
+    if i < n && s[i] == 46 { // '.'
+        isFloat = true
+        i = i + 1
+        for i < n && s[i] >= 48 && s[i] <= 57 {
             i = i + 1
-        } else {
-            // Non-digit encountered; not a valid integer
+        }
+    }
+    if i < n && (s[i] == 101 || s[i] == 69) { // e/E
+        isFloat = true
+        i = i + 1
+        if i < n && (s[i] == 43 || s[i] == 45) { // +/-
+            i = i + 1
+        }
+        expStart := i
+        for i < n && s[i] >= 48 && s[i] <= 57 {
+            i = i + 1
+        }
+        if i == expStart {
+            // Exponent marker with no digits — not a number.
             return 0
         }
     }
-    if neg {
-        n = -n
+    if i != n {
+        // Trailing garbage — the scalar as a whole is not numeric.
+        return 0
     }
-    return n
+    if isFloat {
+        return 2
+    }
+    return 1
 }
 
 // parseArrayLines parses a YAML sequence from lines[start:end] at the given
@@ -764,16 +1236,18 @@ fn yamlMarshalVal(addr: int64, f: reflect.Field) -> (Value, errors.Error) {
     }
     isz := yamlIntSize(tn)
     if isz == 4 {
-        return FromNumber(float(reflect.ReadInt(addr))), errors.None()
+        // Integer fields marshal through FromInt64 so the emitted digits
+        // are exact even beyond the float64 2^53 boundary.
+        return FromInt64(int64(reflect.ReadInt(addr))), errors.None()
     }
     if isz == 8 {
-        return FromNumber(float(reflect.ReadInt64(addr))), errors.None()
+        return FromInt64(reflect.ReadInt64(addr)), errors.None()
     }
     if isz == 2 {
-        return FromNumber(float(reflect.ReadInt16(addr))), errors.None()
+        return FromInt64(int64(reflect.ReadInt16(addr))), errors.None()
     }
     if isz == 1 {
-        return FromNumber(float(reflect.ReadInt8(addr))), errors.None()
+        return FromInt64(int64(reflect.ReadInt8(addr))), errors.None()
     }
     if str.Equal(tn, "string") {
         return FromString(reflect.ReadString(addr)), errors.None()
@@ -895,13 +1369,17 @@ fn yamlUnmarshalVal(addr: int64, f: reflect.Field, v: Value) -> errors.Error {
     }
     isz := yamlIntSize(tn)
     if isz == 4 {
-        reflect.WriteInt(addr, int(AsNumber(v)))
+        // AsInt64 parses the exact integer lexeme when present, so int64
+        // values beyond 2^53 written by Marshal round-trip exactly; for
+        // float lexemes it truncates the float64 approximation exactly
+        // like the previous int(AsNumber(v)) path did.
+        reflect.WriteInt(addr, int(AsInt64(v)))
     } else if isz == 8 {
-        reflect.WriteInt64(addr, int64(AsNumber(v)))
+        reflect.WriteInt64(addr, AsInt64(v))
     } else if isz == 2 {
-        reflect.WriteInt16(addr, int(AsNumber(v)))
+        reflect.WriteInt16(addr, int(AsInt64(v)))
     } else if isz == 1 {
-        reflect.WriteInt8(addr, int(AsNumber(v)))
+        reflect.WriteInt8(addr, int(AsInt64(v)))
     } else if str.Equal(tn, "string") {
         reflect.WriteString(addr, AsString(v))
     } else if str.Equal(tn, "float") || str.Equal(tn, "double") {
@@ -967,6 +1445,9 @@ pub fn UnmarshalInto<T>(data: string, v: *T) -> errors.Error {
     return UnmarshalStruct(data, reflect.TypeOf<T>(*v), int64(v))
 }
 
+// UnmarshalStruct decodes YAML text into the struct described by the
+// reflection type t at pointer ptr (passed as int64 for the any-erased
+// interface). This is the explicit entry point behind UnmarshalInto.
 pub fn UnmarshalStruct(s: string, t: reflect.Type, ptr: int64) -> errors.Error {
     v, err := Unmarshal(s)
     if err.message != "" {

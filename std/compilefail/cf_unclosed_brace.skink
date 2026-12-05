@@ -1,5 +1,6 @@
 // expect: expected
 module main
+// main exercises the rejected construct (expect: expected).
 fn main() -> int {
     x := 1
     if x > 0 {

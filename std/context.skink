@@ -10,17 +10,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module context
 
@@ -107,7 +99,7 @@ pub struct DeadlineContext {
             return true
         }
         // Check whether the deadline has been exceeded
-        if self.deadline > int64(0) && time.NowUnixNano() >= self.deadline {
+        if self.deadline > int64(0) && time.MonotonicNano() >= self.deadline {
             return true
         }
         return false
@@ -135,7 +127,7 @@ pub fn WithDeadline(parent: *Context, deadline: int64) -> DeadlineContext {
     return DeadlineContext{ctx: ctx, deadline: deadline}
 }
 
-// WithTimeout returns WithDeadline(parent, NowUnixNano() + timeout).
+// WithTimeout returns WithDeadline(parent, MonotonicNano() + timeout).
 pub fn WithTimeout(parent: *Context, timeout: time.Duration) -> DeadlineContext {
-    return WithDeadline(parent, time.NowUnixNano() + timeout.Nanoseconds())
+    return WithDeadline(parent, time.MonotonicNano() + timeout.Nanoseconds())
 }

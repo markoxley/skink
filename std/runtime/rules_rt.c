@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 /*
  * Copyright 2026 Mark Oxley. All rights reserved.
@@ -35,17 +27,9 @@
  * Author:  Mark Oxley
  * Created: 2026
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
+ * SPDX-License-Identifier: MIT
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * See the LICENSE file in the repository root for the full license text.
  */
 
 #include "skink_compat.h"
@@ -165,6 +149,7 @@ void Skink_ruleset_add_rule(SkinkRuleset *rs, void *self, SkinkRuleFn eval,
  * evaluates all rules.  If thread creation fails the running flag is
  * cleared so callers can detect the failure.
  */
+// Skink_ruleset_start activates the ruleset: runs start callbacks and spawns the background evaluation thread.
 void Skink_ruleset_start(SkinkRuleset *rs) {
   /* Copy the start callbacks under the lock, then invoke them after
    * releasing it so callbacks may safely call back into the API. */
@@ -216,6 +201,7 @@ void Skink_ruleset_start(SkinkRuleset *rs) {
  * invoking each rule's stop callback, and blocking until the background
  * evaluation thread has exited.
  */
+// Skink_ruleset_stop deactivates the ruleset, runs stop callbacks, and blocks until the evaluation thread exits.
 void Skink_ruleset_stop(SkinkRuleset *rs) {
   /* Copy the stop callbacks under the lock, wait for the eval thread to
    * exit, then invoke callbacks lock-free so they cannot deadlock on the
@@ -251,6 +237,7 @@ void Skink_ruleset_stop(SkinkRuleset *rs) {
  * returning it to an empty state.  The ruleset can be repopulated and
  * restarted afterwards.
  */
+// Skink_ruleset_reset stops the ruleset and clears all registered rules.
 void Skink_ruleset_reset(SkinkRuleset *rs) {
   /* Stop first: this clears running and joins the eval thread so no
    * callback can still be in flight when the rules are cleared. */
@@ -264,6 +251,7 @@ void Skink_ruleset_reset(SkinkRuleset *rs) {
  * Skink_ruleset_is_running returns 1 if the ruleset is currently active
  * (i.e. the background evaluation loop is running), 0 otherwise.
  */
+// Skink_ruleset_is_running returns 1 while the background evaluation loop is active.
 int Skink_ruleset_is_running(SkinkRuleset *rs) {
   pthread_mutex_lock(&rs->mu);
   int r = rs->running;
@@ -276,6 +264,7 @@ int Skink_ruleset_is_running(SkinkRuleset *rs) {
  * during evaluation to prevent the rules array from being modified
  * concurrently by Skink_ruleset_add_rule.
  */
+// Skink_ruleset_evaluate runs every rule's eval callback once (snapshot-based, so rules may re-enter the API).
 void Skink_ruleset_evaluate(SkinkRuleset *rs) {
   /* Snapshot the rule list under the lock, then invoke eval callbacks
    * without holding it: rules may re-enter the API (add_rule etc.)
@@ -330,6 +319,7 @@ void *Skink_ruleset_loop(void *arg) {
  * Skink_ruleset_destroy frees the ruleset and its resources.  The caller
  * must ensure the ruleset is stopped before calling this.
  */
+// Skink_ruleset_destroy frees the ruleset; the caller must stop it first.
 void Skink_ruleset_destroy(SkinkRuleset *rs) {
   if (!rs)
     return;

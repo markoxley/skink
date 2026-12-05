@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 /*
  * Copyright 2026 Mark Oxley. All rights reserved.
@@ -36,17 +28,9 @@
  * Author:  Mark Oxley
  * Created: 2026
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
+ * SPDX-License-Identifier: MIT
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * See the LICENSE file in the repository root for the full license text.
  */
 
 #include "skink_compat.h"
@@ -167,23 +151,27 @@ void *Skink_cond_ensure(int64_t *handle_ptr) {
 }
 
 /* Skink_mutex_lock acquires the mutex, blocking until it is available. */
+// Skink_mutex_lock acquires the mutex, blocking until it is available.
 void Skink_mutex_lock(void *mu) { pthread_mutex_lock((pthread_mutex_t *)mu); }
 
 /*
  * Skink_mutex_trylock attempts to acquire the mutex without blocking.
  * Returns 0 on success, non-zero if the mutex is already held.
  */
+// Skink_mutex_trylock attempts to acquire the mutex without blocking; 0 on success.
 int Skink_mutex_trylock(void *mu) {
   return pthread_mutex_trylock((pthread_mutex_t *)mu);
 }
 
 /* Skink_mutex_unlock releases the mutex. */
+// Skink_mutex_unlock releases the mutex.
 void Skink_mutex_unlock(void *mu) {
   pthread_mutex_unlock((pthread_mutex_t *)mu);
 }
 
 /* Skink_mutex_free destroys and frees a mutex allocated by Skink_mutex_alloc.
  * Untracks the block first so the exit sweep cannot double-destroy it. */
+// Skink_mutex_free destroys and frees a mutex allocated by Skink_mutex_alloc.
 void Skink_mutex_free(void *mu) {
   if (!mu)
     return;
@@ -215,17 +203,20 @@ void *Skink_rwlock_alloc(void) {
 }
 
 /* Skink_rwlock_rdlock acquires a shared (read) lock, blocking if necessary. */
+// Skink_rwlock_rdlock acquires a shared (read) lock, blocking if necessary.
 void Skink_rwlock_rdlock(void *rw) {
   pthread_rwlock_rdlock((pthread_rwlock_t *)rw);
 }
 
 /* Skink_rwlock_wrlock acquires an exclusive (write) lock, blocking if
  * necessary. */
+// Skink_rwlock_wrlock acquires an exclusive (write) lock, blocking if necessary.
 void Skink_rwlock_wrlock(void *rw) {
   pthread_rwlock_wrlock((pthread_rwlock_t *)rw);
 }
 
 /* Skink_rwlock_unlock releases the held read or write lock. */
+// Skink_rwlock_unlock releases the held read or write lock.
 void Skink_rwlock_unlock(void *rw) {
   pthread_rwlock_unlock((pthread_rwlock_t *)rw);
 }
@@ -234,6 +225,7 @@ void Skink_rwlock_unlock(void *rw) {
  * Skink_rwlock_tryrdlock attempts to acquire a shared (read) lock without
  * blocking.  Returns 0 on success, non-zero if the lock could not be acquired.
  */
+// Skink_rwlock_tryrdlock attempts a shared lock without blocking; 0 on success.
 int Skink_rwlock_tryrdlock(void *rw) {
   return pthread_rwlock_tryrdlock((pthread_rwlock_t *)rw);
 }
@@ -243,12 +235,14 @@ int Skink_rwlock_tryrdlock(void *rw) {
  * without blocking.  Returns 0 on success, non-zero if the lock could
  * not be acquired.
  */
+// Skink_rwlock_trywrlock attempts an exclusive lock without blocking; 0 on success.
 int Skink_rwlock_trywrlock(void *rw) {
   return pthread_rwlock_trywrlock((pthread_rwlock_t *)rw);
 }
 
 /* Skink_rwlock_free destroys and frees a rwlock allocated by
  * Skink_rwlock_alloc. */
+// Skink_rwlock_free destroys and frees an rwlock allocated by Skink_rwlock_alloc.
 void Skink_rwlock_free(void *rw) {
   if (!rw)
     return;
@@ -282,22 +276,26 @@ void *Skink_cond_alloc(void) {
  * Skink_cond_wait atomically releases the mutex and blocks on the condition
  * variable.  Upon waking, the mutex is re-acquired before returning.
  */
+// Skink_cond_wait atomically releases mu and blocks on cv, re-acquiring mu before returning.
 void Skink_cond_wait(void *cv, void *mu) {
   pthread_cond_wait((pthread_cond_t *)cv, (pthread_mutex_t *)mu);
 }
 
 /* Skink_cond_signal wakes at least one thread waiting on the condition
  * variable. */
+// Skink_cond_signal wakes at least one thread waiting on cv.
 void Skink_cond_signal(void *cv) { pthread_cond_signal((pthread_cond_t *)cv); }
 
 /* Skink_cond_broadcast wakes all threads currently waiting on the condition
  * variable. */
+// Skink_cond_broadcast wakes all threads waiting on cv.
 void Skink_cond_broadcast(void *cv) {
   pthread_cond_broadcast((pthread_cond_t *)cv);
 }
 
 /* Skink_cond_free destroys and frees a condition variable allocated by
  * Skink_cond_alloc. */
+// Skink_cond_free destroys and frees a condition variable allocated by Skink_cond_alloc.
 void Skink_cond_free(void *cv) {
   if (!cv)
     return;
@@ -316,12 +314,14 @@ void Skink_cond_free(void *cv) {
  */
 
 /* Skink_atomic_load performs a sequentially-consistent load of *ptr. */
+// Skink_atomic_load performs a sequentially-consistent load of *ptr.
 int Skink_atomic_load(int *ptr) {
   return __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
 }
 
 /* Skink_atomic_store performs a sequentially-consistent store of val into *ptr.
  */
+// Skink_atomic_store performs a sequentially-consistent store of val into *ptr.
 void Skink_atomic_store(int *ptr, int val) {
   __atomic_store_n(ptr, val, __ATOMIC_SEQ_CST);
 }
@@ -330,6 +330,7 @@ void Skink_atomic_store(int *ptr, int val) {
  * Skink_atomic_add atomically adds delta to *ptr and returns the new value
  * using sequentially-consistent ordering.
  */
+// Skink_atomic_add atomically adds delta to *ptr and returns the new value.
 int Skink_atomic_add(int *ptr, int delta) {
   return __atomic_add_fetch(ptr, delta, __ATOMIC_SEQ_CST);
 }
@@ -338,6 +339,7 @@ int Skink_atomic_add(int *ptr, int delta) {
  * Skink_atomic_sub atomically subtracts delta from *ptr and returns the new
  * value using sequentially-consistent ordering.
  */
+// Skink_atomic_sub atomically subtracts delta from *ptr and returns the new value.
 int Skink_atomic_sub(int *ptr, int delta) {
   return __atomic_sub_fetch(ptr, delta, __ATOMIC_SEQ_CST);
 }
@@ -346,6 +348,7 @@ int Skink_atomic_sub(int *ptr, int delta) {
  * Skink_atomic_exchange atomically stores val into *ptr and returns the
  * previous value using sequentially-consistent ordering.
  */
+// Skink_atomic_exchange atomically stores val into *ptr and returns the previous value.
 int Skink_atomic_exchange(int *ptr, int val) {
   return __atomic_exchange_n(ptr, val, __ATOMIC_SEQ_CST);
 }
@@ -356,6 +359,7 @@ int Skink_atomic_exchange(int *ptr, int val) {
  * *expected is updated with the current value of *ptr.  Returns 1 (true)
  * if the swap succeeded, 0 (false) otherwise.
  */
+// Skink_atomic_cas compare-and-swaps *ptr from *expected to desired; returns 1 on success and updates *expected on failure.
 int Skink_atomic_cas(int *ptr, int *expected, int desired) {
   return __atomic_compare_exchange_n(ptr, expected, desired, 0,
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -409,6 +413,7 @@ static void skink_do_seed(void) {
  * mid-sequence (VULN-27). An explicit rand.Seed(s) call afterwards
  * still overrides for reproducible tests.
  */
+// Skink_rand_seed_once seeds libc rand() exactly once from OS entropy, guarded by pthread_once (VULN-27).
 void Skink_rand_seed_once(void) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   pthread_once(&once, skink_do_seed);

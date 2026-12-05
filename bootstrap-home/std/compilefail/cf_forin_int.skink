@@ -1,7 +1,0 @@
-// expect: cannot iterate
-module main
-fn main() -> int {
-    for i in 5 {
-    }
-    return 0
-}

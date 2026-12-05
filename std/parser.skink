@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module parser
 
@@ -1000,6 +992,8 @@ fn parseRulesetDecl(p: *Parser, isPub: bool) -> ast.Stmt {
     if curIs(p, lexer.T_IDENT) {
         name = p.curTok.literal
         advance(p)
+    } else {
+        errorAt(p, p.curTok, "expected ruleset name")
     }
     expect(p, lexer.T_LBRACE, "{")
     var rules []ast.RuleDecl
@@ -1007,7 +1001,11 @@ fn parseRulesetDecl(p: *Parser, isPub: bool) -> ast.Stmt {
         if curIs(p, lexer.T_RULE) {
             rules = append(rules, parseRuleDecl(p))
         } else {
-            advance(p) // skip non-rule tokens
+            // Strict recovery: report the junk token and skip exactly one
+            // token so parsing continues at the next rule (or the close
+            // brace) instead of silently swallowing malformed input.
+            errorAt(p, p.curTok, "expected 'rule' in ruleset body")
+            advance(p)
         }
     }
     expect(p, lexer.T_RBRACE, "}")
@@ -1025,14 +1023,27 @@ fn parseRuleDecl(p: *Parser) -> ast.RuleDecl {
     if curIs(p, lexer.T_IDENT) {
         name = p.curTok.literal
         advance(p)
+    } else {
+        errorAt(p, p.curTok, "expected rule name")
     }
-    // Expect 'when'
+    // Require 'when'. On a missing 'when' the error is reported but
+    // parsing continues: a condition expression is still consumed if one
+    // is present, so a rule missing only the keyword yields exactly one
+    // diagnostic instead of a cascade.
+    hasWhen := false
     if curIs(p, lexer.T_WHEN) {
+        hasWhen = true
         advance(p)
     }
-    p.noStructInit = true
-    cond := parseExpression(p, PREC_LOWEST)
-    p.noStructInit = false
+    if !hasWhen {
+        errorAt(p, p.curTok, "rule requires 'when' clause")
+    }
+    var cond ast.Expr
+    if hasWhen || !curIs(p, lexer.T_LBRACE) {
+        p.noStructInit = true
+        cond = parseExpression(p, PREC_LOWEST)
+        p.noStructInit = false
+    }
     expect(p, lexer.T_LBRACE, "{")
     rd := ast.RuleDecl{name: name, condition: ast.singleExpr(cond)}
     for !curIs(p, lexer.T_RBRACE) && !curIs(p, lexer.T_EOF) {
@@ -1043,6 +1054,13 @@ fn parseRuleDecl(p: *Parser) -> ast.RuleDecl {
             if curIs(p, lexer.T_INT) {
                 rd.rulePriority = parseIntLiteralValue(p)
                 advance(p)
+            } else {
+                errorAt(p, p.curTok, "rule priority must be an integer")
+                // Skip the offending value token to recover, but never
+                // consume the rule's closing brace or EOF.
+                if !curIs(p, lexer.T_RBRACE) && !curIs(p, lexer.T_EOF) {
+                    advance(p)
+                }
             }
             continue
         }
@@ -1055,10 +1073,19 @@ fn parseRuleDecl(p: *Parser) -> ast.RuleDecl {
             } else if curIs(p, lexer.T_FN) {
                 expr := parseExpression(p, PREC_LOWEST)
                 rd.ruleAction = append(rd.ruleAction, ast.Stmt{kind: ast.ST_EXPR, expr: ast.singleExpr(expr)})
+            } else {
+                errorAt(p, p.curTok, "expected '{' or 'fn' after 'action:'")
+                // Skip the offending token to recover, but never consume
+                // the rule's closing brace or EOF.
+                if !curIs(p, lexer.T_RBRACE) && !curIs(p, lexer.T_EOF) {
+                    advance(p)
+                }
             }
             continue
         }
-        advance(p) // skip unknown tokens
+        // Unknown rule-body field: report and skip one token to recover.
+        errorAt(p, p.curTok, "unexpected token in rule body")
+        advance(p)
     }
     expect(p, lexer.T_RBRACE, "}")
     return rd
@@ -1074,13 +1101,28 @@ fn parseServiceDecl(p: *Parser, isPub: bool) -> ast.Stmt {
     if curIs(p, lexer.T_IDENT) {
         name = p.curTok.literal
         advance(p)
+    } else {
+        errorAt(p, p.curTok, "expected service name")
     }
     forType := ""
     if curIs(p, lexer.T_FOR) {
         advance(p) // consume 'for'
+        // The for-target must be an identifier type path (Type or
+        // pkg.Type); anything else previously degraded the declaration
+        // to a plain interface service with no diagnostic.
         if curIs(p, lexer.T_IDENT) {
             forType = p.curTok.literal
             advance(p)
+            for curIs(p, lexer.T_DOT) && peekIs(p, lexer.T_IDENT) {
+                advance(p) // consume '.'
+                forType = str.Concat(str.Concat(forType, "."), p.curTok.literal)
+                advance(p) // consume path segment
+            }
+            if curIs(p, lexer.T_DOT) {
+                errorAt(p, p.curTok, "expected type name after 'for'")
+            }
+        } else {
+            errorAt(p, p.curTok, "expected type name after 'for'")
         }
     }
     expect(p, lexer.T_LBRACE, "{")
@@ -1095,7 +1137,15 @@ fn parseServiceDecl(p: *Parser, isPub: bool) -> ast.Stmt {
                 methods = append(methods, fnStmt.decl)
             }
         } else {
-            advance(p) // skip non-fn tokens
+            // Strict recovery: report the junk token and skip exactly one
+            // token so parsing continues at the next method (or the close
+            // brace) instead of silently swallowing malformed input. Never
+            // consume the closing brace or EOF — the loop and the final
+            // expect() rely on them.
+            errorAt(p, p.curTok, "expected 'fn' in service body")
+            if !curIs(p, lexer.T_RBRACE) && !curIs(p, lexer.T_EOF) {
+                advance(p)
+            }
         }
     }
     expect(p, lexer.T_RBRACE, "}")
@@ -1939,6 +1989,7 @@ fn parseExprOrAssignStmt(p: *Parser) -> ast.Stmt {
 // (comp_error.md #91).
 const maxExprDepth = 256
 
+// parseExpression parses an expression with precedence climbing; depths beyond maxExprDepth are rejected with a single error instead of unbounded recursion.
 fn parseExpression(p: *Parser, prec: int) -> ast.Expr {
     if p.exprDepth >= maxExprDepth {
         if p.exprDepth == maxExprDepth {
@@ -2903,8 +2954,45 @@ fn peekPastTrivia(p: *Parser) -> int {
 
 // peekPastTriviaIsTypeStart checks if the first non-trivia token after
 // curTok could start a type. Used to detect []Type{...} composite literals.
+//
+// The scan must NOT cross a newline or semicolon boundary. Newlines are
+// normally insignificant trivia in Skink, but here the grammar is genuinely
+// ambiguous: `x := []` at the end of a line followed by a new statement
+// starting with an identifier (e.g. `testing.AssertTrue(...)`) produces the
+// exact same token stream as the bare typed empty array `x := []Type` with
+// everything on one line. If the lookahead hops over the newline, the next
+// statement's leading expression is swallowed as the array's element type —
+// the array literal then carries a bogus arrayType naming a non-type symbol
+// (the emitter lowers the unknown TK_NAMED to a never-declared
+// `%struct.<callee>` and clang rejects the IR: "base element of
+// getelementptr must be sized"), and the remainder of the swallowed
+// statement vanishes from the program entirely. Since the `[]Type` /
+// `[]Type{...}` annotation is only ever written adjacent to the brackets in
+// real code, a newline or semicolon before the would-be type token is
+// treated as a hard boundary: the literal is a plain empty array `[]` and
+// the type-looking token belongs to the next statement. (Newline-sensitive
+// disambiguation has precedent in the generic-arguments scan, which only
+// allows line continuation after ',' or '<'.)
 fn peekPastTriviaIsTypeStart(p: *Parser) -> bool {
-    pk := peekPastTrivia(p)
+    idx := p.pos + 1
+    pk := lexer.T_EOF
+    for idx < len(p.tokens) {
+        k := p.tokens[idx].kind
+        if k == lexer.T_NEWLINE || k == lexer.T_SEMICOLON {
+            // Statement boundary before any type token — the bracket pair
+            // is a plain empty array literal, not a typed one.
+            return false
+        }
+        if k == lexer.T_COMMENT || k == lexer.T_DOC {
+            idx = idx + 1
+            continue
+        }
+        pk = k
+        break
+    }
+    if idx >= len(p.tokens) {
+        return false
+    }
     return pk == lexer.T_IDENT || pk == lexer.T_STAR || pk == lexer.T_LBRACKET ||
     pk == lexer.T_MAP || pk == lexer.T_SET || pk == lexer.T_CHAN ||
     pk == lexer.T_TENSOR || pk == lexer.T_FN || pk == lexer.T_LPAREN ||

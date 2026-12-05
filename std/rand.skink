@@ -5,131 +5,211 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/rand.skink
-// Purpose: Provides pseudo-random number generation using the C
-//          standard library's rand() function. This is NOT
-//          cryptographically secure; use a dedicated crypto library
-//          for security-sensitive contexts.
+// Purpose: Pseudo-random number generation using a pure-Skink
+//          SplitMix64 generator. SplitMix64 is a fast, well-diffused
+//          64-bit non-cryptographic PRNG (stafford13 mix) — unlike the
+//          old libc rand() backing, its low bits are full quality on
+//          every platform (libc rand() is a weak LCG, and on Windows/
+//          MinGW RAND_MAX is only 32767, silently narrowing Int()).
+//          All bounded generators use rejection sampling instead of
+//          raw modulo, eliminating modulo bias for bounds that do not
+//          evenly divide the source range.
+//
+//          This generator is NOT cryptographically secure. For
+//          security-sensitive contexts use crypto.RandomBytes in
+//          std/crypto, which reads OS entropy directly.
+//
+//          Thread safety: all state advancement and seeding is
+//          serialised under a process-global std/sync mutex, so
+//          concurrent callers observe a single consistent sequence
+//          (matching the thread-safety expectations of the old libc
+//          rand() backing without its data races on first use).
+//
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module rand
 
-// C standard library functions.
-extern fn rand() -> int
+import "std/sync"
+
+// Skink_mem_write_byte writes one raw byte into a caller-provided
+// buffer (rand.Bytes output is not necessarily NUL-terminated).
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
-extern fn srand(seed: int)
-// Skink_rand_seed_once seeds libc rand() exactly once from OS entropy
-// under a pthread_once guard — replacing the old "srand(time) on first
-// use" path, which raced on the seeded flag and produced identical
-// sequences for processes started in the same second (VULN-27).
+
+// libc rand()/srand() are used ONLY as the initial OS-entropy source
+// for auto-seeding — never for generated output. Skink_rand_seed_once
+// seeds libc rand exactly once from /dev/urandom (or rand_s on
+// Windows) under a pthread_once guard in the C runtime (VULN-27), so
+// the handful of rand() values mixed into the initial SplitMix64 state
+// carry real OS entropy. SplitMix64's full diffusion spreads those
+// bits across the entire 64-bit state, so the limited width of libc's
+// seed does not meaningfully reduce the state space quality for a
+// non-cryptographic generator.
+extern fn rand() -> int
 extern fn Skink_rand_seed_once()
 
-// seeded tracks whether an explicit Seed() call already initialized the
-// generator, in which case seedOnce must not clobber the reproducible
-// sequence with an entropy reseed.
+// rngState is the SplitMix64 state variable; every advance adds the
+// golden-gamma increment modulo 2^64 (Skink uint64 arithmetic wraps,
+// which the algorithm requires).
+var rngState: uint64
+
+// seeded tracks whether the generator state has been initialised —
+// either by an explicit Seed() call or by OS-entropy auto-seeding on
+// first use. Access only under rngMu.
 var seeded: bool
 
-// seedOnce auto-seeds from OS entropy on first use — exactly once, even
-// under concurrent callers (the once-guard lives in the C runtime).
-fn seedOnce() {
+// rngMu serialises all state access. sync imports only std/str (which
+// imports only std/libc), so there is no import cycle with rand.
+var rngMu: sync.Mutex
+
+// goldenGamma returns the SplitMix64 increment 0x9E3779B97F4A7C15.
+// Skink hex literals are limited to int64 range, so wide constants are
+// assembled from halves — the shift/or is constant-folded.
+fn goldenGamma() -> uint64 {
+    return (uint64(0x9E3779B9) << 32) | uint64(0x7F4A7C15)
+}
+
+// mixMul1 returns the first Stafford13 mixing multiplier
+// 0xBF58476D1CE4E5B9.
+fn mixMul1() -> uint64 {
+    return (uint64(0xBF58476D) << 32) | uint64(0x1CE4E5B9)
+}
+
+// mixMul2 returns the second Stafford13 mixing multiplier
+// 0x94D049BB133111EB.
+fn mixMul2() -> uint64 {
+    return (uint64(0x94D049BB) << 32) | uint64(0x133111EB)
+}
+
+// next64Locked advances the SplitMix64 state and returns the mixed
+// 64-bit output. The caller must hold rngMu.
+fn next64Locked() -> uint64 {
+    rngState = rngState + goldenGamma()
+    z := rngState
+    z = (z ^ (z >> 30)) * mixMul1()
+    z = (z ^ (z >> 27)) * mixMul2()
+    return z ^ (z >> 31)
+}
+
+// seedLocked initialises the generator from OS entropy. The caller
+// must hold rngMu. libc rand() is seeded exactly once from
+// /dev/urandom inside the runtime (pthread_once), so the mixed rand()
+// outputs carry OS entropy; XOR-folding several 31-bit outputs into
+// the 64-bit state and relying on SplitMix64 diffusion is sufficient
+// for a non-cryptographic PRNG. This is the ONLY remaining use of libc
+// rand — all generated output comes from SplitMix64.
+fn seedLocked() {
+    Skink_rand_seed_once()
+    a := uint64(uint(rand()))
+    b := uint64(uint(rand()))
+    c := uint64(uint(rand()))
+    d := uint64(uint(rand()))
+    rngState = (a << 34) ^ (b << 3) ^ c ^ (d << 17) ^ (a * uint64(2654435761))
+    seeded = true
+}
+
+// next64 returns the next 64 bits of pseudo-random output, auto-seeding
+// from OS entropy on first use. All state access is serialised.
+fn next64() -> uint64 {
+    rngMu.Lock()
     if !seeded {
-        Skink_rand_seed_once()
-        seeded = true
+        seedLocked()
     }
+    z := next64Locked()
+    rngMu.Unlock()
+    return z
+}
+
+// bounded64 returns a uniform pseudo-random uint64 in [0, n) using
+// rejection sampling (Lemire's threshold method, modulo variant):
+// values of v below threshold = (2^64 mod n) — computed with unsigned
+// wraparound as (0 - n) % n — would make the low residues over-
+// represented, so they are redrawn. All comparisons and arithmetic on
+// uint64 are unsigned in Skink. n must be non-zero.
+fn bounded64(n: uint64) -> uint64 {
+    threshold := (uint64(0) - n) % n
+    for {
+        v := next64()
+        if v >= threshold {
+            return v % n
+        }
+    }
+    // Unreachable: the loop only exits via return.
+    return uint64(0)
 }
 
 // Seed initializes the random number generator with the given seed.
-// Use this for reproducible sequences (e.g. in tests). The pthread_once
-// is consumed first so a racing first-use caller on another thread can
-// never entropy-reseed afterwards and clobber the explicit seed.
+// Use this for reproducible sequences (e.g. in tests): the same seed
+// always produces the same sequence. The once-guarded OS-entropy
+// reseed can never fire afterwards because seeding is serialised under
+// rngMu and `seeded` is set before any later caller can observe it.
 pub fn Seed(s: int64) {
-    Skink_rand_seed_once()
-    srand(int(s))
+    rngMu.Lock()
+    rngState = uint64(s)
     seeded = true
+    rngMu.Unlock()
 }
 
 // === Full-range integer generators ===
 
 // Int returns a non-negative pseudo-random int in [0, 2^31).
+// Uses the top 31 bits of the 64-bit output (SplitMix64 bits are all
+// full quality, unlike an LCG's low bits).
 pub fn Int() -> int {
-    seedOnce()
-    return rand()
+    return int(next64() >> 33)
 }
 
 // Int8 returns a pseudo-random int8 in [-128, 127].
 pub fn Int8() -> int8 {
-    seedOnce()
-    v := rand() % 256
-    return int8(v)
+    // Truncation keeps the low 8 bits; 256 divides 2^64 evenly so the
+    // distribution is exactly uniform.
+    return int8(next64())
 }
 
 // Int16 returns a pseudo-random int16 in [-32768, 32767].
 pub fn Int16() -> int16 {
-    seedOnce()
-    v := rand() % 65536
-    return int16(v)
+    return int16(next64())
 }
 
 // Int32 returns a pseudo-random int32 in [0, 2^31).
 pub fn Int32() -> int32 {
-    seedOnce()
-    return int32(rand())
+    return int32(next64() >> 33)
 }
 
-// Int64 returns a pseudo-random int64.
-// Combines two 31-bit rand() calls to fill the full 64-bit range.
+// Int64 returns a pseudo-random int64 in [0, 2^63).
+// The top bit is dropped so the result is always non-negative, matching
+// the historical contract of this function (and Go's Int63).
 pub fn Int64() -> int64 {
-    seedOnce()
-    hi := int64(rand())
-    lo := int64(rand())
-    return (hi << 31) | lo
+    return int64(next64() >> 1)
 }
 
-// Uint returns a pseudo-random uint.
+// Uint returns a pseudo-random uint in [0, 2^31).
 pub fn Uint() -> uint {
-    seedOnce()
-    return uint(rand())
+    return uint(next64() >> 33)
 }
 
 // Uint8 returns a pseudo-random uint8 in [0, 255].
 pub fn Uint8() -> uint8 {
-    seedOnce()
-    v := rand() % 256
-    return uint8(v)
+    return uint8(next64())
 }
 
 // Uint16 returns a pseudo-random uint16 in [0, 65535].
 pub fn Uint16() -> uint16 {
-    seedOnce()
-    v := rand() % 65536
-    return uint16(v)
+    return uint16(next64())
 }
 
 // Uint32 returns a pseudo-random uint32 in [0, 2^31).
 pub fn Uint32() -> uint32 {
-    seedOnce()
-    return uint32(rand())
+    return uint32(next64() >> 33)
 }
 
-// Uint64 returns a pseudo-random uint64.
-// Combines two 31-bit rand() calls to fill the full 64-bit range.
+// Uint64 returns a pseudo-random uint64 spanning the full 64-bit range.
 pub fn Uint64() -> uint64 {
-    seedOnce()
-    hi := uint64(rand())
-    lo := uint64(rand())
-    return (hi << 31) | lo
+    return next64()
 }
 
 // === Limited integer generators ===
@@ -139,8 +219,7 @@ pub fn Intn(n: int) -> int {
     if n <= 0 {
         return 0
     }
-    seedOnce()
-    return rand() % n
+    return int(bounded64(uint64(n)))
 }
 
 // Int8n returns a pseudo-random int8 in [0, n). Returns 0 if n <= 0.
@@ -148,8 +227,7 @@ pub fn Int8n(n: int8) -> int8 {
     if n <= 0 {
         return 0
     }
-    seedOnce()
-    return int8(rand() % int(n))
+    return int8(bounded64(uint64(int(n))))
 }
 
 // Int16n returns a pseudo-random int16 in [0, n). Returns 0 if n <= 0.
@@ -157,8 +235,7 @@ pub fn Int16n(n: int16) -> int16 {
     if n <= 0 {
         return 0
     }
-    seedOnce()
-    return int16(rand() % int(n))
+    return int16(bounded64(uint64(int(n))))
 }
 
 // Int32n returns a pseudo-random int32 in [0, n). Returns 0 if n <= 0.
@@ -166,30 +243,25 @@ pub fn Int32n(n: int32) -> int32 {
     if n <= 0 {
         return 0
     }
-    seedOnce()
-    return int32(rand() % int(n))
+    return int32(bounded64(uint64(int(n))))
 }
 
 // Int64n returns a pseudo-random int64 in [0, n). Returns 0 if n <= 0.
+// Unlike the old implementation there is no sign folding: the unsigned
+// rejection path handles the full range uniformly.
 pub fn Int64n(n: int64) -> int64 {
     if n <= 0 {
         return 0
     }
-    seedOnce()
-    v := Int64()
-    if v < 0 {
-        v = -v // Ensure non-negative before modulo
-    }
-    return v % n
+    return int64(bounded64(uint64(n)))
 }
 
-// Uintn returns a pseudo-random uint in [0, n). Returns 0 if n <= 0.
+// Uintn returns a pseudo-random uint in [0, n). Returns 0 if n == 0.
 pub fn Uintn(n: uint) -> uint {
     if n == 0 {
         return 0
     }
-    seedOnce()
-    return uint(rand()) % n
+    return uint(bounded64(uint64(n)))
 }
 
 // Uint8n returns a pseudo-random uint8 in [0, n). Returns 0 if n == 0.
@@ -197,8 +269,7 @@ pub fn Uint8n(n: uint8) -> uint8 {
     if n == 0 {
         return 0
     }
-    seedOnce()
-    return uint8(rand() % int(n))
+    return uint8(bounded64(uint64(int(n))))
 }
 
 // Uint16n returns a pseudo-random uint16 in [0, n). Returns 0 if n == 0.
@@ -206,8 +277,7 @@ pub fn Uint16n(n: uint16) -> uint16 {
     if n == 0 {
         return 0
     }
-    seedOnce()
-    return uint16(rand() % int(n))
+    return uint16(bounded64(uint64(int(n))))
 }
 
 // Uint32n returns a pseudo-random uint32 in [0, n). Returns 0 if n == 0.
@@ -215,8 +285,7 @@ pub fn Uint32n(n: uint32) -> uint32 {
     if n == 0 {
         return 0
     }
-    seedOnce()
-    return uint32(rand() % int(n))
+    return uint32(bounded64(uint64(int(n))))
 }
 
 // Uint64n returns a pseudo-random uint64 in [0, n). Returns 0 if n == 0.
@@ -224,30 +293,30 @@ pub fn Uint64n(n: uint64) -> uint64 {
     if n == 0 {
         return 0
     }
-    seedOnce()
-    v := Uint64()
-    return v % n
+    return bounded64(n)
 }
 
 // === Float generators ===
 
+// floatUnit returns a pseudo-random float in [0.0, 1.0) with 53-bit
+// precision from the top bits of one 64-bit draw — no modulo.
+fn floatUnit() -> float {
+    // 2^53 = 9007199254740992; (next64() >> 11) is in [0, 2^53) so the
+    // int64 conversion cannot go negative regardless of conversion
+    // signedness. The divisor must be materialised through int64()
+    // because bare integer literals are 32-bit in Skink and would
+    // overflow to zero.
+    return float(int64(next64() >> 11)) / float(int64(9007199254740992))
+}
+
 // Float returns a pseudo-random float in [0.0, 1.0).
 pub fn Float() -> float {
-    seedOnce()
-    return float(rand()) / float(2147483647)
+    return floatUnit()
 }
 
 // Float64 returns a pseudo-random float in [0.0, 1.0) with 53-bit precision.
 pub fn Float64() -> float {
-    seedOnce()
-    // Use 53 bits from two rand() calls for full double precision.
-    hi := int64(rand())
-    lo := int64(rand())
-    // Combine: 31 bits from hi, 22 bits from lo = 53 bits total.
-    val := (hi << 22) | (lo & ((int64(1) << 22) - int64(1)))
-    // Divisor: 2^53 = 9007199254740992
-    divisor := int64(1) << 53
-    return float(val) / float(divisor)
+    return floatUnit()
 }
 
 // Floatn returns a pseudo-random float in [0.0, n).
@@ -257,18 +326,23 @@ pub fn Floatn(n: float) -> float {
 
 // === Byte generator ===
 
-// Bytes fills buf with len pseudo-random bytes.
-// Returns the number of bytes written.
+// Bytes fills buf with len pseudo-random bytes from the SplitMix64
+// generator (one 64-bit draw per 8 bytes). Returns the number of bytes
+// written.
 pub fn Bytes(buf: string, len: int) -> int {
     if len <= 0 {
         return 0
     }
-    seedOnce()
-    for i := 0; i < len; i = i + 1 {
-        v := rand() % 256
-        // Raw write: buf is a caller-provided byte buffer, not
-        // necessarily a NUL-terminated string.
-        Skink_mem_write_byte(buf, int64(i), v)
+    i := 0
+    for i < len {
+        v := next64()
+        j := 0
+        for j < 8 && i < len {
+            Skink_mem_write_byte(buf, int64(i), int(v & uint64(255)))
+            v = v >> 8
+            j = j + 1
+            i = i + 1
+        }
     }
     return len
 }
@@ -276,29 +350,39 @@ pub fn Bytes(buf: string, len: int) -> int {
 // === Utility ===
 
 // Read fills the given slice with pseudo-random int values in [0, 255].
+// 256 divides 2^64 evenly, so the byte extraction is exactly uniform.
 // Returns the number of elements written.
 pub fn Read(buf: []int) -> int {
-    seedOnce()
     n := len(buf)
-    for i := 0; i < n; i = i + 1 {
-        buf[i] = rand() % 256
+    i := 0
+    for i < n {
+        v := next64()
+        j := 0
+        for j < 8 && i < n {
+            buf[i] = int(v & uint64(255))
+            v = v >> 8
+            j = j + 1
+            i = i + 1
+        }
     }
     return n
 }
 
 // Perm returns a pseudo-random permutation of the integers [0, n).
+// The Fisher-Yates shuffle selects each swap index with unbiased
+// rejection sampling (via Intn), so all n! permutations are equally
+// likely (modulo the generator's period).
 pub fn Perm(n: int) -> []int {
     if n <= 0 {
         return []int{}
     }
-    seedOnce()
     result := make([]int, n)
     for i := 0; i < n; i = i + 1 {
         result[i] = i
     }
     // Fisher-Yates shuffle
     for i := n - 1; i > 0; i = i - 1 {
-        j := rand() % (i + 1)
+        j := Intn(i + 1)
         tmp := result[i]
         result[i] = result[j]
         result[j] = tmp

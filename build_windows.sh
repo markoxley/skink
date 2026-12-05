@@ -543,7 +543,7 @@ Usage:
 Verify:
   skink -v
 
-License: Apache License 2.0
+License: MIT
 Copyright 2026 Mark Oxley
 READMEEOF
 

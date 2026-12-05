@@ -10,17 +10,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 module strconv
 
 import "std/libc"
@@ -122,7 +114,14 @@ pub fn ParseInt64(s: string) -> (int64, bool) {
     if i >= n {
         return int64(0), false
     }
-    result := int64(0)
+    // Accumulate the magnitude in uint64: the negative range of int64
+    // extends one past the positive range, so "-9223372036854775808"
+    // (minInt64) is a valid input whose magnitude no positive int64 can
+    // hold. Unsigned accumulation covers it exactly; the conversion back
+    // uses two's-complement wraparound, which is bit-correct for every
+    // magnitude including exactly 2^63.
+    mag := uint64(0)
+    maxU := uint64(0) - uint64(1)
     for i < n {
         c := int(s[i])
         if c < 48 || c > 57 {
@@ -132,20 +131,25 @@ pub fn ParseInt64(s: string) -> (int64, bool) {
             }
             return int64(0), false
         }
-        digit := int64(c - 48)
-        // Check for overflow before multiplying. Compare against
-        // INT64_MAX/10 using division to avoid overflowing the check.
-        maxDiv10 := int64(922337203685477580)
-        if result > maxDiv10 || (result == maxDiv10 && digit > int64(7)) {
+        digit := uint64(c - 48)
+        if mag > (maxU - digit) / uint64(10) {
             return int64(0), false
         }
-        result = result * 10 + digit
+        mag = mag * uint64(10) + digit
         i = i + 1
     }
+    // 2^63 as a uint64 bit pattern — the positive int64 limit is one less.
+    two63 := uint64(1) << 63
     if negative {
-        result = -result
+        if mag > two63 {
+            return int64(0), false
+        }
+        return int64(uint64(0) - mag), true
     }
-    return result, true
+    if mag >= two63 {
+        return int64(0), false
+    }
+    return int64(mag), true
 }
 
 // ParseFloat parses a decimal floating-point string and returns (value, ok).
@@ -288,15 +292,20 @@ pub fn Itoa64(n: int64) -> string {
         Skink_mem_write_byte(s, int64(1), 0)
         return s
     }
-    negative := false
+    negative := n < int64(0)
+    // Extract digits from the negative representation of the value:
+    // int64(0) - minInt64 overflows back to minInt64 (negative), which
+    // used to produce empty/garbage output. Negative accumulation needs
+    // no negation at any point, so minInt64 formats correctly. LLVM
+    // sdiv/srem truncate toward zero, so val % 10 is in [-9, 0] for the
+    // negative working value and 0 - digit recovers the positive digit.
     val := n
-    if n < int64(0) {
-        negative = true
+    if !negative {
         val = int64(0) - val
     }
     tmp := val
     len := 0
-    for tmp > int64(0) {
+    for tmp < int64(0) {
         len = len + 1
         tmp = tmp / int64(10)
     }
@@ -306,8 +315,9 @@ pub fn Itoa64(n: int64) -> string {
     s := libc.malloc(len + 1)
     pos := len - 1
     // Write digits from least significant to most, filling backwards.
-    for val > int64(0) {
-        Skink_mem_write_byte(s, int64(pos), 48 + int(val % int64(10)))
+    for val < int64(0) {
+        digit := int64(0) - (val % int64(10))
+        Skink_mem_write_byte(s, int64(pos), 48 + int(digit))
         val = val / int64(10)
         pos = pos - 1
     }

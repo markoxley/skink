@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module rules_engine_test
 
@@ -28,16 +20,19 @@ import "std/rules"
 
 var engFired: int
 
+// engineFire increments the fired-rule counter — ruleset action helper.
 fn engineFire() {
     engFired = engFired + 1
 }
 
 var engTemp: float
 
+// isHot reports whether engTemp is above 30.0 — rule condition helper.
 fn isHot() -> bool {
     return engTemp > 30.0
 }
 
+// isCold reports whether engTemp is below 10.0 — rule condition helper.
 fn isCold() -> bool {
     return engTemp < 10.0
 }

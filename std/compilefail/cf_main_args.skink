@@ -3,6 +3,7 @@
 // compile but receive an undefined value, so the checker rejects it.
 module main
 
+// main exercises the rejected construct (expect: main must take no parameters or a single []string parameter).
 fn main(n: int) -> int {
     return n
 }

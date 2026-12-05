@@ -10,17 +10,9 @@
 # Author:  Mark Oxley
 # Created: 2026
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
+# SPDX-License-Identifier: MIT
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# See the LICENSE file in the repository root for the full license text.
 
 #
 # install.sh — Install the Skink compiler toolset from GitHub releases
@@ -317,16 +309,27 @@ fi
 
 if [[ "$SKINK_VERSION" == "latest" ]]; then
     info "Fetching latest release version from GitHub..."
-    SKINK_VERSION="$(curl -fsSL \
-        "https://api.github.com/repos/${SKINK_REPO}/releases/latest" \
-        | grep '"tag_name"' \
-        | head -1 \
-        | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+    if command -v gh >/dev/null 2>&1; then
+        SKINK_VERSION="$(gh release view --repo "$SKINK_REPO" --json tagName --jq .tagName 2>/dev/null || true)"
+    fi
+    if [[ -z "$SKINK_VERSION" ]]; then
+        # Avoid parsing JSON with grep/sed: /releases/latest is a stable
+        # redirect endpoint whose Location header carries the tag. This also
+        # avoids the unauthenticated GitHub API rate limit for most users.
+        latest_url="$(curl -fsSI "https://github.com/${SKINK_REPO}/releases/latest" 2>/dev/null \
+            | tr -d '\r' | awk 'tolower($1) == "location:" {print $2}' | tail -1)"
+        SKINK_VERSION="${latest_url##*/}"
+    fi
     [[ -z "$SKINK_VERSION" ]] && fail "Could not determine latest release version"
 fi
 
-# Strip leading 'v' if present
+# Strip leading 'v' if present, then reject anything that does not look like
+# the numeric release versions produced by release.sh. This prevents a bad
+# network/API response from becoming part of a download path or URL.
 SKINK_VERSION="${SKINK_VERSION#v}"
+if ! [[ "$SKINK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    fail "Invalid Skink release version '${SKINK_VERSION}'"
+fi
 
 info "Installing Skink version ${SKINK_VERSION}"
 
@@ -389,10 +392,46 @@ info "Installing to ${SKINK_PREFIX}..."
 
 mkdir -p "$SKINK_PREFIX"
 
-# Extract into a temp staging dir, then move into place
+# Extract into a temp staging dir, then move into place. Validate every
+# archive member first: release tarballs should contain only regular files
+# and directories beneath the extraction root. Rejecting absolute paths,
+# parent traversal, and link members prevents a malicious or corrupt archive
+# from writing outside the staging directory (the same tar-slip class fixed
+# in scales, VULN-21).
+validate_archive_members() {
+    local archive="$1"
+    local verbose_listing member type path
+    verbose_listing="$(tar -tvzf "$archive" 2>/dev/null)" || return 1
+    while IFS= read -r member; do
+        [[ -z "$member" ]] && continue
+        type="${member:0:1}"
+        # bsdtar and GNU tar both use the first column for the entry type.
+        # Accept directories and regular files only; symlinks/hardlinks can
+        # point outside the extraction root even when their names look safe.
+        case "$type" in
+            d|-) ;;
+            *) return 2 ;;
+        esac
+        # Strip the metadata columns. GNU tar's verbose format is:
+        #   type+perms user/group size date time path
+        # so the path is the sixth whitespace-separated field onward.
+        path="$(printf '%s\n' "$member" | awk '{for (i=6; i<=NF; i++) { if (i > 6) printf " "; printf "%s", $i }}')"
+        path="${path#./}"
+        [[ -z "$path" || "$path" == "." ]] && continue
+        case "$path" in
+            /*|..|../*|*/..|*/../*|*//*|*:*) return 4 ;;
+        esac
+    done <<< "$verbose_listing"
+    return 0
+}
+
 STAGING="${TMPDIR}/staging"
 mkdir -p "$STAGING"
-tar -xzf "$ARCHIVE_PATH" -C "$STAGING"
+if ! validate_archive_members "$ARCHIVE_PATH"; then
+    fail "Archive ${ARCHIVE_NAME} contains unsafe or unsupported members; refusing extraction"
+fi
+tar -xzf "$ARCHIVE_PATH" -C "$STAGING" --no-same-owner --no-same-permissions 2>/dev/null \
+    || tar -xzf "$ARCHIVE_PATH" -C "$STAGING"
 
 # Expected archive layout:
 #   skink              (compiler binary)
@@ -543,6 +582,20 @@ if [[ "$UPDATE_SHELL_RC" -eq 1 ]]; then
         echo "  export PATH=\"${SKINK_BIN_DIR}:\$PATH\""
         echo ""
     fi
+fi
+
+# ============================================================================
+# Post-install verification
+# ============================================================================
+
+# Fail closed if the installed compiler cannot execute at all. This catches
+# wrong-architecture archives, truncated copies, and missing runtime linkage
+# before the user discovers them in a later shell.
+if [[ ! -x "${SKINK_BIN_DIR}/skink" ]]; then
+    fail "Installed compiler is missing or not executable: ${SKINK_BIN_DIR}/skink"
+fi
+if ! SKINK_HOME="$SKINK_HOME_DIR" "${SKINK_BIN_DIR}/skink" -v >/dev/null 2>&1; then
+    fail "Installed compiler failed its post-install 'skink -v' smoke check"
 fi
 
 # ============================================================================

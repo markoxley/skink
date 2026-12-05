@@ -19,7 +19,9 @@
 //          (#37 follow-ups), and non-decimal integer literals inside
 //          int64/uint64 casts (#44).
 //
-// Licensed under the Apache License, Version 2.0.
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 
 module compiler_fixes_test
 
@@ -41,12 +43,14 @@ struct Scores {
     table: map[string]int
 }
 
+// newScores returns a heap-allocated Scores with an initialized table map.
 fn newScores() -> *Scores {
     s := &Scores{}
     s.table = make(map[string]int)
     return s
 }
 
+// bump increments the counter stored at key k in map m.
 fn bump(m: map[string]int, k: string) {
     m[k] = m[k] + 1
 }
@@ -121,6 +125,7 @@ pub fn TestMapStorePtr() {
     testing.AssertEqualString("gamma", m["c"].name, "fn result store")
 }
 
+// newHormone returns a heap-allocated Hormone with the given name and effective value.
 fn newHormone(name: string, eff: int) -> *Hormone {
     return &Hormone{name: name, effective: eff}
 }
@@ -201,6 +206,7 @@ struct SpawnWorker {
     done: chan<int>
 }
 
+// loop sends 42 on the worker's unbuffered done channel — would deadlock if spawn were synchronous.
 pub fn loop(self: *SpawnWorker) {
     // Unbuffered send: a synchronous spawn would deadlock here.
     self.done <- 42
@@ -454,6 +460,7 @@ fn helper() -> int {
     return 2
 }
 
+// TestPrivateFnCollision verifies a local private function shadows a same-named private function in an imported module.
 pub fn TestPrivateFnCollision() {
     testing.AssertEqualInt(2, helper(), "local private helper wins")
     testing.AssertEqualInt(7, regress_helper.PrivateFactor(), "module's own helper used there")
@@ -468,6 +475,7 @@ struct Term {
     id:   int
 }
 
+// reassignParam reassigns a by-value struct param — verifies the caller's shared heap fields are not released.
 fn reassignParam(t: Term) -> Term {
     // Reassigning a by-value struct param must not release the caller's
     // shared heap fields — params are owned copies.
@@ -851,7 +859,9 @@ fn escClobber(depth: int) -> int {
     if depth <= 0 {
         return 0
     }
-    marker := depth*2654435761 + 777
+    // 265443576 fits int32: the wider 2654435761 exceeded the inferred
+    // int range and is rejected by the checker's literal range rules.
+    marker := depth*265443576 + 777
     return escClobber(depth - 1) + 1 + marker - marker
 }
 
@@ -875,6 +885,7 @@ pub fn TestEscapedScalarLocal() {
 struct EscBox {
     v: int
 }
+// TestAddressOfWriteThrough verifies writes through a struct pointer are visible to the variable and vice versa.
 pub fn TestAddressOfWriteThrough() {
     var b EscBox
     p := &b
@@ -889,6 +900,7 @@ pub fn TestAddressOfWriteThrough() {
 fn bumpPtr(p: *int) {
     *p = *p + 1
 }
+// TestEscapedIntMutation verifies mutations through &x on an escaped int local are visible at the call site.
 pub fn TestEscapedIntMutation() {
     x := 10
     bumpPtr(&x)
@@ -990,6 +1002,7 @@ struct closureBox {
     val: int
 }
 
+// TestClosureStructField verifies closures capturing a struct can read and write its fields.
 pub fn TestClosureStructField() {
     b := closureBox{val: 7}
     setVal := fn(v: int) { b.val = v }
@@ -1011,6 +1024,7 @@ struct reg32Inner {
     v: int
 }
 
+// reg32Outer holds a pointer to reg32Inner — fixture for nested-pointer regression tests.
 struct reg32Outer {
     inner: *reg32Inner
 }
@@ -1266,6 +1280,7 @@ pub fn TestClosureInSliceCall() {
 // after the helper returns.
 var deferCapSeen: string
 
+// deferCapStore records a string into deferCapSeen — sink for defer-capture tests.
 fn deferCapStore(s: string) {
     deferCapSeen = s
 }
@@ -1290,6 +1305,7 @@ pub fn TestDeferCapturingLiteral() {
 // deferBlockSeen records the value a block-scoped deferred literal reads.
 var deferBlockSeen: string
 
+// deferBlockCapStore records a string into deferBlockSeen — sink for defer-block capture tests.
 fn deferBlockCapStore(s: string) {
     deferBlockSeen = s
 }
@@ -1318,6 +1334,7 @@ pub fn TestDeferBlockCapture() {
 var deferLoopCount: int
 var deferLoopSum: int
 
+// deferLoopSink accumulates count and sum — sink for defers inside loops.
 fn deferLoopSink(v: int) {
     deferLoopCount = deferLoopCount + 1
     deferLoopSum = deferLoopSum + v
@@ -1347,6 +1364,7 @@ pub fn TestDeferLoopAccumulates() {
 // deferOrderLog accumulates the order deferred calls run in.
 var deferOrderLog: string
 
+// deferOrderSink appends to deferOrderLog — records defer execution order.
 fn deferOrderSink(s: string) {
     deferOrderLog = str.Concat(deferOrderLog, s)
 }
@@ -1706,6 +1724,7 @@ struct nilSliceBox {
     pairs: []nilPair
 }
 
+// nilPair is a two-string struct fixture for nil-comparison regression tests.
 struct nilPair {
     a: string
     b: string
@@ -1892,6 +1911,7 @@ pub fn TestPrintMultiArg() {
     fs.Remove(path)
 }
 
+// MapAndSetFieldHolder is a fixture struct with map and set fields (comp_error.md #138 regression).
 struct MapAndSetFieldHolder {
     scores: map[string]int16
     flags: set<int16>
@@ -1948,6 +1968,7 @@ enum CFKind {
     CFKindB
 }
 
+// takeKind returns its CFKind enum argument as an int — exercises enum parameter passing.
 fn takeKind(k: CFKind) -> int {
     return k
 }
@@ -1985,6 +2006,7 @@ fn mkFwdCfg() -> (FwdCfg, errors.Error) {
     return FwdCfg{port: 42}, errors.None()
 }
 
+// FwdCfg is a small config fixture struct holding a port number.
 struct FwdCfg {
     port: int
 }
@@ -2031,6 +2053,7 @@ struct TupleBox {
 var cfTupleGlobal TupleBox
 var cfTupleFlag bool
 
+// mkTuplePair returns a (TupleBox, bool) multi-value pair for tuple destructuring tests.
 fn mkTuplePair() -> (TupleBox, bool) {
     return TupleBox{v: 42}, true
 }

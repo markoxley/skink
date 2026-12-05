@@ -11,17 +11,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module reflect
 
@@ -330,24 +322,31 @@ pub fn Alloc(n: int64) -> int64 {
 pub fn ReadInt(addr: int64) -> int {
     return reflect_get_int(addr, 0)
 }
+// ReadInt8 reads the int8 value stored at raw address addr.
 pub fn ReadInt8(addr: int64) -> int {
     return reflect_get_int8(addr, 0)
 }
+// ReadInt16 reads the int16 value stored at raw address addr.
 pub fn ReadInt16(addr: int64) -> int {
     return reflect_get_int16(addr, 0)
 }
+// ReadInt64 reads the int64 value stored at raw address addr.
 pub fn ReadInt64(addr: int64) -> int64 {
     return reflect_get_int64(addr, 0)
 }
+// ReadBool reads the bool value stored at raw address addr.
 pub fn ReadBool(addr: int64) -> bool {
     return reflect_get_bool(addr, 0)
 }
+// ReadFloat reads the float value stored at raw address addr.
 pub fn ReadFloat(addr: int64) -> float {
     return reflect_get_float(addr, 0)
 }
+// ReadString reads the string value stored at raw address addr.
 pub fn ReadString(addr: int64) -> string {
     return reflect_get_string(addr, 0)
 }
+// ReadPtr reads the pointer value (as int64) stored at raw address addr.
 pub fn ReadPtr(addr: int64) -> int64 {
     return reflect_get_int64(addr, 0)
 }
@@ -357,24 +356,31 @@ pub fn ReadPtr(addr: int64) -> int64 {
 pub fn WriteInt(addr: int64, val: int) {
     reflect_set_int(addr, 0, val)
 }
+// WriteInt8 writes val as an int8 at raw address addr.
 pub fn WriteInt8(addr: int64, val: int) {
     reflect_set_int8(addr, 0, val)
 }
+// WriteInt16 writes val as an int16 at raw address addr.
 pub fn WriteInt16(addr: int64, val: int) {
     reflect_set_int16(addr, 0, val)
 }
+// WriteInt64 writes val as an int64 at raw address addr.
 pub fn WriteInt64(addr: int64, val: int64) {
     reflect_set_int64(addr, 0, val)
 }
+// WriteBool writes val as a bool at raw address addr.
 pub fn WriteBool(addr: int64, val: bool) {
     reflect_set_bool(addr, 0, val)
 }
+// WriteFloat writes val as a float at raw address addr.
 pub fn WriteFloat(addr: int64, val: float) {
     reflect_set_float(addr, 0, val)
 }
+// WriteString writes val as a string at raw address addr.
 pub fn WriteString(addr: int64, val: string) {
     reflect_set_string(addr, 0, val)
 }
+// WritePtr writes val as a raw pointer (int64) at address addr.
 pub fn WritePtr(addr: int64, val: int64) {
     reflect_set_int64(addr, 0, val)
 }

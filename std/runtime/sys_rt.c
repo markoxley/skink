@@ -12,17 +12,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 // sys_rt.c — Platform introspection runtime for Skink.
 //
@@ -226,6 +218,7 @@ int setenv(const char *name, const char *value, int overwrite) {
   return SetEnvironmentVariableA(name, value) ? 0 : -1;
 }
 
+// unsetenv removes a variable from the environment (Windows shim via SetEnvironmentVariableA).
 int unsetenv(const char *name) {
   return SetEnvironmentVariableA(name, NULL) ? 0 : -1;
 }

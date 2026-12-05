@@ -5,28 +5,61 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/crypto.skink
-// Purpose: Cryptographic hash functions (MD5, SHA1, SHA256, HMAC-SHA256)
-//          and hex encoding utilities backed by OpenSSL.
+// Purpose: Cryptographic hash functions (MD5, SHA1, SHA256, HMAC-SHA256),
+//          password hashing (PBKDF2-HMAC-SHA256), OS-entropy random bytes,
+//          constant-time comparison, and hex encoding utilities backed by
+//          OpenSSL.
+//
+// Password hashing design notes:
+//   - PBKDF2-HMAC-SHA256 is used instead of Argon2/bcrypt because neither
+//     Argon2 nor bcrypt is available in OpenSSL/libcrypto (the stdlib's
+//     only crypto link dependency) and adding a third-party crypto library
+//     is out of scope. PBKDF2 with 600,000 iterations is the OWASP 2023
+//     recommendation for PBKDF2-HMAC-SHA256 and is adequate when memory-
+//     hard functions are unavailable, but Argon2id is preferable where a
+//     suitable binding exists.
+//   - NUL-byte limitation: password length is measured with strlen, so a
+//     password containing an embedded NUL byte is silently truncated at
+//     the first NUL (same limitation as the other strlen-based APIs in
+//     this module). Non-ASCII UTF-8 bytes are fine — only NUL truncates.
+//     RandomBytes/SecureCompare outputs may themselves contain NUL bytes;
+//     they are raw byte strings and must be handled with explicit lengths
+//     (Skink_mem_byte), never strlen/str.Len.
+//
+// MD5/SHA-1 retention note (review decision): Md5/Md5Hex/Sha1/Sha1Hex
+// remain in the public API — deprecated for security use — because they
+// are required for protocol compatibility, not because they are safe.
+// The PostgreSQL wire protocol's MD5 password authentication REQUIRES
+// MD5 (std/pg), and both hashes remain in wide use as non-security
+// checksums/content identifiers. They must never be used for password
+// storage, signatures, or integrity protection: use HashPassword,
+// HMAC-SHA256, or Sha256 for those. This is a documented exception to
+// the "no broken primitives" rule, matching how OpenSSL itself ships
+// them.
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 module crypto
 
 import "std/str"
 import "std/libc"
+import "std/base64"
+import "std/strconv"
 
 extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+// External OpenSSL declarations for password hashing, randomness, and
+// constant-time comparison. EVP_sha256 returns a pointer to the static
+// SHA-256 EVP_MD method table; pointers are passed as Skink strings
+// (i8*) following the pattern in std/encrypt.skink.
+extern fn EVP_sha256() -> string
+extern fn PKCS5_PBKDF2_HMAC(pass: string, passlen: int, salt: string, saltlen: int, iter: int, digest: string, keylen: int, out: string) -> int
+extern fn RAND_bytes(buf: string, num: int) -> int
+extern fn CRYPTO_memcmp(a: string, b: string, len: int64) -> int
 
 // External OpenSSL hash function declarations.
 extern fn MD5(d: string, n: int64, md: string) -> string
@@ -168,6 +201,193 @@ pub fn HmacSha256(key: string, message: string) -> string {
 // HexEncode encodes raw bytes to a lowercase hex string.
 pub fn HexEncode(data: string, length: int) -> string {
     return bytesToHex(data, length)
+}
+
+// pbkdf2Iterations is the OWASP 2023 recommended iteration count for
+// PBKDF2-HMAC-SHA256 password hashing (see the module header for why
+// PBKDF2 is used instead of Argon2).
+const pbkdf2Iterations = 600000
+
+// pbkdf2MaxIterations caps the iteration count VerifyPassword will honor
+// from a stored hash. Without a cap, a maliciously crafted encoded string
+// could specify billions of iterations and hang the verifier for hours
+// (denial of service). 10 million is ~17x the current default, leaving
+// ample headroom for future upgrades while bounding recompute time to a
+// handful of seconds.
+const pbkdf2MaxIterations = 10000000
+
+// pbkdf2SaltLen is the salt length in bytes for HashPassword.
+const pbkdf2SaltLen = 32
+
+// pbkdf2KeyLen is the derived key length in bytes for HashPassword.
+const pbkdf2KeyLen = 32
+
+// RandomBytes returns n bytes of OS-cryptographic randomness from OpenSSL
+// RAND_bytes (which seeds itself from the OS entropy source, e.g.
+// getrandom(2)//dev/urandom on Linux). Returns "" if n <= 0 or if the
+// CSPRNG fails.
+//
+// BINARY SAFETY: the returned string is raw binary — it may contain NUL
+// bytes, so str.Len/strlen on it is unreliable. Track n yourself and
+// access individual bytes with Skink_mem_byte. The buffer is NUL-
+// terminated at index n (one extra byte allocated) so accidental strlen
+// use can never read out of bounds, but the terminator is NOT part of
+// the random output.
+pub fn RandomBytes(n: int) -> string {
+    if n <= 0 {
+        return ""
+    }
+    buf := libc.malloc(n + 1)
+    if RAND_bytes(buf, n) != 1 {
+        libc.free(buf)
+        return ""
+    }
+    // NUL-terminate one past the end so the raw bytes can be carried in a
+    // Skink string without risking unterminated-string overreads.
+    Skink_mem_write_byte(buf, int64(n), 0)
+    return buf
+}
+
+// SecureCompare compares two byte strings in constant time and returns
+// true iff they are equal. Uses OpenSSL CRYPTO_memcmp.
+//
+// LENGTH-LEAK CAVEAT: if the lengths differ the function returns false
+// immediately, so the equality of lengths is not secret — this matches
+// the behavior of virtually all constant-time compare APIs (Go's
+// subtle.ConstantTimeCompare, libsodium, etc.). When comparing fixed-
+// length values such as password-hash fields this leaks nothing. Both
+// strings are measured with strlen, so do not use this on raw binary
+// blobs containing NUL bytes.
+pub fn SecureCompare(a: string, b: string) -> bool {
+    la := str.Len(a)
+    lb := str.Len(b)
+    if la != lb {
+        return false
+    }
+    if la == 0 {
+        // Both empty — equal. (CRYPTO_memcmp with len 0 would also
+        // return 0, but avoid passing zero length through externs.)
+        return true
+    }
+    return CRYPTO_memcmp(a, b, int64(la)) == 0
+}
+
+// HashPassword hashes a password with PBKDF2-HMAC-SHA256 and returns a
+// self-contained encoded string in the format:
+//
+//     pbkdf2$sha256$<iterations>$<base64-salt>$<base64-hash>
+//
+// with a random 32-byte salt, a 32-byte derived key, and 600,000
+// iterations (the OWASP 2023 recommendation for PBKDF2-HMAC-SHA256).
+// Salt and hash are standard Base64 (RFC 4648, 44 chars each including
+// padding). Every call produces a different encoding because the salt is
+// freshly randomized. VerifyPassword validates passwords against this
+// format. Note: the password length is measured with strlen — passwords
+// containing embedded NUL bytes are silently truncated at the first NUL
+// (see module header).
+pub fn HashPassword(password: string) -> string {
+    // Call RAND_bytes directly rather than reusing RandomBytes: the
+    // CSPRNG-failure sentinel ("") would be indistinguishable from a
+    // valid random salt that happens to start with a NUL byte when
+    // compared with strcmp-based str.Equal (1-in-256 nondeterministic
+    // failure). Here the return code is unambiguous.
+    salt := libc.malloc(pbkdf2SaltLen + 1)
+    if RAND_bytes(salt, pbkdf2SaltLen) != 1 {
+        libc.free(salt)
+        // CSPRNG failure — cannot hash securely.
+        return ""
+    }
+    Skink_mem_write_byte(salt, int64(pbkdf2SaltLen), 0)
+    derived := libc.malloc(pbkdf2KeyLen)
+    rc := PKCS5_PBKDF2_HMAC(password, str.Len(password), salt, pbkdf2SaltLen, pbkdf2Iterations, EVP_sha256(), pbkdf2KeyLen, derived)
+    if rc != 1 {
+        OPENSSL_cleanse(derived, int64(pbkdf2KeyLen))
+        libc.free(derived)
+        libc.free(salt)
+        return ""
+    }
+    encoded := str.Concat("pbkdf2$sha256$", strconv.Itoa(pbkdf2Iterations))
+    encoded = str.Concat(encoded, "$")
+    encoded = str.Concat(encoded, base64.Encode(salt, pbkdf2SaltLen))
+    encoded = str.Concat(encoded, "$")
+    encoded = str.Concat(encoded, base64.Encode(derived, pbkdf2KeyLen))
+    // The derived key is password-equivalent secret material in raw form;
+    // scrub it before freeing — only its Base64 encoding survives.
+    OPENSSL_cleanse(derived, int64(pbkdf2KeyLen))
+    libc.free(derived)
+    libc.free(salt)
+    return encoded
+}
+
+// VerifyPassword checks a password against an encoded string produced by
+// HashPassword. It parses the format
+// `pbkdf2$sha256$<iterations>$<base64-salt>$<base64-hash>`, recomputes
+// the derived key with the iteration count stored in the encoding (so
+// future upgrades of the default remain compatible), and compares in
+// constant time. Returns false — never crashes — for any malformed input:
+// wrong prefix or algorithm, wrong field count, non-numeric/zero/negative
+// iterations, iterations above the 10-million safety cap, wrong salt/hash
+// lengths, or corrupted Base64.
+pub fn VerifyPassword(password: string, encoded: string) -> bool {
+    parts := str.Split(encoded, "$")
+    if len(parts) != 5 {
+        return false
+    }
+    if str.Equal(parts[0], "pbkdf2") == false {
+        return false
+    }
+    if str.Equal(parts[1], "sha256") == false {
+        return false
+    }
+    iters, ok := strconv.ParseInt(parts[2])
+    if ok == false {
+        return false
+    }
+    // Reject non-positive iterations and anything above the DoS cap
+    // before spending any compute.
+    if iters <= 0 || iters > pbkdf2MaxIterations {
+        return false
+    }
+    saltB64 := parts[3]
+    hashB64 := parts[4]
+    // 32 bytes encode to exactly 44 Base64 characters (with padding);
+    // checking the encoded length avoids inspecting binary decoded output
+    // (whose length is invisible to strlen when it contains NULs).
+    if str.Len(saltB64) != 44 || str.Len(hashB64) != 44 {
+        return false
+    }
+    salt, err := base64.Decode(saltB64)
+    if err.message != "" {
+        return false
+    }
+    // Validate the stored hash field is well-formed Base64. Note the
+    // decoded length is NOT checked with str.Len: the decoded bytes are
+    // raw binary and strlen would truncate at the first interior NUL,
+    // nondeterministically rejecting genuine hashes. The 44-char encoded
+    // length check above already constrains the decoded size, and the
+    // final comparison happens on Base64 encodings, so a non-canonical
+    // decoding can never produce a false positive.
+    dummy, err2 := base64.Decode(hashB64)
+    if err2.message != "" {
+        return false
+    }
+    derived := libc.malloc(pbkdf2KeyLen)
+    rc := PKCS5_PBKDF2_HMAC(password, str.Len(password), salt, pbkdf2SaltLen, iters, EVP_sha256(), pbkdf2KeyLen, derived)
+    libc.free(salt)
+    libc.free(dummy)
+    if rc != 1 {
+        OPENSSL_cleanse(derived, int64(pbkdf2KeyLen))
+        libc.free(derived)
+        return false
+    }
+    // Constant-time comparison over the Base64 encodings rather than the
+    // raw bytes: Base64 is injective and both sides are fixed-length ASCII
+    // (no NUL bytes), so this is exactly as strong as comparing the raw
+    // keys and avoids strlen pitfalls on binary data.
+    recomputedB64 := base64.Encode(derived, pbkdf2KeyLen)
+    OPENSSL_cleanse(derived, int64(pbkdf2KeyLen))
+    libc.free(derived)
+    return SecureCompare(recomputedB64, hashB64)
 }
 
 // bytesToHex converts each byte in data to two lowercase hex characters.

@@ -6,6 +6,7 @@ module main
 
 import "../escape_attempt"
 
+// main exercises the rejected construct (expect: cannot resolve import).
 fn main() -> int {
     println("hi")
     return 0

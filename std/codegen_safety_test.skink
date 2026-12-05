@@ -20,17 +20,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module main
 
@@ -93,12 +85,14 @@ fn cgReturnCast(v: int) -> string {
 // sprintf that overflowed on large doubles (VULN-02).
 extern fn Skink_format_double_f(v: float) -> string
 
+// testCastOverflow verifies string(float) formatting uses exact snprintf-probed buffers, not a fixed 32-byte stack buffer.
 fn testCastOverflow() {
     // %f of 1e300 is ~309 bytes — far past the old 32-byte stack buffer.
     s := Skink_format_double_f(1e300)
     cgCheck(str.Len(s) > 300, str.Concat("format(1e300) truncated: len=", strconv.Itoa(str.Len(s))))
 }
 
+// testCastLifetime verifies string(int) results survive return and that repeated casts in a loop do not corrupt the stack.
 fn testCastLifetime() {
     s := cgReturnCast(42)
     cgCheck(str.Equal(s, "42"), str.Concat("returned string(42) == ", s))
@@ -122,11 +116,13 @@ fn mkNegInt() {
     a[0] = 1
 }
 
+// mkNegI64 allocates a slice with a negative length — must panic (make-safety regression).
 fn mkNegI64() {
     a := make([]int64, -5)
     a[0] = 1
 }
 
+// mkOverflow allocates a 4 GiB slice whose byte count wrapped to 0 in the old i32 multiply; verifies the i64 byte-count fix.
 fn mkOverflow() {
     // 2^29 * 8 bytes = 4 GiB: wrapped to 0 in the old i32 mul, giving a
     // 0-byte allocation under a 536M-element header. With the fix the
@@ -143,6 +139,7 @@ fn mkOverflow() {
     }
 }
 
+// testMakeSafety verifies negative-length make() panics, normal allocation still works, and huge allocations are not truncated.
 fn testMakeSafety() {
     cgExpectPanic(mkNegInt, "make([]int, -1) must panic")
     cgExpectPanic(mkNegI64, "make([]int64, -5) must panic")
@@ -157,10 +154,14 @@ fn testMakeSafety() {
 
 var cgArr = []int{10, 20, 30, 40}
 
+// idxZero reads arr[^0] — indexes one past the end and must panic.
 fn idxZero() { _ = cgArr[^0] }
+// idxTooFar reads arr[^5] on a len-4 slice — lands before the start and must panic.
 fn idxTooFar() { _ = cgArr[^5] }
+// idxNeg reads arr[^(-2)] — negative from-end index must panic.
 fn idxNeg() { _ = cgArr[^(-2)] }
 
+// testFromEnd verifies arr[^i] bounds checking on reads for zero, too-far, and negative indices, plus correct in-range values.
 fn testFromEnd() {
     // arr[^i] lowers to arr[len-i]: i==0 and negatives land past the
     // end, i>len lands before the start — all must panic now.
@@ -171,6 +172,7 @@ fn testFromEnd() {
     cgCheck(cgArr[^4] == 10, "arr[^4] on len-4 != first element")
 }
 
+// testFromEndString verifies string from-end indexing and in-range arr[^i] writes.
 fn testFromEndString() {
     s := "abc"
     cgCheck(s[^1] == 99, "s[^1] != 'c'")
@@ -179,6 +181,7 @@ fn testFromEndString() {
     cgCheck(cgArr[3] == 99, "arr[^1] write broken")
 }
 
+// main runs all codegen-safety checks and reports failures.
 fn main() -> int {
     testCastOverflow()
     testCastLifetime()

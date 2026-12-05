@@ -1,8 +1,10 @@
 // expect: method value
 module main
+// C is a fixture type for this compile-fail test (expect: method value).
 struct C { x: int
     fn Get(self: C) -> int { return self.x }
 }
+// main exercises the rejected construct (expect: method value).
 fn main() -> int {
     c := C{x: 7}
     f := c.Get

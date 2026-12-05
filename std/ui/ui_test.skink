@@ -27,6 +27,7 @@ import "std/str"
 // video driver and software renderer on headless machines.
 extern fn setenv(k: string, v: string, overwrite: int) -> int
 
+// headless forces SDL into dummy video/render/audio drivers so tests run without a display.
 fn headless() {
     setenv("SDL_VIDEODRIVER", "dummy", 1)
     setenv("SDL_RENDER_DRIVER", "software", 1)
@@ -39,6 +40,7 @@ fn headless() {
 
 var obsHits = 0
 
+// obsHit increments the observable-callback hit counter.
 fn obsHit() {
     obsHits = obsHits + 1
 }
@@ -157,9 +159,11 @@ pub fn TestSliceModel() {
 
 var fmCalls = 0
 
+// fmCount returns the fixed row count for the function-model table test.
 fn fmCount() -> int {
     return 4
 }
+// fmCell returns the cell text for row r, column c and counts calls.
 fn fmCell(r: int, c: int) -> string {
     fmCalls = fmCalls + 1
     return str.Concat(strconv.Itoa(r), str.Concat(":", strconv.Itoa(c)))

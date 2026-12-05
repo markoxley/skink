@@ -1,5 +1,6 @@
 // expect: panic() argument must be string
 module main
+// main exercises the rejected construct (expect: panic() argument must be string).
 fn main() -> int {
     panic(42)
     return 0

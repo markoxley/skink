@@ -1,6 +1,8 @@
 // expect: duplicate
 module main
+// D is a fixture type for this compile-fail test (expect: duplicate).
 struct D { x: int x: int }
+// main exercises the rejected construct (expect: duplicate).
 fn main() -> int {
     d := D{x: 1}
     return 0

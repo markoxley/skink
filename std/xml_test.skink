@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module xml_test
 
@@ -283,5 +275,204 @@ pub fn TestXmlAutoAPIRoundTrip() {
     }
     if len(dst.tags) != 2 || str.Equal(dst.tags[1], "y") == false {
         Errorf("round trip should preserve the repeated elements")
+    }
+}
+
+// --- Exact numeric precision regressions ---
+// Guard the comp_error.md #161-class defect as applied to XML: float
+// fields were marshalled with FormatFloat(f, 17) — 17 FRACTION digits,
+// not significant digits — so tiny magnitudes (|x| < ~1e-17) collapsed
+// to all-zero output (total data loss) and ordinary values ballooned
+// into noise digits. Integers were already exact in text form; these
+// tests pin that down at the int64 extremes. Mirrors the json/yaml
+// precision suites.
+
+// xmlBigExpect builds 9007199254740993 (2^53 + 2, not exactly
+// representable in float64) from parts — integer literals this large
+// are risky in the current compiler.
+fn xmlBigExpect() -> int64 {
+    return int64(9007199) * int64(1000000000) + int64(254740993)
+}
+
+// xmlMaxExpect builds math.MaxInt64 (9223372036854775807) from parts.
+fn xmlMaxExpect() -> int64 {
+    return int64(922337203685477580) * int64(10) + int64(7)
+}
+
+// XmlInt64Box exercises the struct marshal/unmarshal path for int64
+// fields, both as elements and as an attribute.
+pub struct XmlInt64Box {
+    id: int64
+    ts: int64
+    [xml(attr)]
+    ver: int64
+}
+
+// TestXmlStructInt64Precision guards exact int64 round-trips through
+// element text and attribute values: XML numbers live in text content,
+// which is exact decimal end to end, so values beyond 2^53 and at the
+// int64 extremes must survive verbatim.
+pub fn TestXmlStructInt64Precision() {
+    var src XmlInt64Box
+    src.id = xmlBigExpect()
+    src.ts = xmlMaxExpect()
+    src.ver = -xmlMaxExpect() - int64(1)
+    s, err := xml.Marshal(&src)
+    if err.message != "" {
+        Errorf("Marshal should succeed")
+        return
+    }
+    if str.Contains(s, "9007199254740993") == false {
+        Errorf("marshal should emit exact beyond-2^53 digits, got " + s)
+    }
+    if str.Contains(s, "9223372036854775807") == false {
+        Errorf("marshal should emit exact maxInt64 digits, got " + s)
+    }
+    if str.Contains(s, "-9223372036854775808") == false {
+        Errorf("marshal should emit exact minInt64 digits in the attribute, got " + s)
+    }
+    var dst XmlInt64Box
+    err = xml.UnmarshalInto(s, &dst)
+    if err.message != "" {
+        Errorf("UnmarshalInto should succeed on own output")
+        return
+    }
+    if dst.id != xmlBigExpect() {
+        Errorf("beyond-2^53 int64 element should round-trip exactly")
+    }
+    if dst.ts != xmlMaxExpect() {
+        Errorf("maxInt64 element should round-trip exactly")
+    }
+    if dst.ver != -xmlMaxExpect()-int64(1) {
+        Errorf("minInt64 attribute should round-trip exactly")
+    }
+}
+
+// TestXmlBeyondInt64 guards the documented behavior for integer text
+// outside the int64 range: XML text can carry the digits losslessly,
+// but an int64 field cannot, so UnmarshalInto reports a parse error
+// rather than silently truncating or saturating (a deliberate deviation
+// from json/yaml's saturation — xml has no Value tree preserving the
+// lexeme, so erroring is the only honest outcome).
+pub fn TestXmlBeyondInt64() {
+    var dst XmlInt64Box
+    err := xml.UnmarshalInto("<XmlInt64Box><id>99999999999999999999999</id></XmlInt64Box>", &dst)
+    if err.message == "" {
+        Errorf("beyond-int64 element text should error, not silently corrupt")
+    }
+}
+
+// XmlFloatBox exercises the struct marshal/unmarshal path for float
+// fields.
+pub struct XmlFloatBox {
+    a: float
+    b: float
+    c: float
+    d: float
+    tiny: float
+}
+
+// TestXmlFloatRoundTrip guards the shortest-round-trip float formatting
+// regression: every finite float64 must round-trip exactly through
+// element text, in its shortest decimal form.
+pub fn TestXmlFloatRoundTrip() {
+    var src XmlFloatBox
+    src.a = 0.1
+    src.b = 3.141592653589793
+    src.c = 1.5e300
+    src.d = -2.5e-10
+    src.tiny = 1e-20
+    s, err := xml.Marshal(&src)
+    if err.message != "" {
+        Errorf("Marshal should succeed")
+        return
+    }
+    // Shortest-form checks: no noise digits, no collapse to zero.
+    if str.Contains(s, "<a>0.1</a>") == false {
+        Errorf("0.1 should marshal in shortest form, got " + s)
+    }
+    if str.Contains(s, "0.10000000000000001") {
+        Errorf("0.1 must not balloon into noise digits, got " + s)
+    }
+    if str.Contains(s, "<tiny>0</tiny>") {
+        Errorf("1e-20 must not collapse to zero (the old 17-fraction-digit bug), got " + s)
+    }
+    var dst XmlFloatBox
+    err = xml.UnmarshalInto(s, &dst)
+    if err.message != "" {
+        Errorf("UnmarshalInto should succeed on own output, got " + s)
+        return
+    }
+    if dst.a != 0.1 {
+        Errorf("0.1 should round-trip exactly")
+    }
+    if dst.b != 3.141592653589793 {
+        Errorf("pi should round-trip exactly")
+    }
+    if dst.c != 1.5e300 {
+        Errorf("1.5e300 should round-trip exactly")
+    }
+    if dst.d != -2.5e-10 {
+        Errorf("-2.5e-10 should round-trip exactly")
+    }
+    if dst.tiny != 1e-20 {
+        Errorf("1e-20 should round-trip exactly")
+    }
+}
+
+// XmlScalarBox exercises non-finite float handling plus a float
+// attribute.
+pub struct XmlScalarBox {
+    [xml(attr)]
+    ratio: float
+    val: float
+}
+
+// TestXmlNonFinite guards the XML-specific deviation from json: NaN and
+// infinities marshal in the XML Schema xs:double lexical forms
+// ("NaN"/"INF"/"-INF") and parse back into the same non-finite values.
+pub fn TestXmlNonFinite() {
+    z := 0.0
+    var src XmlScalarBox
+    src.ratio = 1.0 / z
+    src.val = z / z
+    s, err := xml.Marshal(&src)
+    if err.message != "" {
+        Errorf("Marshal should succeed")
+        return
+    }
+    if str.Contains(s, "ratio=\"INF\"") == false {
+        Errorf("+Inf attribute should marshal as INF, got " + s)
+    }
+    if str.Contains(s, "<val>NaN</val>") == false {
+        Errorf("NaN element should marshal as NaN, got " + s)
+    }
+    var dst XmlScalarBox
+    err = xml.UnmarshalInto(s, &dst)
+    if err.message != "" {
+        Errorf("non-finite values should parse back")
+        return
+    }
+    if dst.val == dst.val {
+        Errorf("NaN should round-trip as NaN")
+    }
+    if dst.ratio * 0.0 == 0.0 {
+        Errorf("INF should round-trip as an infinite value")
+    }
+    // Negative infinity through element text.
+    var neg XmlFloatBox
+    neg.a = -1.0 / z
+    s2, _ := xml.Marshal(&neg)
+    if str.Contains(s2, "<a>-INF</a>") == false {
+        Errorf("-Inf should marshal as -INF, got " + s2)
+    }
+    var dst2 XmlFloatBox
+    err2 := xml.UnmarshalInto(s2, &dst2)
+    if err2.message != "" {
+        Errorf("-INF should parse back")
+        return
+    }
+    if dst2.a >= 0.0 || dst2.a * 0.0 == 0.0 {
+        Errorf("-INF should round-trip as negative infinity")
     }
 }

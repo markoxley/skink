@@ -117,6 +117,7 @@ pub const MOUSE_RIGHT  = 2  // right mouse button
 // Internal widget-id generator for stateful controls (text edits, trees).
 var uiNextID = 1
 
+// nextID returns a fresh monotonically increasing widget id.
 fn nextID() -> int {
     id := uiNextID
     uiNextID = uiNextID + 1

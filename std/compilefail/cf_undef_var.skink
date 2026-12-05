@@ -1,5 +1,6 @@
 // expect: undefined variable
 module main
+// main exercises the rejected construct (expect: undefined variable).
 fn main() -> int {
     return doesNotExist
 }

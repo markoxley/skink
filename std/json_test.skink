@@ -9,17 +9,9 @@
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module json_test
 
@@ -590,5 +582,274 @@ pub fn TestAutoAPIRoundTrip() {
     }
     if len(dst.tags) != 2 || str.Equal(dst.tags[1], "b") == false {
         Errorf("round trip should preserve the slice field")
+    }
+}
+
+// --- Exact integer precision (numRaw lexeme) regressions ---
+// Guard the comp_error.md #161 defect: JSON numbers were parsed into
+// float64 only, so integers beyond 2^53 lost precision silently and
+// could never be recovered or re-marshalled exactly.
+
+// bigExpect builds 9007199254740993 (2^53 + 2, not exactly representable
+// in float64) from parts — integer literals this large are risky in the
+// current compiler.
+fn bigExpect() -> int64 {
+    return int64(9007199) * int64(1000000000) + int64(254740993)
+}
+
+// maxExpect builds math.MaxInt64 (9223372036854775807) from parts.
+fn maxExpect() -> int64 {
+    return int64(922337203685477580) * int64(10) + int64(7)
+}
+
+// TestInt64Precision guards the big-integer parse regression: the exact
+// digits of {"id": 9007199254740993} must survive parsing (AsInt64) and
+// re-marshalling verbatim.
+pub fn TestInt64Precision() {
+    v, err := json.Unmarshal("{\"id\": 9007199254740993}")
+    if err.message != "" {
+        Errorf("unmarshal should succeed")
+        return
+    }
+    id := json.ObjectGet(v, "id")
+    if json.IsInt(id) == false {
+        Errorf("integer lexeme should report IsInt true")
+    }
+    if json.AsInt64(id) != bigExpect() {
+        Errorf("AsInt64 should recover the exact integer beyond 2^53")
+    }
+    if json.GetInt64(v, "id") != bigExpect() {
+        Errorf("GetInt64 should recover the exact integer beyond 2^53")
+    }
+    if str.Equal(json.RawNumber(id), "9007199254740993") == false {
+        Errorf("RawNumber should preserve the exact source digits")
+    }
+    // Marshal of the whole object must preserve the exact digits.
+    s := json.MarshalValue(v)
+    if str.Contains(s, "9007199254740993") == false {
+        Errorf("marshal should emit the exact integer digits, got " + s)
+    }
+    // FromInt64 must marshal exactly as well.
+    v2 := json.FromInt64(bigExpect())
+    if str.Equal(json.MarshalValue(v2), "9007199254740993") == false {
+        Errorf("FromInt64 should marshal the exact digits")
+    }
+    if json.IsInt(v2) == false {
+        Errorf("FromInt64 value should report IsInt true")
+    }
+    if json.AsInt64(v2) != bigExpect() {
+        Errorf("FromInt64 should round-trip through AsInt64")
+    }
+}
+
+// TestInt64Boundaries guards exact round-trips at the int64 extremes —
+// the values most exposed to float64 approximation and literal-overflow
+// bugs.
+pub fn TestInt64Boundaries() {
+    v, err := json.Unmarshal("{\"v\":9223372036854775807}")
+    if err.message != "" {
+        Errorf("unmarshal max should succeed")
+        return
+    }
+    fv := json.ObjectGet(v, "v")
+    if json.AsInt64(fv) != maxExpect() {
+        Errorf("maxInt64 should parse exactly")
+    }
+    exact, ok := json.AsInt64Ok(fv)
+    if ok == false || exact != maxExpect() {
+        Errorf("maxInt64 should report exact through AsInt64Ok")
+    }
+    s := json.MarshalValue(v)
+    if str.Contains(s, "9223372036854775807") == false {
+        Errorf("maxInt64 should marshal exactly, got " + s)
+    }
+
+    v2, err2 := json.Unmarshal("{\"v\":-9223372036854775808}")
+    if err2.message != "" {
+        Errorf("unmarshal min should succeed")
+        return
+    }
+    fv2 := json.ObjectGet(v2, "v")
+    minExpect := -maxExpect() - int64(1)
+    if json.AsInt64(fv2) != minExpect {
+        Errorf("minInt64 should parse exactly")
+    }
+    // minInt64's magnitude is not representable as a positive int64, so
+    // this guards the negative-accumulation parse path specifically.
+    exactmin, okmin := json.AsInt64Ok(fv2)
+    if okmin == false || exactmin != minExpect {
+        Errorf("minInt64 should report exact through AsInt64Ok")
+    }
+    if str.Equal(json.MarshalValue(json.FromInt64(minExpect)), "-9223372036854775808") == false {
+        Errorf("FromInt64(minInt64) should marshal exactly")
+    }
+    s2 := json.MarshalValue(v2)
+    if str.Contains(s2, "-9223372036854775808") == false {
+        Errorf("minInt64 should marshal exactly, got " + s2)
+    }
+}
+
+// TestBeyondInt64Lexeme guards the documented saturation behavior for
+// integer lexemes outside the int64 range: parsing must not crash, the
+// exact lexeme is preserved verbatim (so no data is ever corrupted on
+// the wire), and AsInt64 saturates while AsInt64Ok reports inexactness.
+pub fn TestBeyondInt64Lexeme() {
+    v, err := json.Unmarshal("99999999999999999999999")
+    if err.message != "" {
+        Errorf("huge integer lexeme should parse without error")
+        return
+    }
+    if str.Equal(json.MarshalValue(v), "99999999999999999999999") == false {
+        Errorf("huge integer lexeme should re-marshal verbatim")
+    }
+    if json.AsInt64(v) != maxExpect() {
+        Errorf("overflowing positive lexeme should saturate to maxInt64")
+    }
+    _, ok := json.AsInt64Ok(v)
+    if ok {
+        Errorf("overflowing lexeme should report inexact through AsInt64Ok")
+    }
+    nv, nerr := json.Unmarshal("-99999999999999999999999")
+    if nerr.message != "" {
+        Errorf("huge negative integer lexeme should parse without error")
+        return
+    }
+    if json.AsInt64(nv) != -maxExpect()-int64(1) {
+        Errorf("overflowing negative lexeme should saturate to minInt64")
+    }
+    if str.Equal(json.MarshalValue(nv), "-99999999999999999999999") == false {
+        Errorf("huge negative lexeme should re-marshal verbatim")
+    }
+}
+
+// TestFloatRoundTrip guards the shortest-round-trip float formatting
+// regression: the old floatToString truncated to ~6 fraction digits (and
+// int32-truncated large integral parts), so almost no float survived a
+// marshal/parse cycle. Every finite float64 must now round-trip exactly.
+pub fn TestFloatRoundTrip() {
+    cases := ["0.1", "1.5e300", "-2.5e-10", "3.141592653589793", "8.25", "0.0001"]
+    for i := 0; i < len(cases); i = i + 1 {
+        src := cases[i]
+        v, err := json.Unmarshal(src)
+        if err.message != "" {
+            Errorf("unmarshal should succeed for " + src)
+            continue
+        }
+        out := json.MarshalValue(v)
+        v2, err2 := json.Unmarshal(out)
+        if err2.message != "" {
+            Errorf("marshal output should reparse for " + src + ": " + out)
+            continue
+        }
+        if json.AsNumber(v2) != json.AsNumber(v) {
+            Errorf("float should round-trip exactly for " + src + ", got " + out)
+        }
+    }
+    // 0.1 must print in its canonical short form.
+    v01, _ := json.Unmarshal("0.1")
+    if str.Equal(json.MarshalValue(v01), "0.1") == false {
+        Errorf("0.1 should marshal as 0.1, got " + json.MarshalValue(v01))
+    }
+    // FromNumber values (no lexeme) use the same exact formatting.
+    if str.Equal(json.MarshalValue(json.FromNumber(1.5)), "1.5") == false {
+        Errorf("FromNumber(1.5) should marshal as 1.5")
+    }
+    if str.Equal(json.MarshalValue(json.FromNumber(42.0)), "42") == false {
+        Errorf("FromNumber(42.0) should marshal as 42")
+    }
+}
+
+// TestMixedArray guards element-wise exactness across integer lexemes,
+// float lexemes, beyond-int64 integers, and negatives in one array.
+pub fn TestMixedArray() {
+    src := "[1, 1.5, 10000000000000000001, -42]"
+    v, err := json.Unmarshal(src)
+    if err.message != "" {
+        Errorf("unmarshal should succeed")
+        return
+    }
+    if json.ArrayLen(v) != 4 {
+        Errorf("array should have 4 elements")
+        return
+    }
+    e0 := json.ArrayGet(v, 0)
+    if json.IsInt(e0) == false || json.AsInt64(e0) != int64(1) {
+        Errorf("element 0 should be exact integer 1")
+    }
+    e1 := json.ArrayGet(v, 1)
+    if json.IsInt(e1) {
+        Errorf("element 1 is a float lexeme and must not report IsInt")
+    }
+    if json.AsNumber(e1) != 1.5 {
+        Errorf("element 1 should be 1.5")
+    }
+    e2 := json.ArrayGet(v, 2)
+    if str.Equal(json.RawNumber(e2), "10000000000000000001") == false {
+        Errorf("element 2 should keep its exact lexeme")
+    }
+    e3 := json.ArrayGet(v, 3)
+    if json.AsInt64(e3) != int64(-42) {
+        Errorf("element 3 should be exact integer -42")
+    }
+    // The whole array re-marshals to the canonical (whitespace-free) form
+    // with every digit intact.
+    out := json.MarshalValue(v)
+    if str.Equal(out, "[1,1.5,10000000000000000001,-42]") == false {
+        Errorf("mixed array should marshal exactly, got " + out)
+    }
+}
+
+// Int64Box exercises the struct marshal/unmarshal path for int64 fields.
+pub struct Int64Box {
+    id: int64
+    ts: int64
+}
+
+// TestStructInt64Field guards the struct-path regression: int64 fields
+// previously passed through float64 in both directions, corrupting
+// values beyond 2^53.
+pub fn TestStructInt64Field() {
+    var src Int64Box
+    src.id = bigExpect()
+    src.ts = maxExpect()
+    s, err := json.MarshalStruct(reflect.TypeOf<Int64Box>(src), int64(&src))
+    if err.message != "" {
+        Errorf("MarshalStruct should succeed")
+        return
+    }
+    if str.Contains(s, "9007199254740993") == false {
+        Errorf("struct marshal should emit exact int64 digits, got " + s)
+    }
+    if str.Contains(s, "9223372036854775807") == false {
+        Errorf("struct marshal should emit exact maxInt64 digits, got " + s)
+    }
+    var dst Int64Box
+    err = json.UnmarshalStruct(s, reflect.TypeOf<Int64Box>(dst), int64(&dst))
+    if err.message != "" {
+        Errorf("UnmarshalStruct should succeed")
+        return
+    }
+    if dst.id != bigExpect() || dst.ts != maxExpect() {
+        Errorf("int64 struct fields should round-trip exactly")
+    }
+    // Negative int64 through the auto API.
+    var neg Int64Box
+    neg.id = -maxExpect() - int64(1)
+    s2, err2 := json.Marshal(&neg)
+    if err2.message != "" {
+        Errorf("Marshal(&neg) should succeed")
+        return
+    }
+    if str.Contains(s2, "-9223372036854775808") == false {
+        Errorf("Marshal(&neg) should emit exact minInt64 digits, got " + s2)
+    }
+    var dst2 Int64Box
+    err2 = json.UnmarshalInto(s2, &dst2)
+    if err2.message != "" {
+        Errorf("UnmarshalInto should succeed")
+        return
+    }
+    if dst2.id != -maxExpect()-int64(1) {
+        Errorf("minInt64 struct field should round-trip exactly")
     }
 }

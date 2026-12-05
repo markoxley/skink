@@ -1,12 +1,28 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/fixture_libmain/libmain.skink
+// Purpose: Fixture for comp_error.md #116: a library module that still carries its own fn main.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
 // libmain.skink — fixture for comp_error.md #116: a library module that
 // still carries its own `fn main`. Importing it into a test binary must
 // not emit a second @_skink_main.
 module libmain
 
+// Value returns the constant 42 — exported library function for the libmain fixture.
 pub fn Value() -> int {
     return 42
 }
 
+// main is the standalone entry point used to verify library/main collision handling.
 fn main() -> int {
     print("libmain standalone entry")
     return 0

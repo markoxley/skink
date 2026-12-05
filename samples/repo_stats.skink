@@ -137,6 +137,7 @@ fn topByLines(stats: []FileStat, n: int) -> []int {
     return picked
 }
 
+// main walks the target tree, fans files out to the worker pool, and prints aggregated statistics.
 fn main() -> int {
     root := "std"
     if os.ArgsCount() > 1 {

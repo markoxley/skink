@@ -5,6 +5,7 @@ module main
 
 enum Shape {
     Circle(float)
+// main exercises the rejected construct (expect: unexpected token in enum body).
 fn main() -> int {
     return 0
 }

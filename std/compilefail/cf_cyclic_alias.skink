@@ -7,6 +7,7 @@ module main
 type AliasA = AliasB
 type AliasB = AliasA
 
+// main exercises the rejected construct (expect: cyclic type alias).
 fn main() -> int {
     return 0
 }

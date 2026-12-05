@@ -10,23 +10,18 @@
 # Author:  Mark Oxley
 # Created: 2026
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
+# SPDX-License-Identifier: MIT
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# See the LICENSE file in the repository root for the full license text.
 
 # Comprehensive test runner for the self-hosted skink-pure compiler.
 # Compiles and runs each *_test.skink file in std/, reporting results.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKINK_HOME="$SCRIPT_DIR"
+# std/ is the canonical SKINK_HOME layout: modules live directly in it and
+# its runtime/ subdirectory supplies the C runtime. This matches installed
+# trees exactly, so the suite no longer exercises a repo-only duplicate.
+SKINK_HOME="$SCRIPT_DIR/std"
 SKINK_BIN="${SKINK:-$SCRIPT_DIR/skink}"
 export SKINK_HOME SKINK_BIN
 # Private results dir via mktemp: the previous fixed /tmp path could be
@@ -47,6 +42,23 @@ elif [ "${VALGRIND:-0}" = "1" ]; then
     echo "VALGRIND mode: running test binaries under valgrind"
 fi
 
+# Coverage mode. SKINK_COV=1 compiles each suite with the compiler's -cov
+# instrumentation. The runtime writes one .skinkcov file per suite into a
+# stable repository-local raw directory; after the suite finishes, skinkcov
+# merges them into summary and LCOV reports. Keeping the output in the repo
+# (rather than the temporary results directory) makes coverage inspectable
+# after the run and gives CI a stable artifact path.
+COV_ARGS=()
+COVERAGE_DIR="${SKINK_COVERAGE_DIR:-$SCRIPT_DIR/coverage}"
+COVERAGE_RAW="$COVERAGE_DIR/raw"
+cov_fail=0
+if [ "${SKINK_COV:-0}" = "1" ]; then
+    COV_ARGS=(-cov)
+    mkdir -p "$COVERAGE_RAW"
+    rm -f "$COVERAGE_RAW"/*.skinkcov
+    echo "Coverage mode: instrumenting tests into $COVERAGE_RAW"
+fi
+
 pass=0
 fail=0
 skip=0
@@ -57,16 +69,17 @@ total_failures=0
 # Get all test files from the chosen SKINK_HOME, scanning subdirectories.
 # Match both the standard "<name>_test.skink" pattern and standalone tests
 # such as "json_test_marshal_string.skink" (which carry _test in the middle).
-test_files=$(find "$SKINK_HOME/std" -type f -name '*_test*.skink' ! -path '*/runtime/*' | sort)
+test_files=$(find "$SKINK_HOME" -type f -name '*_test*.skink' ! -path '*/runtime/*' | sort)
 
 for test_file in $test_files; do
     base=$(basename "$test_file" .skink)
     # Display label includes the path relative to std/ so subdirectory tests
     # (e.g. web/web_test) are distinguishable in the output.
-    rel_to_std=$(echo "$test_file" | sed "s|^$SKINK_HOME/std/||")
+    rel_to_std=$(echo "$test_file" | sed "s|^$SKINK_HOME/||")
     label="${rel_to_std%.skink}"
     # Filesystem-safe slug used for result file names (unique per path).
     slug=$(echo "$label" | tr '/' '_')
+    cov_file="$COVERAGE_RAW/${slug}.skinkcov"
 
     # Detect the module declaration. Standalone tests declare `module main`
     # and provide their own `fn main()`; they are compiled and run directly.
@@ -74,7 +87,7 @@ for test_file in $test_files; do
 
     if [ "$module_name" = "main" ]; then
         # Standalone test program: compile and run directly.
-        compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 120 "$SKINK_BIN" -o "$RESULTS_DIR/${slug}_bin" "$test_file" 2>&1)
+        compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 120 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$test_file" 2>&1)
         compile_rc=$?
         if [ $compile_rc -ne 0 ]; then
             compile_fail=$((compile_fail + 1))
@@ -83,13 +96,13 @@ for test_file in $test_files; do
             continue
         fi
         if [ "${VALGRIND:-0}" = "1" ]; then
-            test_output=$(timeout 60 valgrind --error-exitcode=42 --leak-check=full --show-leak-kinds=definite,possible "$RESULTS_DIR/${slug}_bin" 2>&1)
+            test_output=$(SKINK_COV_OUT="$cov_file" timeout 60 valgrind --error-exitcode=42 --leak-check=full --show-leak-kinds=definite,possible "$RESULTS_DIR/${slug}_bin" 2>&1)
         elif [ "${ASAN:-0}" = "1" ]; then
             # ASAN-instrumented binaries run slower; give them the same
             # headroom valgrind gets.
-            test_output=$(timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
+            test_output=$(SKINK_COV_OUT="$cov_file" timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
         else
-            test_output=$(timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
+            test_output=$(SKINK_COV_OUT="$cov_file" timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
         fi
         test_rc=$?
         rm -f "$RESULTS_DIR/${slug}_bin"
@@ -128,18 +141,35 @@ for test_file in $test_files; do
         echo 'import "std/testing"'
         echo "import \"${import_path}\""
         echo ''
+        for fn in $test_fns; do
+            # Named wrappers (not inline closures) keep the suite module
+            # reference in a plain function body — the checker's
+            # unused-import analysis does not scan fn literals.
+            echo "fn __run_${fn}() {"
+            echo "    ${module_name}.${fn}()"
+            echo '}'
+        done
         echo 'fn main() -> int {'
         echo '    passed := true'
+        echo '    var results []string'
         for fn in $test_fns; do
             echo '    {'
             echo '        testing.Reset()'
-            echo "        ${module_name}.${fn}()"
+            echo "        testing.RunProtected(__run_${fn})"
             echo '        if testing.Failed() {'
             echo '            passed = false'
+            echo "            results = append(results, \"FAIL ${fn}\")"
+            echo '        } else {'
+            echo "            results = append(results, \"PASS ${fn}\")"
             echo '        }'
             echo '    }'
             total_tests=$((total_tests + 1))
         done
+        # Per-test results print only after all tests finish — see
+        # skink_test.sh for the stdout-capture rationale.
+        echo '    for r in results {'
+        echo '        println(r)'
+        echo '    }'
         echo '    if passed {'
         echo '        return 0'
         echo '    }'
@@ -148,7 +178,7 @@ for test_file in $test_files; do
     } > "$main_file"
 
     # Compile the test
-    compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 120 "$SKINK_BIN" -o "$RESULTS_DIR/${slug}_bin" "$main_file" 2>&1)
+    compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 120 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$main_file" 2>&1)
     compile_rc=$?
 
     if [ $compile_rc -ne 0 ]; then
@@ -161,11 +191,11 @@ for test_file in $test_files; do
     # Run the test (under valgrind if VALGRIND=1; ASAN binaries exit non-zero
     # on leak/error reports on their own).
     if [ "${VALGRIND:-0}" = "1" ]; then
-        test_output=$(timeout 60 valgrind --error-exitcode=42 --leak-check=full --show-leak-kinds=definite,possible "$RESULTS_DIR/${slug}_bin" 2>&1)
+        test_output=$(SKINK_COV_OUT="$cov_file" timeout 60 valgrind --error-exitcode=42 --leak-check=full --show-leak-kinds=definite,possible "$RESULTS_DIR/${slug}_bin" 2>&1)
     elif [ "${ASAN:-0}" = "1" ]; then
-        test_output=$(timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
+        test_output=$(SKINK_COV_OUT="$cov_file" timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
     else
-        test_output=$(timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
+        test_output=$(SKINK_COV_OUT="$cov_file" timeout 60 "$RESULTS_DIR/${slug}_bin" 2>&1)
     fi
     test_rc=$?
     rm -f "$RESULTS_DIR/${slug}_bin" "$main_file"
@@ -212,7 +242,33 @@ if [ -f "$SCRIPT_DIR/book/test_examples.sh" ]; then
     bash "$SCRIPT_DIR/book/test_examples.sh" || book_fail=1
 fi
 
-if [ $fail -gt 0 ] || [ $compile_fail -gt 0 ] || [ $book_fail -gt 0 ] || [ $aux_fail -gt 0 ]; then
+# Merge suite coverage after all binaries have run. skinkcov is normally
+# supplied by the sibling tools/skinkcov checkout; make coverage builds it
+# first. SKINK_COV_MIN overrides the ratchet file when a maintainer needs a
+# one-off stricter or diagnostic run.
+if [ "${SKINK_COV:-0}" = "1" ]; then
+    echo ""
+    echo "Coverage report:"
+    SKINKCOV_BIN="${SKINKCOV:-$SCRIPT_DIR/../tools/skinkcov/skinkcov}"
+    if [ ! -x "$SKINKCOV_BIN" ]; then
+        echo "coverage aggregation failed: skinkcov not found at $SKINKCOV_BIN" >&2
+        cov_fail=1
+    else
+        cov_min="${SKINK_COV_MIN:-}"
+        if [ -z "$cov_min" ] && [ -f "$SCRIPT_DIR/coverage-baseline.txt" ]; then
+            cov_min="$(cat "$SCRIPT_DIR/coverage-baseline.txt")"
+        fi
+        min_args=()
+        if [ -n "$cov_min" ]; then
+            min_args=(-min "$cov_min")
+        fi
+        if ! "$SKINKCOV_BIN" "$COVERAGE_RAW" -lcov "$COVERAGE_DIR/coverage.info" "${min_args[@]}"; then
+            cov_fail=1
+        fi
+    fi
+fi
+
+if [ $fail -gt 0 ] || [ $compile_fail -gt 0 ] || [ $book_fail -gt 0 ] || [ $aux_fail -gt 0 ] || [ $cov_fail -gt 0 ]; then
     exit 1
 fi
 exit 0

@@ -4,14 +4,17 @@
 // layout/codegen into unbounded recursion.
 module main
 
+// CycA is a fixture type for this compile-fail test (expect: cyclic).
 struct CycA {
     b: CycB
 }
 
+// CycB is a fixture type for this compile-fail test (expect: cyclic).
 struct CycB {
     a: CycA
 }
 
+// main exercises the rejected construct (expect: cyclic).
 fn main() -> int {
     return 0
 }
