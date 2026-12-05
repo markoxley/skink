@@ -397,10 +397,13 @@ setup_portable_openssl() {
     [[ "$OS" == "linux" ]] || return 0
     # If the system default libssl is already soname-3, nothing to do.
     local syslib
-    syslib="$(ldconfig -p 2>/dev/null | awk '/libssl\.so/{print $NF; exit}')"
+    # awk must consume ALL input here: an early-exiting reader (grep -m1,
+    # head -1, awk with exit) closes the pipe, the producer dies of SIGPIPE,
+    # and pipefail surfaces that as a spurious failure (rc 141).
+    syslib="$(ldconfig -p 2>/dev/null | awk '/libssl\.so/ && !f {print $NF; f=1}')"
     if [[ -n "$syslib" ]]; then
         local soname
-        soname="$(objdump -p "$syslib" 2>/dev/null | awk '/SONAME/{print $2; exit}')"
+        soname="$(objdump -p "$syslib" 2>/dev/null | awk '/SONAME/ && !f {print $2; f=1}')"
         if [[ "$soname" == "libssl.so.3" ]]; then
             info "System OpenSSL is already soname-3 — no redirect needed"
             return 0
@@ -456,6 +459,21 @@ info "Building skink compiler..."
 (
     cd "$SCRIPT_DIR"
     make clean
+    # Bootstrap from the stage-0 binary already on disk when it runs. The
+    # pinned-version download would otherwise chase stage0.version — which,
+    # while cutting the very release it names, does not exist yet (circular
+    # dependency). A missing or broken local stage-0 falls through to the
+    # normal pinned download path.
+    BOOTSTRAP_STAGE0=""
+    if [[ -x ./stage0/skink ]] && ./stage0/skink -v >/dev/null 2>&1; then
+        # The ABSOLUTE path matters: with the default './stage0/skink' string
+        # the Makefile adds the file as a prerequisite, and a freshly-bumped
+        # stage0.version is newer than the binary — so make would re-download
+        # the very release being cut (which does not exist yet). A non-default
+        # path skips the prerequisite entirely and uses the binary as-is.
+        BOOTSTRAP_STAGE0="STAGE0=${SCRIPT_DIR}/stage0/skink"
+        info "Bootstrapping release build from on-disk stage-0"
+    fi
     # Baseline target CPU: release binaries must run on any host of their
     # architecture, not just machines as new as the build box — a binary
     # compiled -march=native can crash on older CPUs. x86-64 is the
@@ -464,7 +482,7 @@ info "Building skink compiler..."
     if [[ "$ARCH" == "arm64" || "$ARCH" == "aarch64" ]]; then
         RELEASE_MARCH="armv8-a"
     fi
-    SKINK_HOME="$SKINK_HOME_DIR" make build MARCH="$RELEASE_MARCH"
+    SKINK_HOME="$SKINK_HOME_DIR" make build MARCH="$RELEASE_MARCH" $BOOTSTRAP_STAGE0
 )
 COMPILER_BIN="${SCRIPT_DIR}/skink"
 [[ -f "$COMPILER_BIN" ]] || fail "Compiler build failed"
