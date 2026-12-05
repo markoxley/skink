@@ -23,8 +23,16 @@ then updates your shell config (`.bashrc`, `.zshrc`, etc.) to add them to
 
 The installer detects your OS and CPU architecture automatically and fetches
 the matching archive — **x86-64** and **arm64** (aarch64) are both supported
-on Linux and macOS, including 64-bit Raspberry Pi OS. (32-bit ARM is not
-supported.)
+on Linux, including 64-bit Raspberry Pi OS, and on Windows. (32-bit ARM is
+not supported.)
+
+> **macOS note:** the toolchain is portable to macOS, but published releases
+> do not yet ship darwin archives — so neither the installer nor a cold-clone
+> `make` (which downloads a pinned stage-0 compiler) works on a Mac today.
+> To build on macOS, compile Skink on a Linux or Windows host (or in a
+> container), copy the resulting compiler over, and run
+> `make STAGE0=/path/to/skink`. Shipping darwin release assets is tracked
+> as release infrastructure work.
 
 Install a specific version:
 

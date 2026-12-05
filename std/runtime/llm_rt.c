@@ -5,7 +5,12 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/runtime/llm_rt.c
-// Purpose: Stubs for the LLM runtime.
+// Purpose: Deliberate stubs for the optional in-process (llama.cpp) LLM
+//          backend. The working backend is the pure-Skink OpenAI-compatible
+//          HTTP client in std/llm.skink — see its "HONEST BACKEND
+//          STATEMENT" header for the full architecture. These stubs keep
+//          the native symbol path linkable so a future llama.cpp shim can
+//          drop in without any API change.
 // Author:  Mark Oxley
 // Created: 2026
 //

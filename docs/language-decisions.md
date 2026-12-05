@@ -110,3 +110,33 @@ where lifecycle matters.
 test: generated harnesses invoke every test through
 `testing.RunProtected`, which recovers panics (including `FailNow`'s)
 into per-test failures so one crashing test cannot kill a suite binary.
+
+## Known limitations (tracked, deliberate)
+
+These are real constraints of the current implementation — documented here
+so neither users nor reviewers rediscover them by accident:
+
+- **Postgres is plaintext-only.** `std/pg` implements the wire protocol
+  without TLS, so it is suitable for localhost or trusted-network use only.
+  TLS support is tracked as future work; do not point it at a remote
+  database over an untrusted network.
+- **The ORM is SQLite-only.** `orm.Open` hard-codes the sqlite3 driver and
+  the generated SQL is SQLite dialect. Use `std/db` directly for Postgres.
+- **No deadlock detection.** The runtime does not detect goroutine-style
+  deadlocks (all senders/receivers blocked); a deadlocked program hangs
+  rather than panicking. Go-style detection is possible future work.
+- **Native in-process LLM inference is a stub.** `std/llm` ships a working
+  pure-Skink HTTP backend (OpenAI-compatible: llama-server, Ollama, vLLM,
+  LM Studio, OpenAI); the llama.cpp in-process path is a deliberate stub
+  pending an optional native shim. See the HONEST BACKEND STATEMENT in
+  `std/llm.skink`.
+- **No prebuilt macOS (darwin) assets.** Published releases ship Linux and
+  Windows archives only; macOS builds require a cross-built stage-0 and
+  `make STAGE0=/path/to/skink` (see the README macOS note).
+- **`any` map/set keys use conservative type-erasure heuristics** —
+  `reflect_equals`/`reflect_hash` treat two distinct but byte-identical
+  mapped structures as equal; inherent to type erasure and documented in
+  `std/reflect.skink`.
+- **Spawn-thunk receiver leak** — the bounded `SpawnThunk` field-release
+  leak for value-receiver struct spawns (comp_error.md #169) remains open
+  by design; workarounds are documented there.

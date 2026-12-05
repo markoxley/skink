@@ -308,6 +308,31 @@ The #161 items are resolved, closing the documented workarounds:
 - **Fix:** use libm's exact `erf` (C99), consistent with the module's existing extern pattern for the other transcendental functions.
 - **Regression:** `std/math_test.skink` `TestNormalCDF` (exact one-sigma landmarks) — found by the same coverage-expansion campaign.
 
+## #173 — beyond-i32 integer literals in match patterns never match — FIXED 2026-12-05
+
+**Symptom**: `match x { 3000000000 => ... }` with `x int64 = 3000000000` fell
+through to the wildcard — the arm never fired even for the exact value.
+**Root cause**: `parseIntLiteralValue` accumulates into an i32 `int`, so
+literals beyond the i32 range wrap in the parser. Most literal consumers
+were already fixed to re-parse the preserved literal text (`strVal`) at
+exact width in the emitter, but match *patterns* (`pat.intVal` /
+`pat.rangeLow`/`pat.rangeHigh`) had no such path — the checker correctly
+validated the literal against the int64 subject type, yet the emitter
+compared against the i32-wrapped constant. A genuinely silent
+miscompilation: correct-looking code with wrong runtime behavior and no
+diagnostic anywhere.
+**Fix**: the parser now preserves the literal text in the pattern
+(`pat.strVal` for single ints, new `rangeLowText`/`rangeHighText` fields
+for ranges), and the emitter re-parses through `intLitToI64String` when the
+text is present — LLVM integer constant text is arbitrary precision, so the
+icmp operand type supplies the width. Small-valued patterns are unaffected.
+**Regression**: `compiler_fixes_test.skink` `TestMatchI64LiteralPatterns` —
+exact and range int64 patterns, boundary-inclusive ends, off-by-one
+fallthrough, negative check that the i32-wrapped value must NOT match, and
+an i32-subject control. The audit was prompted by the 2026-12-05 review
+addendum noting that no declaration path flowing through the parser's
+intVal had been verified.
+
 ## #172 — testing.Errorf output not newline-terminated; harnesses emit no per-test results — FIXED 2026-12-05
 
 - **Severity:** low-medium — illegible output and broken IDE test attribution.

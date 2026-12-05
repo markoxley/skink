@@ -1728,19 +1728,28 @@ fn parsePattern(p: *Parser) -> ast.Pattern {
         return pat
     }
     if curIs(p, lexer.T_INT) {
+        // Preserve the literal TEXT alongside the i32 value: literals beyond
+        // the i32 range wrap in parseIntLiteralValue, but match subjects can
+        // be int64 — the emitter re-parses the text at exact width
+        // (comp_error.md #173: beyond-i32 match patterns never matched).
+        lowText := p.curTok.literal
         low := parseIntLiteralValue(p)
         advance(p)
         if curIs(p, lexer.T_DOTDOT) && peekIs(p, lexer.T_INT) {
             advance(p)
+            highText := p.curTok.literal
             high := parseIntLiteralValue(p)
             advance(p)
             pat.kind = ast.PK_RANGE
             pat.rangeLow = low
             pat.rangeHigh = high
+            pat.rangeLowText = lowText
+            pat.rangeHighText = highText
             return pat
         }
         pat.kind = ast.PK_INT
         pat.intVal = low
+        pat.strVal = lowText
         return pat
     }
     if curIs(p, lexer.T_STRING) {

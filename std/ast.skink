@@ -475,6 +475,8 @@ struct Pattern {
     boolVal:     bool     // the bool value
     rangeLow:    int      // the range low
     rangeHigh:   int      // the range high
+    rangeLowText:  string // the range low literal text (exact-width reparse)
+    rangeHighText: string // the range high literal text (exact-width reparse)
 }
 
 // === Helper constructors ===

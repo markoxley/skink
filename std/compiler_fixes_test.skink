@@ -2087,3 +2087,51 @@ pub fn TestCrossModuleTypeAliasStruct() {
     t := aliasfix_two.MakeTwo()
     testing.AssertEqualInt(22, t.tag, "colliding struct field")
 }
+
+// === comp_error.md #173 regression: beyond-i32 integer literals in match
+// patterns (single and range) silently wrapped in the parser's i32 intVal,
+// so int64 subjects never matched — the emitter now re-parses the preserved
+// literal text at exact width. ===
+
+// cfMatchI64Subject evaluates a match on an int64 subject with beyond-i32
+// literal patterns; returns which arm fired.
+fn cfMatchI64Subject(x: int64) -> int {
+    hit := 0
+    match x {
+        3000000000 => { hit = 1 },
+        _ => { hit = 2 },
+    }
+    return hit
+}
+
+// cfMatchI64Range evaluates a range pattern with beyond-i32 bounds.
+fn cfMatchI64Range(x: int64) -> int {
+    hit := 0
+    match x {
+        2000000000..4000000000 => { hit = 1 },
+        _ => { hit = 2 },
+    }
+    return hit
+}
+
+// TestMatchI64LiteralPatterns guards the #173 regression: exact and range
+// int64 patterns must match their literal values, and non-matching values
+// must fall through — including i32-width subjects staying correct.
+pub fn TestMatchI64LiteralPatterns() {
+    testing.AssertEqualInt(1, cfMatchI64Subject(int64(3000000000)), "exact beyond-i32 pattern matches")
+    testing.AssertEqualInt(2, cfMatchI64Subject(int64(3000000001)), "off-by-one does not match")
+    testing.AssertEqualInt(2, cfMatchI64Subject(int64(-1294967296)), "i32-wrapped value must NOT match")
+    testing.AssertEqualInt(1, cfMatchI64Range(int64(3000000000)), "range contains value")
+    testing.AssertEqualInt(1, cfMatchI64Range(int64(2000000000)), "range low bound inclusive")
+    testing.AssertEqualInt(1, cfMatchI64Range(int64(4000000000)), "range high bound inclusive")
+    testing.AssertEqualInt(2, cfMatchI64Range(int64(4000000001)), "above range falls through")
+    testing.AssertEqualInt(2, cfMatchI64Range(int64(1999999999)), "below range falls through")
+    // i32 subjects must be unaffected.
+    small := 5
+    hit := 0
+    match small {
+        5 => { hit = 1 },
+        _ => { hit = 2 },
+    }
+    testing.AssertEqualInt(1, hit, "i32 match still correct")
+}

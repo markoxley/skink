@@ -8850,6 +8850,13 @@ fn matchExprResultLLType(cg: *CodeGen, e: ast.Expr) -> string {
 // for comparison against the match subject.
 fn emitPatternValue(cg: *CodeGen, pat: ast.Pattern) -> string {
     if pat.kind == ast.PK_INT {
+        // Prefer the preserved literal text: pat.intVal is i32 and wraps for
+        // literals beyond the i32 range, but int64 match subjects compare
+        // against the full-width constant. LLVM integer constant text is
+        // arbitrary precision — the icmp operand type supplies the width.
+        if str.Len(pat.strVal) > 0 {
+            return intLitToI64String(pat.strVal)
+        }
         return strconv.Itoa(pat.intVal)
     }
     if pat.kind == ast.PK_STRING {
@@ -9107,6 +9114,14 @@ fn emitMatchExpr(cg: *CodeGen, e: ast.Expr) -> string {
             // integer type (i32 or i64) for the comparisons.
             lowLit := strconv.Itoa(arm.pattern.rangeLow)
             highLit := strconv.Itoa(arm.pattern.rangeHigh)
+            // Exact-width reparse of beyond-i32 bounds — same wrap hazard
+            // as single int patterns (comp_error.md #173).
+            if str.Len(arm.pattern.rangeLowText) > 0 {
+                lowLit = intLitToI64String(arm.pattern.rangeLowText)
+            }
+            if str.Len(arm.pattern.rangeHighText) > 0 {
+                highLit = intLitToI64String(arm.pattern.rangeHighText)
+            }
             cmpType := subjectType
             if !str.Equal(cmpType, "i64") {
                 cmpType = "i32"

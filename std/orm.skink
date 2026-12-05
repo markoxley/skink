@@ -51,6 +51,12 @@ pub struct Rows {
 }
 
 // Open opens a SQLite database at dsn (a path or ":memory:").
+//
+// LIMITATION: the ORM is SQLite-only today — the generated SQL (affinities,
+// AUTOINCREMENT primary keys, quoting) is SQLite dialect, so simply
+// parameterizing the driver is not sufficient for correct Postgres
+// operation. Multi-dialect ORM support is tracked as future work; use
+// std/db directly for Postgres access.
 pub fn Open(dsn: string) -> (db.Connection, errors.Error) {
     return db.Open("sqlite3", dsn)
 }

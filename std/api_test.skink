@@ -240,3 +240,57 @@ pub fn TestPostRealStatusAndBodyStripped() {
     testing.AssertEqualInt(201, resp.Status(), "post status should be 201")
     testing.AssertEqualString("ping-body", resp.Body(), "post body should be stripped of headers")
 }
+
+// apiTestRawServer accepts one connection and writes the exact bytes of
+// `response` — a fixture for malformed responses a real HTTP server would
+// never produce.
+fn apiTestRawServer(port: int, response: string) {
+    ln, err := net.Listen("127.0.0.1", port)
+    if err.message != "" {
+        return
+    }
+    // Serve several connections: the apiTestWaitFor readiness probe itself
+    // opens (and closes) a connection that the accept loop must not mistake
+    // for the real client.
+    for i := 0; i < 4; i = i + 1 {
+        conn, aerr := net.Accept(ln)
+        if aerr.message != "" {
+            break
+        }
+        // No need to consume the request — TCP is duplex and the client's
+        // write lands in the socket buffer regardless.
+        conn.Write(response, str.Len(response))
+        conn.Close()
+    }
+    ln.Close()
+}
+
+// TestMalformedStatusLineCapped guards the parseResponse hardening: HTTP
+// status codes are exactly three digits, so an absurd digit run must not
+// overflow the integer status — only the first three digits count.
+pub fn TestMalformedStatusLineCapped() {
+    spawn apiTestRawServer(18213, "HTTP/1.1 99999999999 Weird\r\nContent-Length: 2\r\n\r\nhi")
+    if !apiTestWaitFor(18213) {
+        Errorf("raw server did not start")
+        return
+    }
+    resp, err := api.Get("http://127.0.0.1:18213/x")
+    testing.AssertEqualString("", err.message, "transport error")
+    testing.AssertEqualInt(999, resp.Status(), "status capped at three digits")
+    testing.AssertEqualString("hi", resp.Body(), "body still extracted")
+}
+
+// TestMissingHeaderSeparatorEmptyBody guards the parseResponse hardening:
+// a truncated response without the \r\n\r\n terminator yields an empty
+// body — headers must never leak into body consumers.
+pub fn TestMissingHeaderSeparatorEmptyBody() {
+    spawn apiTestRawServer(18214, "HTTP/1.1 200 OK\r\nContent-Type: text/plain")
+    if !apiTestWaitFor(18214) {
+        Errorf("raw server did not start")
+        return
+    }
+    resp, err := api.Get("http://127.0.0.1:18214/x")
+    testing.AssertEqualString("", err.message, "transport error")
+    testing.AssertEqualInt(200, resp.Status(), "status still parsed")
+    testing.AssertEqualString("", resp.Body(), "body empty without terminator")
+}

@@ -202,3 +202,31 @@ by itself validate those flows.
    described above, not as proof of reproducible provenance.
 5. Use `make stage2` when a compiler change needs evidence that the new compiler
    can still compile itself.
+
+## Release binary portability (added 2026-12-05)
+
+The v0.2.121 release binaries were built on Fedora and dynamically linked the
+OpenSSL 4 sonames (`libssl.so.4`/`libcrypto.so.4`). Those libraries do not
+exist on Ubuntu/Debian (OpenSSL 3, soname `.so.3`), so the stage-0 bootstrap
+died within a second on CI runners — and, more importantly, **the release
+artifacts were broken for every non-Fedora Linux user**. The release process
+now guards both portability axes:
+
+1. **OpenSSL soname redirect.** `release.sh` extracts the OpenSSL 3
+   compatibility libraries (unprivileged `dnf download` + `rpm2cpio` into a
+   cache dir) and prepends a clang shim that resolves `-lssl`/`-lcrypto`
+   against them. The resulting binaries need `libssl.so.3` — present on
+   Fedora, Debian, and Ubuntu alike. On build hosts already defaulting to
+   OpenSSL 3 the redirect detects that and does nothing.
+2. **Baseline CPU targeting.** The Makefile's `MARCH` knob (default `native`
+   for local speed) is overridden by `release.sh` to `x86-64`/`armv8-a` — a
+   `-march=native` release binary can crash on CPUs older than the build
+   host's.
+
+Portability of a produced artifact is verifiable in a container:
+`podman run --rm -v <dir>:/src:ro,z ubuntu:24.04 /src/skink -v` must print
+the version rather than a loader error.
+
+The remaining platform caveat stands independently: no prebuilt darwin
+assets exist, so macOS cold-clone `make` cannot download a stage-0 — the
+Makefile error message names the `make STAGE0=/path/to/skink` workaround.

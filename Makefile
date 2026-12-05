@@ -69,6 +69,11 @@ RUNTIME_VENDOR := $(wildcard $(RUNTIME_DIR)/vendor/*.h)
 # Default goal must be set before the first concrete target
 .DEFAULT_GOAL := all
 
+# Target CPU for the compiler binary. `native` is fastest for local use but
+# produces binaries that can crash on older CPUs — release.sh overrides this
+# with baseline x86-64 for portability across hosts.
+MARCH ?= native
+
 # Download the pinned stage-0 compiler. Only the exact `./skink` archive
 # member is extracted, so even a malformed release tarball cannot use tar
 # path traversal here. The published SHA-256 checksum is verified before
@@ -92,7 +97,14 @@ RUNTIME_VENDOR := $(wildcard $(RUNTIME_DIR)/vendor/*.h)
 	tmpdir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	echo "Downloading pinned stage-0 compiler v$$version ($$os/$$arch)..."; \
-	curl -fsSL -o "$$tmpdir/$$archive" "$$url"; \
+	if ! curl -fsSL -o "$$tmpdir/$$archive" "$$url"; then \
+		echo "error: no stage-0 asset $$archive in release v$$version." >&2; \
+		echo "Published releases currently ship linux-x86_64, linux-arm64, and" >&2; \
+		echo "Windows assets only — macOS (darwin) has no prebuilt stage-0 yet." >&2; \
+		echo "Workaround: build a stage-0 compiler on any supported host, copy it" >&2; \
+		echo "here, and run 'make STAGE0=/path/to/skink'." >&2; \
+		exit 1; \
+	fi; \
 	curl -fsSL -o "$$tmpdir/$$archive.sha256" "$$url.sha256"; \
 	if command -v sha256sum >/dev/null 2>&1; then \
 		(cd "$$tmpdir" && sha256sum -c "$$archive.sha256"); \
@@ -218,7 +230,7 @@ CLANG_LIBS   := -lpthread -ldl -lm -lssl -lcrypto -lz -lsqlite3
 $(SKINK_BIN): skink.skink $(STD_FILES) $(RUNTIME_FILES) $(VERSION_SKINK) | $(STAGE0_PREREQ)
 	@echo "Building Stage 1 self-hosted skink compiler..."
 	SKINK_HOME=$(CURDIR)/std $(STAGE0) -emit-ll skink.skink > $(SKINK_BIN).ll
-	$(CLANG) -Wno-override-module -march=native -O2 -o $(SKINK_BIN) $(SKINK_BIN).ll $(LIVE_RT) $(CLANG_LIBS)
+	$(CLANG) -Wno-override-module -march=$(MARCH) -O2 -o $(SKINK_BIN) $(SKINK_BIN).ll $(LIVE_RT) $(CLANG_LIBS)
 	@rm -f $(SKINK_BIN).ll
 	@echo "Built: $(SKINK_BIN)"
 
@@ -229,7 +241,7 @@ stage2: | $(SKINK_BIN)
 	@$(MAKE) $(VERSION_SKINK)
 	@echo "Building Stage 2 self-hosted skink compiler with Stage 1 binary..."
 	SKINK_HOME=$(CURDIR)/std ./$(SKINK_BIN) -emit-ll skink.skink > $(SKINK_BIN)_stage2.ll
-	$(CLANG) -Wno-override-module -march=native -O2 -o $(SKINK_BIN)_stage2 $(SKINK_BIN)_stage2.ll $(LIVE_RT) $(CLANG_LIBS)
+	$(CLANG) -Wno-override-module -march=$(MARCH) -O2 -o $(SKINK_BIN)_stage2 $(SKINK_BIN)_stage2.ll $(LIVE_RT) $(CLANG_LIBS)
 	@rm -f $(SKINK_BIN)_stage2.ll
 	@echo "Verifying Stage 2 binary..."
 	SKINK_HOME=$(CURDIR)/std ./$(SKINK_BIN)_stage2 -check skink.skink

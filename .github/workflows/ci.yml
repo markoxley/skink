@@ -65,7 +65,8 @@ jobs:
   # ---------------------------------------------------------------------
   # Job 2: build the stage-1 self-hosted compiler and run all tests.
   # NOTE: the self-host compile takes several minutes of CPU time
-  # (the bootstrap compiler uses linear-scan maps — see AGENTS.md).
+  # (the stage-0 compiler uses linear-scan maps — AGENTS.md documents
+      # this in the working tree but is intentionally gitignored).
   # This is expected; do not add aggressive timeouts below ~15 minutes.
   # ---------------------------------------------------------------------
   build-test:
@@ -88,7 +89,9 @@ jobs:
         run: make
         timeout-minutes: 15
 
-      # Full suite: all std/*_test.skink suites plus book examples.
+      # Full suite: all std/**/*_test*.skink suites via run_tests.sh (which
+      # would also pick up a book/ tree if one is ever added — none exists
+      # today, and the runner skips it silently).
       # SDL_VIDEODRIVER=dummy lets the ui tests run without a display.
       - name: Run full test suite
         run: bash run_tests.sh

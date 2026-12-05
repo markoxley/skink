@@ -61,24 +61,34 @@ fn headerClean(s: string) -> bool {
 fn parseResponse(buf: string, total: int) -> (int, string) {
     status := 0
     // Status line: "HTTP/1.x <code> <reason>\r\n" — collect the digits
-    // after the first space in the first line.
+    // after the first space in the first line. HTTP status codes are
+    // exactly three digits (RFC 9110 §15); reading further would overflow
+    // i32 on absurd digit runs and can only mean a malformed response.
     if str.StartsWith(buf, "HTTP/") {
         sp := str.IndexOf(buf, " ")
         if sp > 0 {
             i := sp + 1
-            for i < total && buf[i] >= 48 && buf[i] <= 57 {
+            digits := 0
+            for i < total && buf[i] >= 48 && buf[i] <= 57 && digits < 3 {
                 status = status * 10 + (buf[i] - 48)
                 i = i + 1
+                digits = digits + 1
             }
         }
     }
     // Locate the header/body boundary (\r\n\r\n) to extract just the body.
-    bodyStart := 0
+    // A response without the terminator is truncated or malformed — every
+    // well-formed HTTP response carries it — so the body is empty rather
+    // than the whole buffer: headers must never leak into body consumers.
+    bodyStart := -1
     for i := 0; i < total - 3; i = i + 1 {
         if buf[i] == 13 && buf[i+1] == 10 && buf[i+2] == 13 && buf[i+3] == 10 {
             bodyStart = i + 4
             break
         }
+    }
+    if bodyStart < 0 {
+        return status, ""
     }
     body := str.Substr(buf, bodyStart, total - bodyStart)
     return status, body
