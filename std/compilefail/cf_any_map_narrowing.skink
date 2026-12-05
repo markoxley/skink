@@ -1,0 +1,8 @@
+// expect: cannot assign map[any]int to map[string]int
+module main
+// main exercises the rejected construct (expect: cannot assign map[any]int to map[string]int).
+fn main() -> int {
+    var a map[any]int
+    var b map[string]int = a
+    return len(b)
+}

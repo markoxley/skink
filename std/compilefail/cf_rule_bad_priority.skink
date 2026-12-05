@@ -1,0 +1,18 @@
+// expect: rule priority must be an integer
+// Strict-parser regression: non-integer priority values were accepted.
+module main
+
+var temp: float = 20.0
+
+ruleset BadPriorityRules {
+    rule high when temp > 30.0 {
+        action: {
+        }
+        priority: "high"
+    }
+}
+
+// main exercises the rejected construct (expect: rule priority must be an integer).
+fn main() -> int {
+    return 0
+}

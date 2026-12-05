@@ -1,0 +1,87 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/mem.skink
+// Purpose: Memory-management control API for the ARC runtime: explicit
+//          reference-cycle collection (CollectCycles) and weak references
+//          (WeakMake/WeakGet) over the C runtime in std/runtime/rc_rt.c.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module mem
+
+extern fn Skink_rc_collect_cycles() -> int64
+extern fn Skink_weak_make(target: any) -> any
+extern fn Skink_weak_get(weakref: any) -> any
+extern fn Skink_rc_release(p: any)
+
+// OWNERSHIP CONVENTION NOTE: the emitter treats extern-function results as
+// BORROWED references and retains them once to take ownership (unlike
+// Skink-function results, which transfer ownership). The C weakref API
+// returns OWNED references, so each wrapper below releases exactly one
+// reference after the extern call: the emitter's retain becomes the sole
+// ownership, keeping retain/release perfectly balanced. Skink_rc_release
+// is nil-safe, so the dead-target nil path needs no branching.
+
+// CollectCycles reclaims heap objects that are unreachable except through
+// dead reference cycles and returns the number of objects reclaimed.
+//
+// THREAD-SAFETY CONTRACT: CollectCycles must only be called at a quiescent
+// point when no other thread is mutating heap object references — scanning
+// object payloads while another thread writes fields can tear pointer
+// reads. This is an inherent limitation of conservative collection without
+// stop-the-world. Single-threaded phases (between parallel stages, or in
+// single-threaded programs) are safe.
+//
+// The scan is conservative: it has no type or layout information, so
+// references hidden in memory it cannot scan (channel queue nodes, foreign
+// allocations) correctly keep objects alive — but a non-pointer payload
+// word that bit-matches a live object's address can masquerade as a heap
+// edge. The direction of error this admits is documented in rc_rt.c; for
+// long-lived cyclic structures prefer weak references.
+pub fn CollectCycles() -> int64 {
+    return Skink_rc_collect_cycles()
+}
+
+// WeakMake creates a weak reference to target, which must be an
+// RC-managed heap object (a struct pointer, slice, closure, box — anything
+// heap-allocated). The weak reference does NOT keep the target alive: when
+// the last strong reference to target is released — whether by ordinary
+// scope teardown or by CollectCycles reclaiming a dead cycle — the weak
+// reference is atomically zeroed.
+//
+// TYPE-ERASURE CAVEAT: Skink generics erase to i8* and the language has no
+// any-to-pointer downcast, so the weakref and the upgraded reference are
+// typed `any`. They support identity comparison (== nil), passing, and
+// storage, but not direct field access; keep at least the type information
+// in your own design (e.g. parallel strong handles) when upgrading. This
+// is the same opacity convention other pointer-erased stdlib APIs use
+// (reflect's int64 struct pointers, hashmap's erased values).
+pub fn WeakMake(target: any) -> any {
+    w := Skink_weak_make(target)
+    // Drop the C-side creation reference; the emitter's retain on the
+    // extern result is the ownership that propagates to the caller.
+    Skink_rc_release(w)
+    return w
+}
+
+// WeakGet upgrades a weak reference to a strong one. If the target is
+// still alive, returns it as a non-nil `any` value holding one retained
+// reference (automatically released when the binding goes out of scope,
+// like any other heap value). If the target has already been reclaimed,
+// returns nil. The weakref itself may be reused any number of times.
+pub fn WeakGet(weakref: any) -> any {
+    s := Skink_weak_get(weakref)
+    // Drop the C-side upgrade reference (retained atomically inside the
+    // runtime lock, so the target cannot die in the window before the
+    // emitter's own retain landed); the emitter's retain propagates.
+    Skink_rc_release(s)
+    return s
+}

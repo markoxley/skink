@@ -1,0 +1,127 @@
+# Copyright 2026 Mark Oxley. All rights reserved.
+#
+# Project: Skink — A self-hosted, statically-typed programming language
+#          targeting LLVM IR, designed for systems programming with
+#          modern ergonomics and a Go-inspired syntax.
+#
+# File:    .github/workflows/ci.yml
+# Purpose: Continuous integration for the self-hosted Skink compiler.
+#          Three jobs:
+#            1. hygiene-docs   — fast static checks (comment audit, build
+#                               hygiene, install-archive validation).
+#            2. build-test     — build the stage-1 self-hosted compiler
+#                               and run the full test suite.
+#            3. stage2-verify  — verify self-hosting by building the
+#                               stage-2 compiler against the live std tree.
+# Author:  Mark Oxley
+# Created: 2026
+#
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+# Cancel superseded runs on the same ref to avoid burning minutes on
+# stale commits — the self-host build is multi-minute, so this matters.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Job 1: fast static checks. These do not require compiling the
+  # compiler, so they run first and fail fast on cheap-to-catch issues.
+  # ---------------------------------------------------------------------
+  hygiene-docs:
+    name: Hygiene and docs checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # File-purpose header / doc comment coverage audit. Pure Python,
+      # no build artifacts needed.
+      - name: Audit comments
+        run: python3 scripts/audit_comments.py
+
+      # Repo hygiene regressions: stray root artifacts, template bridge
+      # distribution, build/release/install script behavior.
+      - name: Build hygiene test
+        run: bash tests/build_hygiene_test.sh
+
+      # Validates the release install archive layout/checksum logic
+      # without needing the compiler binary.
+      - name: Install archive validation test
+        run: bash tests/install_archive_validation_test.sh
+
+      # Static check that this workflow itself has not lost required
+      # steps (guards against accidental CI regressions).
+      - name: CI workflow self-validation
+        run: bash tests/ci_workflow_validation_test.sh
+
+  # ---------------------------------------------------------------------
+  # Job 2: build the stage-1 self-hosted compiler and run all tests.
+  # NOTE: the self-host compile takes several minutes of CPU time
+  # (the bootstrap compiler uses linear-scan maps — see AGENTS.md).
+  # This is expected; do not add aggressive timeouts below ~15 minutes.
+  # ---------------------------------------------------------------------
+  build-test:
+    name: Build stage-1 compiler and run test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # clang is required to compile the runtime C shims and link the
+      # generated LLVM IR. OpenSSL/zlib/sqlite dev libraries are needed
+      # by std/encrypt, std/compress, and std/db test suites. SDL2 is
+      # optional but enables the headless std/ui tests
+      # (SDL_VIDEODRIVER=dummy) — cheap to install, so we include it.
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libssl-dev zlib1g-dev libsqlite3-dev libsdl2-dev
+
+      - name: Build stage-1 compiler
+        run: make
+        timeout-minutes: 15
+
+      # Full suite: all std/*_test.skink suites plus book examples.
+      # SDL_VIDEODRIVER=dummy lets the ui tests run without a display.
+      - name: Run full test suite
+        run: bash run_tests.sh
+        env:
+          SDL_VIDEODRIVER: dummy
+        timeout-minutes: 30
+
+  # ---------------------------------------------------------------------
+  # Job 3: self-hosting verification. Builds the stage-2 compiler using
+  # the stage-1 output — proof that Skink can compile itself. This is a second
+  # full compile, so it is split into its own job to run in parallel
+  # with the test suite rather than serializing behind it.
+  # ---------------------------------------------------------------------
+  stage2-verify:
+    name: Stage-2 self-hosting verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libssl-dev zlib1g-dev libsqlite3-dev libsdl2-dev
+
+      # `make` downloads the pinned stage-0 release on a cold checkout,
+      # compiles stage-1 with it, and links the live std/runtime sources.
+      - name: Build stage-1 compiler
+        run: make
+        timeout-minutes: 15
+
+      # Stage-2: compile the compiler with the compiler it just built.
+      # Another multi-minute compile — same linear-scan-map caveat as
+      # the stage-1 build applies here.
+      - name: Build stage-2 compiler
+        run: make stage2
+        timeout-minutes: 20

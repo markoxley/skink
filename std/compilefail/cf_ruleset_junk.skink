@@ -1,0 +1,20 @@
+// expect: expected 'rule' in ruleset body
+// Strict-parser regression: junk tokens inside a ruleset body were
+// silently skipped instead of diagnosed.
+module main
+
+var temp: float = 20.0
+
+ruleset JunkRules {
+    rule high when temp > 30.0 {
+        action: {
+        }
+        priority: 1
+    }
+    banana;
+}
+
+// main exercises the rejected construct (expect: expected 'rule' in ruleset body).
+fn main() -> int {
+    return 0
+}

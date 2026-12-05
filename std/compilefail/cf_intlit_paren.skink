@@ -1,0 +1,7 @@
+// expect: constant overflows int8
+module main
+// main exercises the rejected construct (expect: constant overflows int8).
+fn main() -> int {
+    var b int8 = (300)
+    return int(b)
+}

@@ -1,0 +1,13 @@
+// expect: constant overflows int
+module main
+
+// Const has no type annotation syntax, so an integer literal initializer
+// always receives the inferred 32-bit int type. Rejecting it even when unused
+// is required because the constant's compile-time value would otherwise be
+// the parser's silently i32-wrapped intVal.
+const N = 5000000000
+
+// main exercises the rejected construct (expect: constant overflows int).
+fn main() -> int {
+    return 0
+}

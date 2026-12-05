@@ -1,0 +1,7 @@
+// expect: constant overflows int
+module main
+// main exercises the rejected construct (expect: constant overflows int).
+fn main() -> int {
+    var x = 0x80000000
+    return x
+}

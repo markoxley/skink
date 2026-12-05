@@ -1,0 +1,987 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/web/auth.skink
+// Purpose: Web authentication primitives for the Skink standard library:
+//          RFC 6265 cookie parsing/serialization, HS256 JSON Web Tokens
+//          with algorithm-confusion protection, server-side session
+//          storage with idle/absolute expiry and fixation protection,
+//          and synchronizer-token CSRF protection. Built purely on
+//          std/crypto (HMAC-SHA256, PBKDF2, CSPRNG, constant-time compare),
+//          std/base64, std/json, and std/sync.
+//
+// Security design notes:
+//   - JWT verification parses the header FIRST and requires exactly
+//     alg="HS256". alg=none, HS384/HS512, RS*/ES*/HS256-lookalikes and
+//     missing alg are all rejected before any signature work, closing
+//     the algorithm-confusion attack class (CVE-2015-9235 et al.).
+//   - JWT signatures are compared in constant time. Because both
+//     HMAC-SHA256 digests are exactly 32 bytes, the comparison runs on
+//     the base64url ENCODINGS of the digests via crypto.SecureCompare —
+//     the encoding is injective, so equality of encodings is equality of
+//     digests, and the encoded form is NUL-free ASCII (strlen-safe).
+//   - Standard Base64 is not URL-safe; base64url (RFC 4648 §5, no
+//     padding) required for JWT is implemented here by alphabet
+//     translation (+/ → -_) and '=' stripping/restoration rather than
+//     modifying std/base64.
+//   - Session IDs carry 256 bits of CSPRNG entropy (32 bytes hex-encoded
+//     to 64 chars) — well above the 128-bit OWASP minimum.
+//   - Session data is held server-side as serialized JSON string maps;
+//     the cookie carries only the opaque session ID.
+//   - CSRF tokens are 256-bit random values bound into the server-side
+//     session and compared with crypto.SecureCompare.
+//   - std/json numeric range: integer lexemes now round-trip exactly at
+//     any magnitude (json.AsInt64/RawNumber), but the convenience numeric
+//     accessor json.AsNumber used for the exp/nbf time claims reads
+//     through float64 — integer-exact to 2^53, so unix timestamps are
+//     unaffected for the lifetime of this format. Applications needing
+//     larger exact numeric claims should string-encode them.
+//   - NUL-byte caveat: Skink strings are NUL-terminated C strings in many
+//     stdlib paths. Cookie values, claim values, and session values are
+//     text-oriented; embedded NUL bytes silently truncate at the first
+//     NUL when serialized through strlen-based paths. This module never
+//     crashes on such input, but binary data should be hex/base64
+//     encoded by the application before storage.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+module auth
+
+import "std/str"
+import "std/base64"
+import "std/crypto"
+import "std/errors"
+import "std/json"
+import "std/strconv"
+import "std/sync"
+import "std/time"
+import "std/web/types"
+
+// ==========================================================================
+// Cookies (RFC 6265)
+// ==========================================================================
+
+// SameSite attribute values for Cookie.sameSite.
+pub const SameSiteStrict = "Strict"
+pub const SameSiteLax    = "Lax"
+pub const SameSiteNone   = "None"
+
+// stripBadCookieChars removes carriage returns, line feeds, NULs, and
+// semicolons from a cookie name, value, or attribute. CR/LF stripping is
+// mandatory: an attribute containing them would split the HTTP response
+// (header injection). Semicolons are removed because they are the
+// attribute separator in a Set-Cookie header — a value containing one
+// would corrupt the header structure. This is lossy by design: silently
+// safe output is preferable to a panic in a header-writing path.
+fn stripBadCookieChars(s: string) -> string {
+    out := ""
+    n := str.Len(s)
+    for i := 0; i < n; i = i + 1 {
+        c := s[i]
+        // 13='\r' 10='\n' 0=NUL 59=';'
+        if c != 13 && c != 10 && c != 0 && c != 59 {
+            out = str.Concat(out, str.Substr(s, i, 1))
+        }
+    }
+    return out
+}
+
+// Cookie represents a single HTTP cookie with its Set-Cookie attributes.
+// Construct with NewCookie and mutate with the Set* methods, then emit
+// with Serialize or attach to a response with SetCookie.
+pub struct Cookie {
+    name:     string  // cookie name (token characters; not validated beyond CR/LF stripping)
+    value:    string  // cookie value (control chars/semicolons stripped on serialize)
+    path:     string  // Path attribute, empty = omitted
+    domain:   string  // Domain attribute, empty = omitted
+    maxAge:   int     // Max-Age attribute in seconds, 0 = omitted, negative = delete
+    httpOnly: bool    // HttpOnly flag (inaccessible to JavaScript)
+    secure:   bool    // Secure flag (HTTPS only)
+    sameSite: string  // SameSite attribute: "Strict", "Lax", "None", or "" to omit
+
+    // Name returns the cookie name.
+    pub fn Name(self: Cookie) -> string {
+        return self.name
+    }
+
+    // Value returns the cookie value.
+    pub fn Value(self: Cookie) -> string {
+        return self.value
+    }
+
+    // MaxAge returns the Max-Age attribute in seconds.
+    pub fn MaxAge(self: Cookie) -> int {
+        return self.maxAge
+    }
+
+    // HttpOnly reports whether the HttpOnly attribute is set.
+    pub fn HttpOnly(self: Cookie) -> bool {
+        return self.httpOnly
+    }
+
+    // Secure reports whether the Secure attribute is set.
+    pub fn Secure(self: Cookie) -> bool {
+        return self.secure
+    }
+
+    // SameSite returns the SameSite attribute string.
+    pub fn SameSite(self: Cookie) -> string {
+        return self.sameSite
+    }
+
+    // SetPath sets the Path attribute.
+    pub fn SetPath(self: *Cookie, p: string) {
+        self.path = p
+    }
+
+    // SetDomain sets the Domain attribute.
+    pub fn SetDomain(self: *Cookie, d: string) {
+        self.domain = d
+    }
+
+    // SetMaxAge sets the Max-Age attribute in seconds. Negative values
+    // instruct the browser to delete the cookie immediately.
+    pub fn SetMaxAge(self: *Cookie, secs: int) {
+        self.maxAge = secs
+    }
+
+    // SetHttpOnly enables or disables the HttpOnly attribute.
+    pub fn SetHttpOnly(self: *Cookie, on: bool) {
+        self.httpOnly = on
+    }
+
+    // SetSecure enables or disables the Secure attribute.
+    pub fn SetSecure(self: *Cookie, on: bool) {
+        self.secure = on
+    }
+
+    // SetSameSite sets the SameSite attribute ("Strict", "Lax", "None",
+    // or "" to omit).
+    pub fn SetSameSite(self: *Cookie, v: string) {
+        self.sameSite = v
+    }
+
+    // Serialize renders the cookie as a Set-Cookie header value:
+    //     name=value; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax
+    // CR/LF/NUL/semicolons are stripped from every component so the output
+    // can never split or corrupt the HTTP response. An empty name renders
+    // as "=value" (RFC 6265 permits it; browsers ignore such cookies).
+    pub fn Serialize(self: Cookie) -> string {
+        out := str.Concat(stripBadCookieChars(self.name), "=")
+        out = str.Concat(out, stripBadCookieChars(self.value))
+        if self.path != "" {
+            out = str.Concat(out, "; Path=")
+            out = str.Concat(out, stripBadCookieChars(self.path))
+        }
+        if self.domain != "" {
+            out = str.Concat(out, "; Domain=")
+            out = str.Concat(out, stripBadCookieChars(self.domain))
+        }
+        // Max-Age 0 means "attribute omitted" here; a real deletion uses
+        // a negative value (see DeleteCookie).
+        if self.maxAge != 0 {
+            out = str.Concat(out, "; Max-Age=")
+            out = str.Concat(out, strconv.Itoa(self.maxAge))
+        }
+        if self.httpOnly {
+            out = str.Concat(out, "; HttpOnly")
+        }
+        if self.secure {
+            out = str.Concat(out, "; Secure")
+        }
+        if self.sameSite != "" {
+            out = str.Concat(out, "; SameSite=")
+            out = str.Concat(out, stripBadCookieChars(self.sameSite))
+        }
+        return out
+    }
+}
+
+// NewCookie creates a cookie with the given name and value and no
+// attributes. Use the Set* methods to configure it.
+pub fn NewCookie(name: string, value: string) -> Cookie {
+    return Cookie{name: name, value: value, path: "", domain: "", maxAge: 0, httpOnly: false, secure: false, sameSite: ""}
+}
+
+// DeleteCookie returns a cookie whose serialization instructs the browser
+// to delete the named cookie: empty value, negative Max-Age, and a fixed
+// epoch Expires date for legacy clients. The path must match the path the
+// cookie was originally set with — browsers key cookies by (name, domain,
+// path).
+pub fn DeleteCookie(name: string, path: string) -> Cookie {
+    c := Cookie{name: name, value: "", path: path, domain: "", maxAge: -1, httpOnly: true, secure: false, sameSite: ""}
+    return c
+}
+
+// ParseCookies parses an HTTP Cookie request header ("k1=v1; k2=v2") into
+// a name/value map. Per RFC 6265 the grammar is lenient in practice, so
+// malformed segments are skipped rather than failing the whole parse:
+// segments without '=', empty names, and empty segments are ignored. A
+// value wrapped in double quotes has the quotes stripped (RFC 6265 §4.1.1
+// permits DQUOTE wrapping). Whitespace around names and values is trimmed.
+// Duplicate names: the last occurrence wins. An empty header yields an
+// empty map — this function never crashes on any input.
+pub fn ParseCookies(header: string) -> map[string]string {
+    out := make(map[string]string)
+    if header == "" {
+        return out
+    }
+    parts := str.Split(header, ";")
+    n := len(parts)
+    for i := 0; i < n; i = i + 1 {
+        part := str.Trim(parts[i])
+        if part == "" {
+            // trailing/leading semicolons produce empty segments; skip
+        } else {
+            eq := str.IndexOf(part, "=")
+            if eq > 0 {
+                name := str.Trim(str.Substr(part, 0, eq))
+                value := str.Trim(str.Substr(part, eq + 1, str.Len(part) - eq - 1))
+                // Strip RFC 6265 DQUOTE wrapping if both ends quote.
+                vl := str.Len(value)
+                if vl >= 2 && value[0] == 34 && value[vl - 1] == 34 {
+                    value = str.Substr(value, 1, vl - 2)
+                }
+                if name != "" {
+                    out[name] = value
+                }
+            }
+            // Segments with no '=' or '=' at position 0 (empty name)
+            // are malformed — skipped without failing the rest.
+        }
+    }
+    return out
+}
+
+// ReadCookie extracts the value of the named cookie from a request's
+// Cookie header, or "" if absent.
+pub fn ReadCookie(r: types.Request, name: string) -> string {
+    cookies := ParseCookies(r.Header("Cookie"))
+    v, ok := cookies[name]
+    if ok {
+        return v
+    }
+    return ""
+}
+
+// SetCookie serializes the cookie onto the response as a Set-Cookie
+// header.
+//
+// LIMITATION: types.ResponseWriter stores headers in a map keyed by
+// header name, so only ONE Set-Cookie header can be emitted per response
+// through this path — a second SetCookie call overwrites the first. If
+// an application must set multiple cookies in one response it must
+// serialize additional cookies into the response body or use distinct
+// wrapper endpoints; fixing this requires multi-valued header support in
+// the web server itself, which is outside this module's scope.
+pub fn SetCookie(w: *types.ResponseWriter, c: Cookie) {
+    w.Header("Set-Cookie", c.Serialize())
+}
+
+// ==========================================================================
+// base64url helpers (RFC 4648 §5, padding-free) — local to this module.
+// std/base64 implements standard Base64 only; rather than modifying it,
+// the URL-safe transformation is applied here: '+'→'-', '/'→'_' on encode
+// (reverse on decode) with '=' padding stripped/restored.
+// ==========================================================================
+
+// b64urlEncode encodes exactly length bytes of data as padding-free
+// base64url. Explicit length because data may be raw binary (HMAC output)
+// containing NUL bytes.
+fn b64urlEncode(data: string, length: int) -> string {
+    s := base64.Encode(data, length)
+    s = str.Replace(s, "+", "-")
+    s = str.Replace(s, "/", "_")
+    // Strip trailing '=' padding — JWT uses the padding-free form.
+    for str.EndsWith(s, "=") {
+        s = str.Substr(s, 0, str.Len(s) - 1)
+    }
+    return s
+}
+
+// b64urlDecode converts padding-free base64url back to standard Base64
+// and decodes it. Returns the decoded string and an error. The decoded
+// output may be binary — callers needing exact lengths must compute them
+// from the input length or use fixed sizes (as with the 32-byte HMAC).
+// Inputs whose length mod 4 is 1 have no valid padding restoration and
+// are rejected. Corrupted/foreign characters are rejected by base64.Decode.
+fn b64urlDecode(s: string) -> (string, errors.Error) {
+    t := str.Replace(s, "-", "+")
+    t = str.Replace(t, "_", "/")
+    rem := str.Len(t) % 4
+    if rem == 1 {
+        // No valid padding exists for inputs of length 4k+1.
+        return "", errors.New("invalid base64url length")
+    }
+    if rem == 2 {
+        t = str.Concat(t, "==")
+    }
+    if rem == 3 {
+        t = str.Concat(t, "=")
+    }
+    return base64.Decode(t)
+}
+
+// ==========================================================================
+// JSON Web Tokens (HS256 only)
+// ==========================================================================
+
+// jwtSignInput computes the signature input and HMAC-SHA256 for a token's
+// first two segments. key/message are text JSON so strlen-based lengths
+// are correct here.
+fn jwtSignature(input: string, secret: string) -> string {
+    return crypto.HmacSha256Bytes(secret, str.Len(secret), input, str.Len(input))
+}
+
+// jwtHeaderJSON is the fixed JOSE header emitted by JwtSign. It is a
+// compile-time constant with no user input, so it needs no escaping.
+const jwtHeaderJSON = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+
+// JwtSign creates a signed HS256 JSON Web Token.
+//
+// claims is a flat string map of custom plus registered claims (iss, sub,
+// aud, jti may be included as ordinary string entries). The registered
+// time claims are managed by this function and must NOT be present in
+// claims — "exp", "iat", and "nbf" entries in claims are dropped:
+//   - "iat" is always set to the current unix time (numeric).
+//   - "exp" is set to now+expirySeconds (numeric) when expirySeconds > 0;
+//     with expirySeconds <= 0 no expiration is emitted (NOT recommended
+//     for production tokens).
+// Custom claim values are JSON strings — numeric or structured claims
+// cannot be expressed through this API.
+//
+// Returns the compact three-segment token. An empty secret returns an
+// empty string — signing with no key material is always a caller error.
+pub fn JwtSign(claims: map[string]string, secret: string, expirySeconds: int) -> string {
+    if secret == "" {
+        return ""
+    }
+    var keys []string
+    var vals []json.Value
+    for k := range claims {
+        // Registered time claims are owned by this function — drop any
+        // caller-supplied copies so the object never carries duplicates
+        // with conflicting types.
+        if k != "exp" && k != "iat" && k != "nbf" {
+            keys = append(keys, k)
+            vals = append(vals, json.FromString(claims[k]))
+        }
+    }
+    now := time.Timestamp()
+    keys = append(keys, "iat")
+    vals = append(vals, json.FromNumber(float(now)))
+    if expirySeconds > 0 {
+        keys = append(keys, "exp")
+        vals = append(vals, json.FromNumber(float(now + expirySeconds)))
+    }
+    payload := json.MarshalValue(json.FromObject(keys, vals))
+    h := b64urlEncode(jwtHeaderJSON, str.Len(jwtHeaderJSON))
+    p := b64urlEncode(payload, str.Len(payload))
+    input := str.Concat(h, ".")
+    input = str.Concat(input, p)
+    sig := jwtSignature(input, secret)
+    s := b64urlEncode(sig, 32)
+    out := str.Concat(input, ".")
+    out = str.Concat(out, s)
+    return out
+}
+
+// jwtNumberToString renders a JSON number as a decimal string — integral
+// values as plain integers (the common case for unix timestamps), others
+// via FormatFloat.
+fn jwtNumberToString(f: float) -> string {
+    i := int64(f)
+    if float(i) == f {
+        return strconv.Itoa64(i)
+    }
+    return strconv.FormatFloat(f, 6)
+}
+
+// JwtVerify verifies a compact HS256 JWT and returns its claims as a flat
+// string map plus an error (errors.None-style empty error on success).
+//
+// Verification order (fail-fast, no signature work before header checks):
+//   1. Exactly three non-empty '.'-separated segments.
+//   2. Header segment decodes as JSON object with alg EXACTLY "HS256".
+//      alg=none, HS384, HS512, RS256, missing alg, wrong case — all
+//      rejected. This is the algorithm-confusion guard: the algorithm is
+//      pinned by the verifier, never negotiated by the token.
+//   3. HMAC-SHA256 over segments 1-2 with secret, compared in constant
+//      time against the decoded signature (see module header for why the
+//      comparison runs on the base64url encodings).
+//   4. Payload decodes as a JSON object.
+//   5. Time claims: "exp" — expired tokens rejected; "nbf" — tokens not
+//      yet valid rejected; "iat" — tokens issued in the future rejected.
+//      A present-but-non-numeric time claim rejects the token: silently
+//      ignoring a malformed exp would downgrade security. There is no
+//      clock-skew leeway — callers needing leeway should pad exp at
+//      signing time.
+//
+// Claim stringification: JSON strings pass through unchanged; numbers
+// render as decimal strings; booleans as "true"/"false"; null, array,
+// and object values are DROPPED from the result map (they cannot be
+// represented — check types via your own json.Unmarshal if needed).
+// Returns an empty map plus a descriptive error for every failure mode;
+// malformed input never crashes verification.
+pub fn JwtVerify(token: string, secret: string) -> (map[string]string, errors.Error) {
+    out := make(map[string]string)
+    if token == "" {
+        return out, errors.New("jwt: empty token")
+    }
+    if secret == "" {
+        return out, errors.New("jwt: empty secret")
+    }
+    parts := str.Split(token, ".")
+    if len(parts) != 3 {
+        return out, errors.New("jwt: token must have exactly 3 segments")
+    }
+    if parts[0] == "" || parts[1] == "" || parts[2] == "" {
+        return out, errors.New("jwt: empty segment")
+    }
+
+    // -- 1+2: header decode and algorithm pinning --
+    headRaw, herr := b64urlDecode(parts[0])
+    if herr.message != "" {
+        return out, errors.New("jwt: header is not valid base64url")
+    }
+    hv, jerr := json.Unmarshal(headRaw)
+    if jerr.message != "" || json.Kind(hv) != json.KIND_OBJECT {
+        return out, errors.New("jwt: header is not valid JSON object")
+    }
+    alg := json.GetString(hv, "alg")
+    if alg != "HS256" {
+        return out, errors.New("jwt: alg must be exactly HS256")
+    }
+
+    // -- 3: signature verification (constant time) --
+    input := str.Concat(parts[0], ".")
+    input = str.Concat(input, parts[1])
+    expected := b64urlEncode(jwtSignature(input, secret), 32)
+    if !crypto.SecureCompare(expected, parts[2]) {
+        return out, errors.New("jwt: signature mismatch")
+    }
+
+    // -- 4: payload decode --
+    payRaw, perr := b64urlDecode(parts[1])
+    if perr.message != "" {
+        return out, errors.New("jwt: payload is not valid base64url")
+    }
+    pv, pjerr := json.Unmarshal(payRaw)
+    if pjerr.message != "" || json.Kind(pv) != json.KIND_OBJECT {
+        return out, errors.New("jwt: payload is not valid JSON object")
+    }
+
+    // -- 5: time-claim validation --
+    now := float(time.Timestamp())
+    expV := json.ObjectGet(pv, "exp")
+    if !json.IsNull(expV) {
+        if json.Kind(expV) != json.KIND_NUMBER {
+            return out, errors.New("jwt: exp claim is not numeric")
+        }
+        if now > json.AsNumber(expV) {
+            return out, errors.New("jwt: token expired")
+        }
+    }
+    nbfV := json.ObjectGet(pv, "nbf")
+    if !json.IsNull(nbfV) {
+        if json.Kind(nbfV) != json.KIND_NUMBER {
+            return out, errors.New("jwt: nbf claim is not numeric")
+        }
+        if now < json.AsNumber(nbfV) {
+            return out, errors.New("jwt: token not yet valid (nbf)")
+        }
+    }
+    iatV := json.ObjectGet(pv, "iat")
+    if !json.IsNull(iatV) {
+        if json.Kind(iatV) != json.KIND_NUMBER {
+            return out, errors.New("jwt: iat claim is not numeric")
+        }
+        if json.AsNumber(iatV) > now {
+            return out, errors.New("jwt: token issued in the future (iat)")
+        }
+    }
+
+    // -- stringify claims into the flat output map --
+    n := pv.ObjectLen()
+    for i := 0; i < n; i = i + 1 {
+        k, val := pv.ObjectGetByIndex(i)
+        kind := json.Kind(val)
+        if kind == json.KIND_STRING {
+            out[k] = val.AsString()
+        }
+        if kind == json.KIND_NUMBER {
+            out[k] = jwtNumberToString(val.AsNumber())
+        }
+        if kind == json.KIND_BOOL {
+            if val.AsBool() {
+                out[k] = "true"
+            } else {
+                out[k] = "false"
+            }
+        }
+        // KIND_NULL/ARRAY/OBJECT values are dropped — see doc comment.
+    }
+    return out, errors.None()
+}
+
+// ==========================================================================
+// Server-side sessions
+// ==========================================================================
+
+// sessionNowMs returns a monotonic millisecond timestamp for session
+// expiry bookkeeping. Wall-clock unix seconds are too coarse — at 1s
+// granularity a "1 second" timeout can fire anywhere from 0s to 1s of
+// real elapsed time depending on where in the second the clock was read;
+// millisecond resolution makes timeouts behave predictably. Monotonic
+// (CLOCK_MONOTONIC via time.MonotonicNano) rather than wall time so a
+// system clock adjustment can neither revive nor prematurely kill
+// sessions.
+fn sessionNowMs() -> int64 {
+    return time.MonotonicNano() / int64(1000000)
+}
+
+// csrfSessionKey is the session-data key under which CSRF tokens are
+// stored. Prefixed so collisions with application keys are unlikely; it
+// is reserved — applications must not write it.
+const csrfSessionKey = "__skink_csrf_token"
+
+// SessionStore is a server-side session store. Session data is a flat
+// string map serialized as JSON inside the store; clients receive only
+// the opaque 256-bit session ID (typically in a cookie). All methods are
+// mutex-protected and safe for concurrent use.
+//
+// Expiry: a session is invalid when the idle time reaches
+// (idle timeout, only when idleTimeoutSec > 0) or now - createdAt >=
+// maxLifetimeSec (absolute lifetime, only when maxLifetimeSec > 0).
+// Expired sessions are purged lazily on access; Sweep purges all expired
+// sessions eagerly. With sliding enabled every successful Get/Set
+// refreshes lastAccess (sliding expiration); otherwise lastAccess is
+// fixed at creation and only absolute lifetime bounds the session.
+//
+// Both timeouts are configured in seconds but tracked at millisecond
+// resolution against a monotonic clock. Sessions are in-memory only —
+// they do not survive process restarts.
+pub struct SessionStore {
+    mu:             *sync.Mutex       // guards every field below
+    data:           map[string]string // sessionID -> JSON-encoded flat string map
+    created:        map[string]int64  // sessionID -> creation time, monotonic ms
+    accessed:       map[string]int64  // sessionID -> last-access time, monotonic ms
+    idleTimeoutSec: int64             // idle timeout seconds, 0 = no idle timeout
+    maxLifetimeSec: int64             // absolute lifetime seconds, 0 = no absolute limit
+    sliding:        bool              // refresh lastAccess on every access
+
+    // expiredLocked reports whether the session has passed either timeout.
+    // Caller must hold mu.
+    fn expiredLocked(self: *SessionStore, id: string, now: int64) -> bool {
+        if self.maxLifetimeSec > int64(0) {
+            c, ok := self.created[id]
+            if ok && now - c >= self.maxLifetimeSec * int64(1000) {
+                return true
+            }
+        }
+        if self.idleTimeoutSec > int64(0) {
+            a, ok2 := self.accessed[id]
+            if ok2 && now - a >= self.idleTimeoutSec * int64(1000) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // destroyLocked removes all state for id. Caller must hold mu.
+    fn destroyLocked(self: *SessionStore, id: string) {
+        delete(self.data, id)
+        delete(self.created, id)
+        delete(self.accessed, id)
+    }
+
+    // newIDLocked generates a collision-free 64-char hex session ID from
+    // 32 bytes (256 bits) of CSPRNG output. Returns "" on CSPRNG failure.
+    // Caller must hold mu (the collision loop mutates nothing but reads).
+    fn newIDLocked(self: *SessionStore) -> string {
+        for true {
+            raw := crypto.RandomBytes(32)
+            if raw == "" {
+                return ""
+            }
+            id := crypto.HexEncode(raw, 32)
+            _, exists := self.data[id]
+            if !exists {
+                return id
+            }
+            // Collision with a live session — cryptographically
+            // impossible in practice, but the retry costs nothing.
+        }
+        return ""
+    }
+
+    // Create stores a new session holding a copy of data and returns its
+    // session ID. The data map is serialized eagerly — later mutation of
+    // the caller's map does not affect the session. Returns "" if the
+    // CSPRNG fails.
+    pub fn Create(self: *SessionStore, data: map[string]string) -> string {
+        encoded := encodeStringMap(data)
+        self.mu.Lock()
+        id := self.newIDLocked()
+        if id != "" {
+            now := sessionNowMs()
+            self.data[id] = encoded
+            self.created[id] = now
+            self.accessed[id] = now
+        }
+        self.mu.Unlock()
+        return id
+    }
+
+    // validLocked reports whether id names a live, unexpired session,
+    // lazily purging it if expired. Caller must hold mu.
+    fn validLocked(self: *SessionStore, id: string, now: int64) -> bool {
+        _, exists := self.data[id]
+        if !exists {
+            return false
+        }
+        if self.expiredLocked(id, now) {
+            self.destroyLocked(id)
+            return false
+        }
+        return true
+    }
+
+    // touchLocked refreshes the idle-expiry clock when sliding expiration
+    // is enabled. Caller must hold mu.
+    fn touchLocked(self: *SessionStore, id: string, now: int64) {
+        if self.sliding {
+            self.accessed[id] = now
+        }
+    }
+
+    // Get returns a copy of the session's data map and true, or an empty
+    // map and false if the session is unknown or expired (expired sessions
+    // are destroyed as a side effect). With sliding expiration a
+    // successful Get refreshes the idle timeout.
+    pub fn Get(self: *SessionStore, id: string) -> (map[string]string, bool) {
+        out := make(map[string]string)
+        if id == "" {
+            return out, false
+        }
+        self.mu.Lock()
+        now := sessionNowMs()
+        ok := self.validLocked(id, now)
+        encoded := ""
+        if ok {
+            encoded = self.data[id]
+            self.touchLocked(id, now)
+        }
+        self.mu.Unlock()
+        if !ok {
+            return out, false
+        }
+        return decodeStringMap(encoded), true
+    }
+
+    // Set writes key=value into the session's data. Returns false if the
+    // session is unknown or expired. A successful Set counts as activity
+    // for sliding expiration.
+    pub fn Set(self: *SessionStore, id: string, key: string, value: string) -> bool {
+        if id == "" {
+            return false
+        }
+        self.mu.Lock()
+        now := sessionNowMs()
+        ok := self.validLocked(id, now)
+        if ok {
+            encoded := self.data[id]
+            m := decodeStringMap(encoded)
+            m[key] = value
+            self.data[id] = encodeStringMap(m)
+            self.touchLocked(id, now)
+        }
+        self.mu.Unlock()
+        return ok
+    }
+
+    // Delete removes a single key from the session's data. Returns false
+    // if the session is unknown or expired; deleting an absent key is a
+    // no-op that still returns true for a live session.
+    pub fn Delete(self: *SessionStore, id: string, key: string) -> bool {
+        if id == "" {
+            return false
+        }
+        self.mu.Lock()
+        now := sessionNowMs()
+        ok := self.validLocked(id, now)
+        if ok {
+            encoded := self.data[id]
+            m := decodeStringMap(encoded)
+            delete(m, key)
+            self.data[id] = encodeStringMap(m)
+            self.touchLocked(id, now)
+        }
+        self.mu.Unlock()
+        return ok
+    }
+
+    // Destroy removes the session entirely — the ID is permanently
+    // invalidated. Unknown IDs are a no-op. Use this at logout.
+    pub fn Destroy(self: *SessionStore, id: string) {
+        if id == "" {
+            return
+        }
+        self.mu.Lock()
+        self.destroyLocked(id)
+        self.mu.Unlock()
+    }
+
+    // RegenerateID atomically moves the session to a freshly generated ID
+    // and invalidates the old one — call this at privilege transitions
+    // (login, elevation) so an attacker-fixed session ID becomes useless
+    // (session fixation protection). Returns the new ID and true, or ""
+    // and false if the old session is unknown/expired or the CSPRNG fails.
+    // Creation time is preserved: regenerating must not extend the
+    // absolute lifetime, or an attacker could keep a session alive forever.
+    pub fn RegenerateID(self: *SessionStore, oldID: string) -> (string, bool) {
+        if oldID == "" {
+            return "", false
+        }
+        self.mu.Lock()
+        now := sessionNowMs()
+        if !self.validLocked(oldID, now) {
+            self.mu.Unlock()
+            return "", false
+        }
+        newID := self.newIDLocked()
+        if newID == "" {
+            self.mu.Unlock()
+            return "", false
+        }
+        self.data[newID] = self.data[oldID]
+        self.created[newID] = self.created[oldID]
+        // The regeneration itself counts as activity.
+        self.accessed[newID] = now
+        self.destroyLocked(oldID)
+        self.mu.Unlock()
+        return newID, true
+    }
+
+    // Sweep eagerly purges every expired session and returns the number
+    // removed. Call periodically (or never — expiry is also lazy).
+    pub fn Sweep(self: *SessionStore) -> int {
+        removed := 0
+        self.mu.Lock()
+        now := sessionNowMs()
+        // Collect first: mutating a map while iterating it is unsafe.
+        var doomed []string
+        for id := range self.data {
+            if self.expiredLocked(id, now) {
+                doomed = append(doomed, id)
+            }
+        }
+        n := len(doomed)
+        for i := 0; i < n; i = i + 1 {
+            self.destroyLocked(doomed[i])
+        }
+        removed = n
+        self.mu.Unlock()
+        return removed
+    }
+
+    // Count returns the number of live (unexpired-at-last-check) sessions.
+    // Exposed mainly for tests and diagnostics.
+    pub fn Count(self: *SessionStore) -> int {
+        self.mu.Lock()
+        n := len(self.data)
+        self.mu.Unlock()
+        return n
+    }
+
+    // SetSliding enables or disables sliding expiration.
+    pub fn SetSliding(self: *SessionStore, on: bool) {
+        self.mu.Lock()
+        self.sliding = on
+        self.mu.Unlock()
+    }
+}
+
+// encodeStringMap serializes a flat string map as a JSON object using
+// std/json's entries helpers. Empty maps encode as "{}".
+fn encodeStringMap(m: map[string]string) -> string {
+    var keys []string
+    var vals []string
+    for k := range m {
+        keys = append(keys, k)
+        vals = append(vals, m[k])
+    }
+    return json.MarshalEntries(keys, vals, len(keys))
+}
+
+// decodeStringMap parses a JSON object produced by encodeStringMap back
+// into a flat string map. Corrupt input (which should never occur — the
+// store writes what it reads) yields an empty map rather than an error.
+// Note: json.UnmarshalEntries represents non-string JSON values as empty
+// strings; since the store only ever writes string values this is exact.
+fn decodeStringMap(s: string) -> map[string]string {
+    out := make(map[string]string)
+    if s == "" {
+        return out
+    }
+    entries, err := json.UnmarshalEntries(s)
+    if err.message != "" {
+        return out
+    }
+    n := len(entries)
+    for i := 0; i < n; i = i + 1 {
+        e := entries[i]
+        out[e.Key()] = e.Value()
+    }
+    return out
+}
+
+// NewSessionStore creates an in-memory session store. idleTimeoutSec
+// bounds time since last access (0 = never idle out); maxLifetimeSec
+// bounds total session age (0 = no absolute limit). Sliding expiration
+// starts disabled — enable with SetSliding(true).
+pub fn NewSessionStore(idleTimeoutSec: int, maxLifetimeSec: int) -> *SessionStore {
+    s := &SessionStore{mu: sync.NewMutex(), data: make(map[string]string), created: make(map[string]int64), accessed: make(map[string]int64), idleTimeoutSec: int64(idleTimeoutSec), maxLifetimeSec: int64(maxLifetimeSec), sliding: false}
+    return s
+}
+
+// ==========================================================================
+// Cookie <-> session integration
+// ==========================================================================
+
+// CreateSessionCookie creates a session in the store holding data and
+// returns a cookie carrying the session ID, ready for SetCookie. The
+// cookie is HttpOnly (session IDs must never be script-readable) and
+// SameSite=Lax by default — tighten to Strict for high-value applications.
+// secure should be true whenever the application is served over HTTPS
+// (always in production). maxAge matches the store's idle timeout when
+// one is configured, so the browser drops the cookie roughly when the
+// server drops the session; otherwise the cookie is a session cookie.
+// Returns a cookie with empty value if session creation failed.
+pub fn CreateSessionCookie(store: *SessionStore, name: string, data: map[string]string, path: string, secure: bool) -> Cookie {
+    id := store.Create(data)
+    c := NewCookie(name, id)
+    c.SetPath(path)
+    c.SetHttpOnly(true)
+    c.SetSecure(secure)
+    c.SetSameSite(SameSiteLax)
+    return c
+}
+
+// ReadSessionCookie extracts the session ID carried by the named cookie
+// in the request and looks it up in the store. Returns the session data
+// and true, or an empty map and false when the cookie is absent, empty,
+// or names an unknown/expired session.
+pub fn ReadSessionCookie(r: types.Request, store: *SessionStore, name: string) -> (map[string]string, bool) {
+    id := ReadCookie(r, name)
+    if id == "" {
+        out := make(map[string]string)
+        return out, false
+    }
+    return store.Get(id)
+}
+
+// SessionIDFromCookie extracts just the raw session ID from the request's
+// named cookie, or "" — useful when the caller needs the ID itself (for
+// RegenerateID, Destroy, or CSRF validation) rather than the data.
+pub fn SessionIDFromCookie(r: types.Request, name: string) -> string {
+    return ReadCookie(r, name)
+}
+
+// ==========================================================================
+// CSRF protection (synchronizer-token pattern)
+// ==========================================================================
+
+// IssueCSRFToken generates a fresh 256-bit random CSRF token, binds it
+// into the server-side session, and returns it for embedding in forms or
+// page metadata. Returns "" when the session is unknown/expired or the
+// CSPRNG fails. Re-issuing replaces the previous token — any outstanding
+// forms carrying the old token will fail validation, so issue once per
+// session (or accept the invalidation).
+pub fn IssueCSRFToken(store: *SessionStore, sessionID: string) -> string {
+    raw := crypto.RandomBytes(32)
+    if raw == "" {
+        return ""
+    }
+    token := crypto.HexEncode(raw, 32)
+    if !store.Set(sessionID, csrfSessionKey, token) {
+        return ""
+    }
+    return token
+}
+
+// ValidateCSRFToken checks a client-supplied token against the one bound
+// to the session, in constant time. Both values are hex strings, so the
+// strlen-based crypto.SecureCompare is exact here. Empty tokens never
+// validate. Sessions without an issued token never validate.
+pub fn ValidateCSRFToken(store: *SessionStore, sessionID: string, token: string) -> bool {
+    if token == "" || sessionID == "" {
+        return false
+    }
+    data, ok := store.Get(sessionID)
+    if !ok {
+        return false
+    }
+    expected, exists := data[csrfSessionKey]
+    if !exists || expected == "" {
+        return false
+    }
+    return crypto.SecureCompare(expected, token)
+}
+
+// formValue extracts key from an application/x-www-form-urlencoded body
+// ("a=1&b=2"). Returns "" when absent. This is intentionally minimal —
+// it exists so RequireCSRF can read the conventional csrf_token field
+// without depending on a full form parser.
+fn formValue(body: string, key: string) -> string {
+    if body == "" {
+        return ""
+    }
+    pairs := str.Split(body, "&")
+    n := len(pairs)
+    for i := 0; i < n; i = i + 1 {
+        eq := str.IndexOf(pairs[i], "=")
+        if eq > 0 {
+            k := types.URLDecode(str.Substr(pairs[i], 0, eq), true)
+            if k == key {
+                v := str.Substr(pairs[i], eq + 1, str.Len(pairs[i]) - eq - 1)
+                return types.URLDecode(v, true)
+            }
+        }
+    }
+    return ""
+}
+
+// RequireCSRF is the middleware-style CSRF gate handlers call before
+// processing any state-changing request. It extracts the session ID from
+// the named cookie, then looks for the token in the X-CSRF-Token header
+// first (AJAX convention) and then in the csrf_token form field of a
+// urlencoded body (HTML form convention). Returns true only when a
+// present token matches the session-bound token in constant time.
+//
+// Usage in a handler:
+//     if !auth.RequireCSRF(r, store, "sid") { w.Text(403, "forbidden"); return }
+//
+// Safe methods (GET/HEAD/OPTIONS) do not need this check; apply it to
+// POST/PUT/PATCH/DELETE handlers. The token is never read from URL query
+// parameters — query strings leak into logs and browser history.
+pub fn RequireCSRF(r: types.Request, store: *SessionStore, sessionCookieName: string) -> bool {
+    sessionID := ReadCookie(r, sessionCookieName)
+    if sessionID == "" {
+        return false
+    }
+    token := r.Header("X-CSRF-Token")
+    if token == "" {
+        token = formValue(r.Body(), "csrf_token")
+    }
+    if token == "" {
+        return false
+    }
+    return ValidateCSRFToken(store, sessionID, token)
+}

@@ -1,0 +1,18 @@
+// expect: rule requires 'when' clause
+// Strict-parser regression: a rule without a 'when' clause was accepted.
+module main
+
+var temp: float = 20.0
+
+ruleset NoWhenRules {
+    rule high temp > 30.0 {
+        action: {
+        }
+        priority: 1
+    }
+}
+
+// main exercises the rejected construct (expect: rule requires 'when' clause).
+fn main() -> int {
+    return 0
+}

@@ -1,0 +1,11 @@
+// expect: cannot compare error values
+module main
+// main exercises the rejected construct (expect: cannot compare error values).
+fn main() -> int {
+    var a error
+    var b error
+    if a == b {
+        return 1
+    }
+    return 0
+}

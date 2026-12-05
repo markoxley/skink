@@ -1,0 +1,16 @@
+// expect: expected 'fn' in service body
+// Strict-parser regression: non-fn tokens inside a service body were
+// silently skipped instead of diagnosed.
+module main
+
+service JunkService {
+    fn foo() -> int {
+        return 1
+    }
+    var x int;
+}
+
+// main exercises the rejected construct (expect: expected 'fn' in service body).
+fn main() -> int {
+    return 0
+}

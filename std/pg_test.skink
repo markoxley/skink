@@ -1,0 +1,1422 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/pg_test.skink
+// Purpose: End-to-end regression tests for std/pg, the pure-Skink
+//          PostgreSQL wire-protocol client. No live PostgreSQL server
+//          exists in the test environment, so every test drives the
+//          client against an in-process MOCK SERVER: a spawned thread
+//          accepts one loopback TCP connection and speaks just enough
+//          wire protocol v3 to validate the client's framing, encoding,
+//          decoding, and error handling end to end:
+//            - startup + AuthenticationOk/cleartext/MD5/SCRAM-SHA-256
+//              (the SCRAM mock performs full server-side verification of
+//              the client proof — a wrong Hi()/HMAC implementation fails)
+//            - simple query: multi-row, multi-column, NULL vs empty,
+//              column type OIDs, command tags, error responses
+//            - extended protocol: Parse/Bind/Describe/Execute/Sync with
+//              captured $1/$2 parameters (injection-safety round trip)
+//            - transactions, migrations, the std/db facade dispatch
+//            - robustness: unknown message types, truncated messages,
+//              dropped connections (must error, never hang or crash)
+//
+//          The mock server threads exit when their single connection
+//          closes; tests spin-wait on gServerDone so no thread or global
+//          state leaks into the next test. Ports come from binding
+//          127.0.0.1:0 and reading back the kernel-assigned port with
+//          getsockname, so no fixed-port collisions are possible.
+//
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module pg_test
+
+import "std/base64"
+import "std/crypto"
+import "std/db"
+import "std/libc"
+import "std/net"
+import "std/pg"
+import "std/str"
+import "std/strconv"
+import "std/time"
+import "testing"
+
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+extern fn getsockname(fd: int, addr: string, len: *int) -> int
+
+// OpenSSL MD5 with explicit length — used to independently recompute the
+// expected MD5 password response in TestMD5Auth.
+extern fn MD5(d: string, n: int64, md: string) -> string
+
+// ---------------------------------------------------------------------------
+// Mock-server scripting state. Tests run sequentially, so these globals are
+// safe: each test resets them, spawns one mock thread serving exactly one
+// connection, and waits for the thread to exit before returning.
+// ---------------------------------------------------------------------------
+
+var gCols []string   // canned RowDescription column names
+var gTypes []int     // canned column type OIDs
+var gVals []string   // canned row-major flattened row values
+var gNulls []bool    // canned row-major NULL flags
+var gTag string      // canned CommandComplete tag
+var gErrOn string    // substring that triggers an ErrorResponse in queries
+var gCaptured []string  // client messages captured by the mock (queries, passwords, params)
+var gServerDone int  // incremented each time a mock thread exits
+var gScramProofOk bool  // set by the SCRAM mock after verifying the client proof
+
+// Mock behavior modes.
+const mockSimple = 0     // immediate AuthenticationOk, serve canned results
+const mockMD5 = 1        // demand MD5 password, capture the response
+const mockCleartext = 2  // demand cleartext password, capture it
+const mockSCRAM = 3      // full SCRAM-SHA-256 conversation with verification
+const mockAuthErr = 4    // reject the startup with a FATAL error
+const mockDrop = 5       // close the connection when a query arrives
+const mockTruncated = 6  // send a truncated DataRow then close
+const mockUnknown = 7    // interleave unknown message types in responses
+
+// resetMock clears all scripting state for a fresh test.
+fn resetMock() {
+    var e1 []string
+    var e2 []int
+    var e3 []bool
+    gCols = e1
+    gTypes = e2
+    gVals = e1
+    gNulls = e3
+    gTag = "SELECT 0"
+    gErrOn = ""
+    gCaptured = e1
+    gScramProofOk = false
+}
+
+// ---------------------------------------------------------------------------
+// Mock-server binary helpers (independent reimplementation of the client's
+// framing — duplication is intentional so a framing bug cannot cancel out
+// on both sides of the test).
+// ---------------------------------------------------------------------------
+
+// mwByte writes one byte at the cursor in the buffer pair.
+fn mwByte(buf: string, pos: int, b: int) {
+    Skink_mem_write_byte(buf, int64(pos), b & 255)
+}
+
+// mw32 writes a big-endian int32 at pos.
+fn mw32(buf: string, pos: int, v: int) {
+    Skink_mem_write_byte(buf, int64(pos), (v >> 24) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 1), (v >> 16) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 2), (v >> 8) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 3), v & 255)
+}
+
+// mrd32 reads a big-endian int32 at pos.
+fn mrd32(buf: string, pos: int) -> int {
+    return (Skink_mem_byte(buf, int64(pos)) << 24) | (Skink_mem_byte(buf, int64(pos + 1)) << 16) |
+        (Skink_mem_byte(buf, int64(pos + 2)) << 8) | Skink_mem_byte(buf, int64(pos + 3))
+}
+
+// mockReadFull reads exactly n bytes or returns false.
+fn mockReadFull(conn: *net.Connection, buf: string, n: int) -> bool {
+    got := 0
+    for got < n {
+        r := conn.Read(string(int64(buf) + int64(got)), n - got)
+        if r <= 0 {
+            return false
+        }
+        got = got + r
+    }
+    return true
+}
+
+// mockReadMsg reads one typed frontend message. Returns ok=false on EOF.
+fn mockReadMsg(conn: *net.Connection) -> (int, string, int, bool) {
+    hdr := libc.malloc(6)
+    if !mockReadFull(conn, hdr, 5) {
+        libc.free(hdr)
+        return 0, "", 0, false
+    }
+    t := Skink_mem_byte(hdr, int64(0))
+    bodyLen := mrd32(hdr, 1) - 4
+    libc.free(hdr)
+    if bodyLen < 0 || bodyLen > 16777216 {
+        return 0, "", 0, false
+    }
+    body := libc.malloc(bodyLen + 1)
+    Skink_mem_write_byte(body, int64(bodyLen), 0)
+    if bodyLen > 0 {
+        if !mockReadFull(conn, body, bodyLen) {
+            libc.free(body)
+            return 0, "", 0, false
+        }
+    }
+    return t, body, bodyLen, true
+}
+
+// mockSend frames and sends one backend message (type byte + length + payload).
+fn mockSend(conn: *net.Connection, mtype: int, payload: string, payloadLen: int) {
+    total := 5 + payloadLen
+    buf := libc.calloc(total + 1, 1)
+    Skink_mem_write_byte(buf, int64(0), mtype & 255)
+    mw32(buf, 1, payloadLen + 4)
+    if payloadLen > 0 {
+        libc.memcpy(string(int64(buf) + int64(5)), payload, int64(payloadLen))
+    }
+    conn.SendAll(buf, total)
+    libc.free(buf)
+}
+
+// captureStr copies binary bytes into a NUL-terminated string and appends
+// it to the capture log.
+fn captureStr(body: string, off: int, len: int) {
+    out := libc.malloc(len + 1)
+    if len > 0 {
+        libc.memcpy(out, string(int64(body) + int64(off)), int64(len))
+    }
+    Skink_mem_write_byte(out, int64(len), 0)
+    gCaptured = append(gCaptured, out)
+}
+
+// mcstrlen measures a NUL-terminated string inside a binary buffer.
+fn mcstrlen(buf: string, len: int) -> int {
+    i := 0
+    for i < len {
+        if Skink_mem_byte(buf, int64(i)) == 0 {
+            return i
+        }
+        i = i + 1
+    }
+    return len
+}
+
+// ---------------------------------------------------------------------------
+// Mock-server message builders
+// ---------------------------------------------------------------------------
+
+// sendAuthOkReady sends AuthenticationOk + ParameterStatus + BackendKeyData
+// + ReadyForQuery — the standard post-auth handshake.
+fn sendAuthOkReady(conn: *net.Connection) {
+    body := libc.calloc(8, 1)
+    mw32(body, 0, 0)
+    mockSend(conn, 82, body, 4) // 'R' AuthenticationOk
+    libc.free(body)
+
+    // ParameterStatus server_version=15 — realistic noise the client
+    // must skip.
+    ps := libc.calloc(32, 1)
+    pv := "server_version"
+    libc.memcpy(ps, pv, int64(15))
+    libc.memcpy(string(int64(ps) + int64(15)), "15", int64(3))
+    mockSend(conn, 83, ps, 18) // 'S'
+    libc.free(ps)
+
+    kb := libc.calloc(8, 1)
+    mw32(kb, 0, 12345)
+    mw32(kb, 4, 67890)
+    mockSend(conn, 75, kb, 8) // 'K' BackendKeyData
+    libc.free(kb)
+
+    sendReady(conn, 73) // 'I' idle
+}
+
+// sendReady sends ReadyForQuery with the given transaction status byte.
+fn sendReady(conn: *net.Connection, txByte: int) {
+    body := libc.calloc(2, 1)
+    Skink_mem_write_byte(body, int64(0), txByte)
+    mockSend(conn, 90, body, 1) // 'Z'
+    libc.free(body)
+}
+
+// sendErrorResponse sends an ErrorResponse with severity/code/message
+// followed by nothing — callers add ReadyForQuery where appropriate.
+fn sendErrorFields(conn: *net.Connection, severity: string, code: string, message: string) {
+    cap := str.Len(severity) + str.Len(code) + str.Len(message) + 16
+    body := libc.calloc(cap, 1)
+    pos := 0
+    Skink_mem_write_byte(body, int64(pos), 83) // 'S'
+    pos = pos + 1
+    libc.memcpy(string(int64(body) + int64(pos)), severity, int64(str.Len(severity) + 1))
+    pos = pos + str.Len(severity) + 1
+    Skink_mem_write_byte(body, int64(pos), 67) // 'C'
+    pos = pos + 1
+    libc.memcpy(string(int64(body) + int64(pos)), code, int64(str.Len(code) + 1))
+    pos = pos + str.Len(code) + 1
+    Skink_mem_write_byte(body, int64(pos), 77) // 'M'
+    pos = pos + 1
+    libc.memcpy(string(int64(body) + int64(pos)), message, int64(str.Len(message) + 1))
+    pos = pos + str.Len(message) + 1
+    Skink_mem_write_byte(body, int64(pos), 0)
+    pos = pos + 1
+    mockSend(conn, 69, body, pos) // 'E'
+    libc.free(body)
+}
+
+// sendRowSet sends the scripted RowDescription + DataRows + CommandComplete.
+// Used by both the simple-query and extended-query paths.
+fn sendRowSet(conn: *net.Connection) {
+    if len(gCols) == 0 {
+        sendCommandComplete(conn, gTag)
+        return
+    }
+    // RowDescription body.
+    cap := 2 + len(gCols) * 64
+    body := libc.calloc(cap, 1)
+    Skink_mem_write_byte(body, int64(0), (len(gCols) >> 8) & 255)
+    Skink_mem_write_byte(body, int64(1), len(gCols) & 255)
+    pos := 2
+    for i := 0; i < len(gCols); i = i + 1 {
+        cn := gCols[i]
+        libc.memcpy(string(int64(body) + int64(pos)), cn, int64(str.Len(cn) + 1))
+        pos = pos + str.Len(cn) + 1
+        mw32(body, pos, 0) // table oid
+        pos = pos + 4
+        mwByte(body, pos, 0) // attnum int16 0
+        mwByte(body, pos + 1, 0)
+        pos = pos + 2
+        ty := 25
+        if i < len(gTypes) {
+            ty = gTypes[i]
+        }
+        mw32(body, pos, ty) // type oid
+        pos = pos + 4
+        mwByte(body, pos, 255) // typlen -1
+        mwByte(body, pos + 1, 255)
+        pos = pos + 2
+        mw32(body, pos, -1) // typmod -1
+        pos = pos + 4
+        mwByte(body, pos, 0) // format text
+        mwByte(body, pos + 1, 0)
+        pos = pos + 2
+    }
+    mockSend(conn, 84, body, pos) // 'T'
+    libc.free(body)
+
+    // DataRows from the flattened script.
+    ncols := len(gCols)
+    nrows := 0
+    if ncols > 0 {
+        nrows = len(gVals) / ncols
+    }
+    for r := 0; r < nrows; r = r + 1 {
+        rcap := 2 + ncols * 8
+        for cix := 0; cix < ncols; cix = cix + 1 {
+            rcap = rcap + str.Len(gVals[r * ncols + cix])
+        }
+        rb := libc.calloc(rcap, 1)
+        Skink_mem_write_byte(rb, int64(0), (ncols >> 8) & 255)
+        Skink_mem_write_byte(rb, int64(1), ncols & 255)
+        rpos := 2
+        for c := 0; c < ncols; c = c + 1 {
+            idx := r * ncols + c
+            if idx < len(gNulls) && gNulls[idx] {
+                mw32(rb, rpos, -1)
+                rpos = rpos + 4
+            } else {
+                v := gVals[idx]
+                vl := str.Len(v)
+                mw32(rb, rpos, vl)
+                rpos = rpos + 4
+                libc.memcpy(string(int64(rb) + int64(rpos)), v, int64(vl))
+                rpos = rpos + vl
+            }
+        }
+        mockSend(conn, 68, rb, rpos) // 'D'
+        libc.free(rb)
+    }
+    sendCommandComplete(conn, gTag)
+}
+
+// sendCommandComplete sends a CommandComplete with the scripted tag.
+fn sendCommandComplete(conn: *net.Connection, tag: string) {
+    tl := str.Len(tag)
+    body := libc.calloc(tl + 2, 1)
+    libc.memcpy(body, tag, int64(tl + 1))
+    mockSend(conn, 67, body, tl + 1) // 'C'
+    libc.free(body)
+}
+
+// ---------------------------------------------------------------------------
+// SCRAM server-side verification helpers
+// ---------------------------------------------------------------------------
+
+// scramHi recomputes the PBKDF2-style Hi() function server-side so the
+// mock can independently verify the client's proof. Any bug in the
+// client's iteration or xor logic makes the proof check fail.
+fn scramHi(password: string, salt: string, saltLen: int, iterations: int) -> string {
+    pwLen := str.Len(password)
+    blk := libc.calloc(saltLen + 5, 1)
+    libc.memcpy(blk, salt, int64(saltLen))
+    Skink_mem_write_byte(blk, int64(saltLen + 3), 1)
+    u := crypto.HmacSha256Bytes(password, pwLen, blk, saltLen + 4)
+    libc.free(blk)
+    salted := libc.calloc(33, 1)
+    libc.memcpy(salted, u, int64(32))
+    it := 1
+    for it < iterations {
+        uNext := crypto.HmacSha256Bytes(password, pwLen, u, 32)
+        libc.free(u)
+        u = uNext
+        xi := 0
+        for xi < 32 {
+            Skink_mem_write_byte(salted, int64(xi), Skink_mem_byte(salted, int64(xi)) ^ Skink_mem_byte(u, int64(xi)))
+            xi = xi + 1
+        }
+        it = it + 1
+    }
+    libc.free(u)
+    return salted
+}
+
+// scramAttrT extracts one attribute from a comma-separated SCRAM message.
+fn scramAttrT(msg: string, key: string) -> string {
+    parts := str.Split(msg, ",")
+    for i := 0; i < len(parts); i = i + 1 {
+        p := parts[i]
+        if str.Len(p) > 2 && p[0] == key[0] && p[1] == 61 {
+            return str.Substr(p, 2, str.Len(p) - 2)
+        }
+    }
+    return ""
+}
+
+// b64Len computes decoded length of a padded base64 string.
+fn b64Len(s: string) -> int {
+    n := str.Len(s)
+    if n == 0 {
+        return 0
+    }
+    out := (n / 4) * 3
+    if s[n - 1] == 61 {
+        out = out - 1
+    }
+    if n >= 2 && s[n - 2] == 61 {
+        out = out - 1
+    }
+    return out
+}
+
+// scramServe runs the mock SCRAM-SHA-256 conversation. The correct
+// password is "secret"; the client proof is fully verified.
+fn scramServe(conn: *net.Connection) -> bool {
+    // Advertise SCRAM-SHA-256 (plus a bogus mechanism the client must skip).
+    mech := libc.calloc(48, 1)
+    libc.memcpy(mech, "SCRAM-SHA-256-PLUS", int64(19))
+    libc.memcpy(string(int64(mech) + int64(19)), "SCRAM-SHA-256", int64(14))
+    // int32 auth code 10 then the mechanism list then final NUL.
+    cap := 4 + 19 + 14 + 4
+    body := libc.calloc(cap, 1)
+    mw32(body, 0, 10)
+    libc.memcpy(string(int64(body) + int64(4)), mech, int64(33))
+    mockSend(conn, 82, body, 4 + 33 + 1)
+    libc.free(body)
+    libc.free(mech)
+
+    // Read SASLInitialResponse: cstring mechanism + int32 len + client-first.
+    t, cf, cfLen, ok := mockReadMsg(conn)
+    if !ok || t != 112 {
+        return false
+    }
+    mechLen := mcstrlen(cf, cfLen)
+    off := mechLen + 1 + 4
+    firstLen := cfLen - off
+    clientFirst := libc.malloc(firstLen + 1)
+    libc.memcpy(clientFirst, string(int64(cf) + int64(off)), int64(firstLen))
+    Skink_mem_write_byte(clientFirst, int64(firstLen), 0)
+    captureStr(cf, off, firstLen)
+    libc.free(cf)
+    if !str.StartsWith(clientFirst, "n,,n=,r=") {
+        libc.free(clientFirst)
+        return false
+    }
+    clientNonce := str.Substr(clientFirst, 8, str.Len(clientFirst) - 8)
+    serverNonce := str.Concat(clientNonce, "SRVNONCE")
+
+    // Fixed nonzero salt, 16 bytes, iterations 4096.
+    salt := libc.calloc(17, 1)
+    for i := 0; i < 16; i = i + 1 {
+        Skink_mem_write_byte(salt, int64(i), i + 1)
+    }
+    saltB64 := base64.Encode(salt, 16)
+    serverFirst := str.Concat("r=", str.Concat(serverNonce, str.Concat(",s=", str.Concat(saltB64, ",i=4096"))))
+    sfLen := str.Len(serverFirst)
+    sfb := libc.calloc(sfLen + 5, 1)
+    mw32(sfb, 0, 11) // SASLContinue
+    libc.memcpy(string(int64(sfb) + int64(4)), serverFirst, int64(sfLen))
+    mockSend(conn, 82, sfb, sfLen + 4)
+    libc.free(sfb)
+
+    // Read the client-final-message.
+    t2, fin, finLen, ok2 := mockReadMsg(conn)
+    if !ok2 || t2 != 112 {
+        libc.free(clientFirst)
+        libc.free(salt)
+        return false
+    }
+    clientFinal := libc.malloc(finLen + 1)
+    libc.memcpy(clientFinal, fin, int64(finLen))
+    Skink_mem_write_byte(clientFinal, int64(finLen), 0)
+    captureStr(fin, 0, finLen)
+    libc.free(fin)
+
+    // Verify: channel binding "biws" (no channel binding in use) and nonce.
+    cb := scramAttrT(clientFinal, "c")
+    proofB64 := scramAttrT(clientFinal, "p")
+    finalNonce := scramAttrT(clientFinal, "r")
+    if !str.Equal(cb, "biws") || !str.Equal(finalNonce, serverNonce) || str.Len(proofB64) == 0 {
+        libc.free(clientFirst)
+        libc.free(clientFinal)
+        libc.free(salt)
+        return false
+    }
+
+    // Full server-side proof verification with password "secret".
+    cfBare := str.Substr(clientFirst, 3, str.Len(clientFirst) - 3)
+    // client-final-without-proof is everything up to ",p=".
+    pIdx := str.LastIndexOf(clientFinal, ",p=")
+    finalNoProof := str.Substr(clientFinal, 0, pIdx)
+    authMsg := str.Concat(cfBare, str.Concat(",", str.Concat(serverFirst, str.Concat(",", finalNoProof))))
+    salted := scramHi("secret", salt, 16, 4096)
+    clientKey := crypto.HmacSha256Bytes(salted, 32, "Client Key", 10)
+    storedKey := crypto.Sha256Bytes(clientKey, 32)
+    clientSig := crypto.HmacSha256Bytes(storedKey, 32, authMsg, str.Len(authMsg))
+    proof, derr := base64.Decode(proofB64)
+    if derr.message == "" && b64Len(proofB64) == 32 {
+        recovered := libc.calloc(33, 1)
+        for xi := 0; xi < 32; xi = xi + 1 {
+            Skink_mem_write_byte(recovered, int64(xi), Skink_mem_byte(proof, int64(xi)) ^ Skink_mem_byte(clientSig, int64(xi)))
+        }
+        recoveredHash := crypto.Sha256Bytes(recovered, 32)
+        matchProof := true
+        for xi := 0; xi < 32; xi = xi + 1 {
+            if Skink_mem_byte(recoveredHash, int64(xi)) != Skink_mem_byte(storedKey, int64(xi)) {
+                matchProof = false
+            }
+        }
+        gScramProofOk = matchProof
+        libc.free(recovered)
+        libc.free(recoveredHash)
+    }
+
+    // Server signature for the server-final-message.
+    serverKey := crypto.HmacSha256Bytes(salted, 32, "Server Key", 10)
+    serverSig := crypto.HmacSha256Bytes(serverKey, 32, authMsg, str.Len(authMsg))
+    serverSigB64 := base64.Encode(serverSig, 32)
+    finResp := str.Concat("v=", serverSigB64)
+    frLen := str.Len(finResp)
+    frb := libc.calloc(frLen + 5, 1)
+    mw32(frb, 0, 12) // SASLFinal
+    libc.memcpy(string(int64(frb) + int64(4)), finResp, int64(frLen))
+    mockSend(conn, 82, frb, frLen + 4)
+    libc.free(frb)
+
+    libc.free(clientFirst)
+    libc.free(clientFinal)
+    libc.free(salt)
+    libc.free(salted)
+    libc.free(clientKey)
+    libc.free(storedKey)
+    libc.free(clientSig)
+    libc.free(serverKey)
+    libc.free(serverSig)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Mock server thread
+// ---------------------------------------------------------------------------
+
+// mockWorker serves exactly one connection on the listener whose fd is
+// passed in, following the behavior mode. Captured client messages go
+// into gCaptured. Increments gServerDone on exit so tests can wait for
+// clean shutdown.
+fn mockWorker(listenFd: int, mode: int) {
+    listener := net.Connection{fd: listenFd}
+    conn, aerr := net.Accept(listener)
+    listener.Close()
+    if aerr.message != "" {
+        gServerDone = gServerDone + 1
+        return
+    }
+    conn.SetTimeout(8000)
+
+    // Read the startup message: int32 length (incl. itself) + payload.
+    hdr := libc.malloc(5)
+    if !mockReadFull(&conn, hdr, 4) {
+        libc.free(hdr)
+        conn.Close()
+        gServerDone = gServerDone + 1
+        return
+    }
+    payLen := mrd32(hdr, 0) - 4
+    libc.free(hdr)
+    if payLen < 0 || payLen > 65536 {
+        conn.Close()
+        gServerDone = gServerDone + 1
+        return
+    }
+    payload := libc.malloc(payLen + 1)
+    if payLen > 0 {
+        if !mockReadFull(&conn, payload, payLen) {
+            libc.free(payload)
+            conn.Close()
+            gServerDone = gServerDone + 1
+            return
+        }
+    }
+    libc.free(payload)
+
+    if mode == mockAuthErr {
+        // PostgreSQL sends a FATAL error during startup and closes.
+        sendErrorFields(&conn, "FATAL", "28P01", "password authentication failed for user \"alice\"")
+        conn.Close()
+        gServerDone = gServerDone + 1
+        return
+    }
+
+    if mode == mockMD5 {
+        // AuthenticationMD5Password: int32 5 + 4-byte fixed salt.
+        ab := libc.calloc(9, 1)
+        mw32(ab, 0, 5)
+        Skink_mem_write_byte(ab, int64(4), 10)
+        Skink_mem_write_byte(ab, int64(5), 20)
+        Skink_mem_write_byte(ab, int64(6), 30)
+        Skink_mem_write_byte(ab, int64(7), 40)
+        mockSend(&conn, 82, ab, 8)
+        libc.free(ab)
+        // Expect the password message; capture it verbatim.
+        t, pb, plen, ok := mockReadMsg(&conn)
+        if !ok || t != 112 {
+            conn.Close()
+            gServerDone = gServerDone + 1
+            return
+        }
+        captureStr(pb, 0, mcstrlen(pb, plen))
+        libc.free(pb)
+    } else if mode == mockCleartext {
+        ab := libc.calloc(5, 1)
+        mw32(ab, 0, 3)
+        mockSend(&conn, 82, ab, 4)
+        libc.free(ab)
+        t, pb, plen, ok := mockReadMsg(&conn)
+        if !ok || t != 112 {
+            conn.Close()
+            gServerDone = gServerDone + 1
+            return
+        }
+        captureStr(pb, 0, mcstrlen(pb, plen))
+        libc.free(pb)
+    } else if mode == mockSCRAM {
+        if !scramServe(&conn) {
+            conn.Close()
+            gServerDone = gServerDone + 1
+            return
+        }
+    }
+
+    // AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery.
+    sendAuthOkReady(&conn)
+
+    // Message loop.
+    for {
+        t, body, blen, ok := mockReadMsg(&conn)
+        if !ok {
+            break
+        }
+        if t == 88 { // 'X' Terminate
+            libc.free(body)
+            break
+        } else if t == 81 { // 'Q' simple query
+            qlen := mcstrlen(body, blen)
+            captureStr(body, 0, qlen)
+            query := gCaptured[len(gCaptured) - 1]
+            libc.free(body)
+            if mode == mockDrop {
+                // Simulate a server dying mid-query: close without any reply.
+                conn.Close()
+                gServerDone = gServerDone + 1
+                return
+            }
+            if mode == mockTruncated {
+                // Send a valid RowDescription, then a DataRow header
+                // promising a large body but close after a few bytes —
+                // the client must surface an error, not crash or hang.
+                gColsBackupSendTruncated(&conn)
+                tb := libc.calloc(4, 1)
+                mwByte(tb, 0, 68) // 'D'
+                mw32(tb, 1, 1000) // claimed length far beyond what arrives
+                conn.SendAll(tb, 4)
+                conn.SendAll(tb, 2) // partial body
+                libc.free(tb)
+                conn.Close()
+                gServerDone = gServerDone + 1
+                return
+            }
+            if str.Len(gErrOn) > 0 && str.Contains(query, gErrOn) {
+                sendErrorFields(&conn, "ERROR", "42601", "syntax error at or near \"boom\"")
+                sendReady(&conn, 73)
+            } else {
+                if mode == mockUnknown {
+                    // Unknown message type the client must skip: 'Y' is
+                    // unassigned in the protocol.
+                    junk := libc.calloc(8, 1)
+                    mw32(junk, 0, 424242)
+                    mockSend(&conn, 89, junk, 8)
+                    libc.free(junk)
+                }
+                sendRowSet(&conn)
+                // Transaction-state-aware ReadyForQuery byte.
+                zx := 73 // 'I'
+                if str.Equal(query, "BEGIN") {
+                    zx = 84 // 'T'
+                } else if str.Equal(query, "boom-tx") {
+                    zx = 69 // 'E'
+                }
+                sendReady(&conn, zx)
+            }
+        } else if t == 80 || t == 66 || t == 68 || t == 69 || t == 72 {
+            // 'P' Parse / 'B' Bind / 'D' Describe / 'E' Execute / 'H' Flush
+            // in the extended protocol. The mock handles the batch when
+            // Sync arrives; for Bind it captures parameter values now.
+            if t == 66 {
+                captureBindParams(body, blen)
+            }
+            if t == 80 {
+                // Capture the parse query: cstring stmt + cstring query.
+                sl := mcstrlen(body, blen)
+                captureStr(body, sl + 1, mcstrlen(string(int64(body) + int64(sl + 1)), blen - sl - 1))
+            }
+            libc.free(body)
+        } else if t == 83 { // 'S' Sync — respond to the extended batch
+            libc.free(body)
+            pb := libc.calloc(1, 1)
+            mockSend(&conn, 49, pb, 0) // '1' ParseComplete
+            mockSend(&conn, 50, pb, 0) // '2' BindComplete
+            libc.free(pb)
+            sendRowSet(&conn)
+            sendReady(&conn, 73)
+        } else {
+            libc.free(body)
+        }
+    }
+    conn.Close()
+    gServerDone = gServerDone + 1
+}
+
+// gColsBackupSendTruncated is the row-description part of the truncated-
+// message scenario, factored out for readability.
+fn gColsBackupSendTruncated(conn: *net.Connection) {
+    // Minimal one-column description "x" type oid 25.
+    body := libc.calloc(64, 1)
+    Skink_mem_write_byte(body, int64(0), 0)
+    Skink_mem_write_byte(body, int64(1), 1)
+    pos := 2
+    libc.memcpy(string(int64(body) + int64(pos)), "x", int64(2))
+    pos = pos + 2
+    mw32(body, pos, 0)
+    pos = pos + 4
+    mwByte(body, pos, 0)
+    mwByte(body, pos + 1, 0)
+    pos = pos + 2
+    mw32(body, pos, 25)
+    pos = pos + 4
+    mwByte(body, pos, 255)
+    mwByte(body, pos + 1, 255)
+    pos = pos + 2
+    mw32(body, pos, -1)
+    pos = pos + 4
+    mwByte(body, pos, 0)
+    mwByte(body, pos + 1, 0)
+    pos = pos + 2
+    mockSend(conn, 84, body, pos)
+    libc.free(body)
+}
+
+// captureBindParams decodes a Bind body and records each parameter value
+// in gCaptured with a "param:" prefix; NULL parameters become "<NULL>".
+// Layout: cstring portal + cstring stmt + int16 nfmt + fmts + int16
+// nparams + (int32 len + bytes)* + int16 nresultfmts.
+fn captureBindParams(body: string, blen: int) {
+    off := 0
+    l1 := mcstrlen(body, blen)
+    off = off + l1 + 1
+    if off >= blen {
+        return
+    }
+    l2 := mcstrlen(string(int64(body) + int64(off)), blen - off)
+    off = off + l2 + 1
+    if off + 2 > blen {
+        return
+    }
+    nfmt := (Skink_mem_byte(body, int64(off)) << 8) | Skink_mem_byte(body, int64(off + 1))
+    off = off + 2 + nfmt * 2
+    if off + 2 > blen {
+        return
+    }
+    np := (Skink_mem_byte(body, int64(off)) << 8) | Skink_mem_byte(body, int64(off + 1))
+    off = off + 2
+    for i := 0; i < np; i = i + 1 {
+        if off + 4 > blen {
+            return
+        }
+        isNull := Skink_mem_byte(body, int64(off)) == 255 && Skink_mem_byte(body, int64(off + 1)) == 255 &&
+            Skink_mem_byte(body, int64(off + 2)) == 255 && Skink_mem_byte(body, int64(off + 3)) == 255
+        if isNull {
+            gCaptured = append(gCaptured, "<NULL>")
+            off = off + 4
+        } else {
+            vl := mrd32(body, off)
+            off = off + 4
+            if vl < 0 || off + vl > blen {
+                return
+            }
+            captureStr(body, off, vl)
+            off = off + vl
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test harness helpers
+// ---------------------------------------------------------------------------
+
+// listenerPort reads back the kernel-assigned port of a listener bound
+// to port 0.
+fn listenerPort(fd: int) -> int {
+    buf := libc.calloc(16, 1)
+    alen := 16
+    if getsockname(fd, buf, &alen) != 0 {
+        libc.free(buf)
+        return 0
+    }
+    port := (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3))
+    libc.free(buf)
+    return port
+}
+
+// startMock spawns a mock server thread on an ephemeral port and returns
+// the port and the gServerDone snapshot needed by waitMock.
+fn startMock(mode: int) -> (int, int) {
+    listener, err := net.Listen("127.0.0.1", 0)
+    if err.message != "" {
+        return 0, gServerDone
+    }
+    port := listenerPort(listener.fd)
+    before := gServerDone
+    spawn mockWorker(listener.fd, mode)
+    return port, before
+}
+
+// waitMock spin-waits (bounded) for the mock thread to exit.
+fn waitMock(before: int) {
+    for i := 0; i < 100; i = i + 1 {
+        if gServerDone != before {
+            return
+        }
+        time.SleepMs(20)
+    }
+}
+
+// connectMock connects the pg client to a fresh mock server, returning
+// the connection and the done-snapshot. Tests must Close the connection
+// and waitMock the snapshot.
+fn connectMock(port: int) -> (pg.Conn, bool) {
+    dsn := str.Concat("postgres://alice:secret@127.0.0.1:", str.Concat(strconv.Itoa(port), "/testdb"))
+    c, err := pg.Connect(dsn)
+    if err.message != "" {
+        return c, false
+    }
+    return c, true
+}
+
+// scriptTwoColRows installs the canonical two-column canned result:
+//   id (int4 oid 23) | name (text oid 25)
+//   1                | alice
+//   2                | NULL
+//   3                | ""        (empty string, distinct from NULL)
+fn scriptTwoColRows() {
+    gCols = append(gCols, "id")
+    gCols = append(gCols, "name")
+    gTypes = append(gTypes, 23)
+    gTypes = append(gTypes, 25)
+    gVals = append(gVals, "1")
+    gVals = append(gVals, "alice")
+    gVals = append(gVals, "2")
+    gVals = append(gVals, "")
+    gVals = append(gVals, "3")
+    gVals = append(gVals, "")
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, true)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gTag = "SELECT 3"
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// TestParseDSN guards the DSN parser: URL form, key=value form, defaults.
+pub fn TestParseDSN() {
+    p, err := pg.ParseDSN("postgres://bob:pw@dbhost:5544/shop")
+    testing.AssertNoError(err.Error(), "url parse")
+    testing.AssertEqualString("dbhost", p.Host(), "url host")
+    testing.AssertEqualInt(5544, p.Port(), "url port")
+    testing.AssertEqualString("bob", p.User(), "url user")
+    testing.AssertEqualString("pw", p.Password(), "url password")
+    testing.AssertEqualString("shop", p.Dbname(), "url dbname")
+
+    p2, err2 := pg.ParseDSN("host=h1 port=5545 user=u2 password=p2 dbname=d2")
+    testing.AssertNoError(err2.Error(), "kv parse")
+    testing.AssertEqualString("h1", p2.Host(), "kv host")
+    testing.AssertEqualInt(5545, p2.Port(), "kv port")
+    testing.AssertEqualString("u2", p2.User(), "kv user")
+    testing.AssertEqualString("d2", p2.Dbname(), "kv dbname")
+
+    // Defaults: port 5432, dbname falls back to user.
+    p3, _ := pg.ParseDSN("postgres://carol@h2/x")
+    testing.AssertEqualInt(5432, p3.Port(), "default port")
+    p4, _ := pg.ParseDSN("postgres://carol@h2")
+    testing.AssertEqualString("carol", p4.Dbname(), "dbname defaults to user")
+
+    // Missing user is an error.
+    _, err5 := pg.ParseDSN("host=h dbname=d")
+    testing.AssertError(err5.Error(), "missing user rejected")
+}
+
+// TestDecodeBytea guards hex-format bytea decoding.
+pub fn TestDecodeBytea() {
+    raw, n := pg.DecodeBytea("\\x00ff10")
+    testing.AssertEqualInt(3, n, "bytea decoded length")
+    testing.AssertEqualInt(0, Skink_mem_byte(raw, int64(0)), "byte0")
+    testing.AssertEqualInt(255, Skink_mem_byte(raw, int64(1)), "byte1")
+    testing.AssertEqualInt(16, Skink_mem_byte(raw, int64(2)), "byte2")
+    _, n2 := pg.DecodeBytea("nothex")
+    testing.AssertEqualInt(0, n2, "non-bytea rejected")
+}
+
+// TestConnectSimpleQuery guards the end-to-end simple-query path against
+// the mock server: startup/auth-ok, RowDescription decoding, multi-row
+// materialization, type OIDs, NULL vs empty, and the command tag.
+pub fn TestConnectSimpleQuery() {
+    resetMock()
+    scriptTwoColRows()
+    port, before := startMock(mockSimple)
+    testing.AssertTrue(port > 0, "mock port assigned")
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect succeeds")
+    if !ok {
+        waitMock(before)
+        return
+    }
+    r, err := c.Query("SELECT id, name FROM users")
+    testing.AssertNoError(err.Error(), "query succeeds")
+    testing.AssertEqualInt(2, r.ColumnCount(), "two columns")
+    testing.AssertEqualString("id", r.ColumnName(0), "column 0 name")
+    testing.AssertEqualString("name", r.ColumnName(1), "column 1 name")
+    testing.AssertEqualInt(23, r.ColumnType(0), "column 0 type oid int4")
+    testing.AssertEqualInt(25, r.ColumnType(1), "column 1 type oid text")
+    testing.AssertEqualInt(3, r.RowCount(), "three rows")
+    testing.AssertEqualString("1", r.Value(0, 0), "row0 id")
+    testing.AssertEqualString("alice", r.Value(0, 1), "row0 name")
+    testing.AssertEqualInt(1, r.ValueInt(0, 0), "row0 id int decode")
+    // NULL vs empty string distinction.
+    testing.AssertTrue(r.IsNull(1, 1), "row1 name is NULL")
+    testing.AssertFalse(r.IsNull(2, 1), "row2 name is empty string not null")
+    testing.AssertEqualString("", r.Value(1, 1), "null scans as empty")
+    testing.AssertEqualInt(3, r.ValueInt(2, 0), "row2 id int decode")
+    testing.AssertEqualString("SELECT 3", r.tag, "command tag captured")
+    testing.AssertEqualInt(3, int(r.affected), "affected rows parsed from tag")
+    testing.AssertEqualInt(pg.TxIdle, c.TxStatus(), "tx status idle after select")
+    c.Close()
+    waitMock(before)
+}
+
+// TestMD5Auth guards the MD5 password response format: the mock demands
+// MD5 with a fixed salt and captures the client's response; the test
+// recomputes the expected value independently.
+pub fn TestMD5Auth() {
+    resetMock()
+    port, before := startMock(mockMD5)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "md5 auth connect succeeds")
+    c.Close()
+    waitMock(before)
+    testing.AssertTrue(len(gCaptured) >= 1, "password message captured")
+    if len(gCaptured) >= 1 {
+        captured := gCaptured[0]
+        // Expected: "md5" + hex(md5(hex(md5("secret" + "alice")) + salt)).
+        // The outer hash input concatenates 32 ASCII hex chars with the
+        // 4 raw salt bytes — built byte-exact in a raw buffer.
+        inner := crypto.Md5Hex("secretalice")
+        buf := libc.calloc(37, 1)
+        libc.memcpy(buf, inner, int64(32))
+        Skink_mem_write_byte(buf, int64(32), 10)
+        Skink_mem_write_byte(buf, int64(33), 20)
+        Skink_mem_write_byte(buf, int64(34), 30)
+        Skink_mem_write_byte(buf, int64(35), 40)
+        expected := str.Concat("md5", md5Hex36(buf))
+        testing.AssertEqualString(expected, captured, "md5 response matches expected digest")
+        testing.AssertTrue(str.StartsWith(captured, "md5"), "md5 response prefix")
+        testing.AssertLen(captured, 35, "md5 response length 3+32")
+        libc.free(buf)
+    }
+}
+
+// md5Hex36 computes hex(md5(buf[0..36)) using explicit length — mirrors
+// the client's construction for verification.
+fn md5Hex36(buf: string) -> string {
+    digest := libc.malloc(16)
+    MD5(buf, int64(36), digest)
+    hexStr := crypto.HexEncode(digest, 16)
+    libc.free(digest)
+    return hexStr
+}
+
+// TestCleartextAuth guards the cleartext password path: the mock captures
+// the password message and it must equal the plaintext password.
+pub fn TestCleartextAuth() {
+    resetMock()
+    port, before := startMock(mockCleartext)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "cleartext connect succeeds")
+    c.Close()
+    waitMock(before)
+    testing.AssertTrue(len(gCaptured) >= 1, "password captured")
+    if len(gCaptured) >= 1 {
+        testing.AssertEqualString("secret", gCaptured[0], "cleartext password verbatim")
+    }
+}
+
+// TestSCRAMAuth guards the full SCRAM-SHA-256 exchange: the mock performs
+// independent server-side verification of the client proof (a wrong
+// Hi/HMAC/xor implementation fails gScramProofOk) and signs the correct
+// server signature, which the client verifies in turn.
+pub fn TestSCRAMAuth() {
+    resetMock()
+    port, before := startMock(mockSCRAM)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "scram connect succeeds")
+    c.Close()
+    waitMock(before)
+    testing.AssertTrue(gScramProofOk, "server verified client proof — scram math correct")
+    testing.AssertTrue(len(gCaptured) >= 2, "client-first and client-final captured")
+    if len(gCaptured) >= 2 {
+        testing.AssertTrue(str.StartsWith(gCaptured[0], "n,,n=,r="), "client-first shape")
+        testing.AssertContains(gCaptured[1], "c=biws", "channel binding in client-final")
+        testing.AssertContains(gCaptured[1], ",p=", "proof present in client-final")
+    }
+}
+
+// TestAuthError guards ErrorResponse propagation during startup: the mock
+// sends a FATAL authentication error and the client Connect must fail
+// with the server's message.
+pub fn TestAuthError() {
+    resetMock()
+    port, before := startMock(mockAuthErr)
+    _, ok := connectMock(port)
+    testing.AssertFalse(ok, "connect must fail on FATAL auth error")
+    waitMock(before)
+}
+
+// TestAuthErrorMessage guards the exact error text propagation.
+pub fn TestAuthErrorMessage() {
+    resetMock()
+    port, before := startMock(mockAuthErr)
+    dsn := str.Concat("postgres://alice:wrong@127.0.0.1:", str.Concat(strconv.Itoa(port), "/testdb"))
+    _, err := pg.Connect(dsn)
+    testing.AssertError(err.Error(), "auth failure surfaces error")
+    testing.AssertContains(err.Error(), "password authentication failed", "server message propagated")
+    testing.AssertContains(err.Error(), "28P01", "SQLSTATE code propagated")
+    waitMock(before)
+}
+
+// TestQueryError guards mid-query ErrorResponse handling: the query
+// returns the server error and the client stays usable.
+pub fn TestQueryError() {
+    resetMock()
+    gErrOn = "boom"
+    port, before := startMock(mockSimple)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    _, qerr := c.Query("SELECT boom")
+    testing.AssertError(qerr.Error(), "query error surfaces")
+    testing.AssertContains(qerr.Error(), "syntax error", "server error text")
+    testing.AssertContains(qerr.Error(), "42601", "error SQLSTATE")
+    // The connection recovered: error-free queries still work because the
+    // client consumed messages through ReadyForQuery.
+    _, qerr2 := c.Query("SELECT 1")
+    testing.AssertNoError(qerr2.Error(), "connection usable after error")
+    c.Close()
+    waitMock(before)
+}
+
+// TestExtendedParams guards the extended query protocol round trip: the
+// mock captures the bound parameter bytes, proving $1/$2 values travel
+// out-of-band (injection-safe) including quotes and unicode.
+pub fn TestExtendedParams() {
+    resetMock()
+    scriptTwoColRows()
+    port, before := startMock(mockSimple)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    var params []string
+    params = append(params, "o'h'; DROP TABLE users;--")
+    params = append(params, "héllo wörld ✓")
+    r, err := c.QueryParams("SELECT * FROM t WHERE a = $1 AND b = $2", params)
+    testing.AssertNoError(err.Error(), "extended query succeeds")
+    testing.AssertEqualInt(3, r.RowCount(), "rows decoded through extended protocol")
+    c.Close()
+    waitMock(before)
+    // The captured parameters must be byte-exact — no quoting/escaping
+    // mangling on the wire.
+    foundParam1 := false
+    foundParam2 := false
+    for i := 0; i < len(gCaptured); i = i + 1 {
+        if str.Equal(gCaptured[i], "o'h'; DROP TABLE users;--") {
+            foundParam1 = true
+        }
+        if str.Equal(gCaptured[i], "héllo wörld ✓") {
+            foundParam2 = true
+        }
+    }
+    testing.AssertTrue(foundParam1, "quote-laden param round-tripped byte-exact")
+    testing.AssertTrue(foundParam2, "unicode param round-tripped byte-exact")
+    // The SQL text must have been captured in the Parse message with
+    // placeholders intact — parameters never interpolated into it.
+    foundSQL := false
+    for i := 0; i < len(gCaptured); i = i + 1 {
+        if str.Equal(gCaptured[i], "SELECT * FROM t WHERE a = $1 AND b = $2") {
+            foundSQL = true
+        }
+    }
+    testing.AssertTrue(foundSQL, "parse message carries placeholder SQL")
+}
+
+// TestNullParams guards NULL binding in the extended protocol.
+pub fn TestNullParams() {
+    resetMock()
+    port, before := startMock(mockSimple)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    var params []string
+    params = append(params, "x")
+    params = append(params, "ignored")
+    var nulls []bool
+    nulls = append(nulls, false)
+    nulls = append(nulls, true)
+    _, err := c.QueryParamsNulls("INSERT INTO t VALUES ($1, $2)", params, nulls)
+    testing.AssertNoError(err.Error(), "null-param query")
+    c.Close()
+    waitMock(before)
+    foundNull := false
+    for i := 0; i < len(gCaptured); i = i + 1 {
+        if str.Equal(gCaptured[i], "<NULL>") {
+            foundNull = true
+        }
+    }
+    testing.AssertTrue(foundNull, "NULL parameter encoded as length -1")
+}
+
+// TestTransactions guards Begin/Commit/Rollback and ReadyForQuery
+// transaction-status tracking.
+pub fn TestTransactions() {
+    resetMock()
+    port, before := startMock(mockSimple)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    testing.AssertEqualInt(pg.TxIdle, c.TxStatus(), "idle before begin")
+    berr := c.Begin()
+    testing.AssertNoError(berr.Error(), "begin ok")
+    testing.AssertEqualInt(pg.TxInTrans, c.TxStatus(), "in-transaction after begin")
+    testing.AssertTrue(c.InTransaction(), "InTransaction true")
+    cerr := c.Commit()
+    testing.AssertNoError(cerr.Error(), "commit ok")
+    testing.AssertEqualInt(pg.TxIdle, c.TxStatus(), "idle after commit")
+    testing.AssertFalse(c.InTransaction(), "InTransaction false after commit")
+    rerr := c.Rollback()
+    testing.AssertNoError(rerr.Error(), "rollback ok outside tx")
+    c.Close()
+    waitMock(before)
+    // Verify the mock saw the transaction statements as simple queries.
+    sawBegin := false
+    sawCommit := false
+    sawRollback := false
+    for i := 0; i < len(gCaptured); i = i + 1 {
+        if str.Equal(gCaptured[i], "BEGIN") {
+            sawBegin = true
+        }
+        if str.Equal(gCaptured[i], "COMMIT") {
+            sawCommit = true
+        }
+        if str.Equal(gCaptured[i], "ROLLBACK") {
+            sawRollback = true
+        }
+    }
+    testing.AssertTrue(sawBegin, "BEGIN sent")
+    testing.AssertTrue(sawCommit, "COMMIT sent")
+    testing.AssertTrue(sawRollback, "ROLLBACK sent")
+}
+
+// TestUnknownMessageSkipped guards forward compatibility: unknown backend
+// message types interleaved in a result stream are skipped without
+// desynchronizing the framing.
+pub fn TestUnknownMessageSkipped() {
+    resetMock()
+    scriptTwoColRows()
+    port, before := startMock(mockUnknown)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    r, err := c.Query("SELECT id, name FROM users")
+    testing.AssertNoError(err.Error(), "query succeeds despite unknown message")
+    testing.AssertEqualInt(3, r.RowCount(), "rows intact after unknown message")
+    testing.AssertEqualString("alice", r.Value(0, 1), "values intact")
+    c.Close()
+    waitMock(before)
+}
+
+// TestTruncatedMessage guards robustness against corrupt framing: the
+// server promises a large DataRow body then closes — the client must
+// return an error without crashing or hanging.
+pub fn TestTruncatedMessage() {
+    resetMock()
+    port, before := startMock(mockTruncated)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    c.SetTimeout(3000)
+    _, err := c.Query("SELECT x FROM t")
+    testing.AssertError(err.Error(), "truncated stream surfaces error")
+    c.Close()
+    waitMock(before)
+}
+
+// TestDropMidQuery guards the dropped-connection path: the server closes
+// without responding; the client must error promptly rather than hang.
+pub fn TestDropMidQuery() {
+    resetMock()
+    port, before := startMock(mockDrop)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    c.SetTimeout(3000)
+    _, err := c.Query("SELECT 1")
+    testing.AssertError(err.Error(), "dropped connection surfaces error")
+    testing.AssertContains(err.Error(), "connection lost", "drop diagnosed")
+    c.Close()
+    waitMock(before)
+}
+
+// TestNotConnected guards error handling on a zero-value connection.
+pub fn TestNotConnected() {
+    var c pg.Conn
+    _, err := c.Query("SELECT 1")
+    testing.AssertError(err.Error(), "query on zero conn errors")
+    _, xerr := c.Exec("SELECT 1")
+    testing.AssertError(xerr.Error(), "exec on zero conn errors")
+}
+
+// TestMigrate guards the migration runner: versioning, ordering, and the
+// transaction wrapping, validated by the mock's captured statement stream.
+pub fn TestMigrate() {
+    resetMock()
+    port, before := startMock(mockSimple)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    var migrations []pg.Migration
+    migrations = append(migrations, pg.NewMigration(2, "add users", "CREATE TABLE users (id int)"))
+    migrations = append(migrations, pg.NewMigration(1, "add base", "CREATE TABLE base (id int)"))
+    err := pg.Migrate(&c, migrations)
+    testing.AssertNoError(err.Error(), "migrate succeeds")
+    c.Close()
+    waitMock(before)
+    // Expect: schema_migrations creation, version read, then per
+    // migration (in ascending version order — 1 before 2 despite the
+    // input order) BEGIN + sql + COMMIT.
+    sawCreateMeta := false
+    sawVersionRead := false
+    idxM1 := -1
+    idxM2 := -1
+    idxIns := -1
+    beginCount := 0
+    commitCount := 0
+    for i := 0; i < len(gCaptured); i = i + 1 {
+        q := gCaptured[i]
+        if str.Contains(q, "CREATE TABLE IF NOT EXISTS schema_migrations") {
+            sawCreateMeta = true
+        }
+        if str.Contains(q, "SELECT version FROM schema_migrations") {
+            sawVersionRead = true
+        }
+        if str.Equal(q, "CREATE TABLE base (id int)") {
+            idxM1 = i
+        }
+        if str.Equal(q, "CREATE TABLE users (id int)") {
+            idxM2 = i
+        }
+        if str.Contains(q, "INSERT INTO schema_migrations") {
+            idxIns = i
+        }
+        if str.Equal(q, "BEGIN") {
+            beginCount = beginCount + 1
+        }
+        if str.Equal(q, "COMMIT") {
+            commitCount = commitCount + 1
+        }
+    }
+    testing.AssertTrue(sawCreateMeta, "schema_migrations created")
+    testing.AssertTrue(sawVersionRead, "applied versions read")
+    testing.AssertTrue(idxM1 >= 0 && idxM2 >= 0, "both migrations applied")
+    testing.AssertTrue(idxM1 < idxM2, "migrations applied in ascending version order")
+    testing.AssertTrue(idxIns >= 0, "migration recorded")
+    testing.AssertEqualInt(2, beginCount, "one BEGIN per migration")
+    testing.AssertEqualInt(2, commitCount, "one COMMIT per migration")
+}
+
+// TestDBFacade guards the std/db driver dispatch: db.Open with a
+// postgres driver routes through std/pg behind the Connection/Result
+// facade — Exec, Query, lazy Bind*, Next, Scan, ColumnCount/ColumnName,
+// Close, LastError.
+pub fn TestDBFacade() {
+    resetMock()
+    scriptTwoColRows()
+    port, before := startMock(mockSimple)
+    dsn := str.Concat("postgres://alice:secret@127.0.0.1:", str.Concat(strconv.Itoa(port), "/testdb"))
+    conn, err := db.Open("postgres", dsn)
+    testing.AssertNoError(err.Error(), "db.Open postgres")
+
+    // Exec path (simple query).
+    _, xerr := conn.Exec("UPDATE users SET x = 1")
+    testing.AssertNoError(xerr.Error(), "facade exec")
+
+    // Query + lazy bind path: BindText/BindInt accumulate and the query
+    // executes on first Next through the extended protocol.
+    res, qerr := conn.Query("SELECT id, name FROM users WHERE id = $1 AND name = $2")
+    testing.AssertNoError(qerr.Error(), "facade query")
+    berr := res.BindInt(1, 7)
+    testing.AssertNoError(berr.Error(), "bind int")
+    berr2 := res.BindText(2, "ali'ce")
+    testing.AssertNoError(berr2.Error(), "bind text")
+    rowCount := 0
+    for res.Next() {
+        rowCount = rowCount + 1
+        if rowCount == 1 {
+            idv, serr := res.Scan(0)
+            testing.AssertNoError(serr.Error(), "scan id")
+            testing.AssertEqualString("1", idv, "facade scan id")
+            nmv, serr2 := res.Scan(1)
+            testing.AssertNoError(serr2.Error(), "scan name")
+            testing.AssertEqualString("alice", nmv, "facade scan name")
+        }
+    }
+    testing.AssertEqualInt(3, rowCount, "facade iterated all rows")
+    testing.AssertEqualInt(2, res.ColumnCount(), "facade column count")
+    testing.AssertEqualString("id", res.ColumnName(0), "facade column name")
+    res.Close()
+    cerr := conn.Close()
+    testing.AssertNoError(cerr.Error(), "facade close")
+    waitMock(before)
+
+    // The binds must have reached the server byte-exact.
+    found7 := false
+    foundAli := false
+    for i := 0; i < len(gCaptured); i = i + 1 {
+        if str.Equal(gCaptured[i], "7") {
+            found7 = true
+        }
+        if str.Equal(gCaptured[i], "ali'ce") {
+            foundAli = true
+        }
+    }
+    testing.AssertTrue(found7, "int bind reached server as text")
+    testing.AssertTrue(foundAli, "text bind reached server byte-exact")
+}
+
+// TestDBFacadeDriverNames guards the postgres/pg/postgresql driver aliases.
+pub fn TestDBFacadeDriverNames() {
+    resetMock()
+    port, before := startMock(mockSimple)
+    dsn := str.Concat("postgres://alice:secret@127.0.0.1:", str.Concat(strconv.Itoa(port), "/testdb"))
+    conn, err := db.Open("pg", dsn)
+    testing.AssertNoError(err.Error(), "pg alias opens")
+    conn.Close()
+    waitMock(before)
+
+    resetMock()
+    port2, before2 := startMock(mockSimple)
+    dsn2 := str.Concat("postgres://alice:secret@127.0.0.1:", str.Concat(strconv.Itoa(port2), "/testdb"))
+    conn2, err2 := db.Open("postgresql", dsn2)
+    testing.AssertNoError(err2.Error(), "postgresql alias opens")
+    conn2.Close()
+    waitMock(before2)
+}
+
+// TestDBFacadeError guards facade error propagation: a server error
+// during lazy execution surfaces through Scan, and Next yields no rows.
+pub fn TestDBFacadeError() {
+    resetMock()
+    gErrOn = "boom"
+    port, before := startMock(mockSimple)
+    dsn := str.Concat("postgres://alice:secret@127.0.0.1:", str.Concat(strconv.Itoa(port), "/testdb"))
+    conn, err := db.Open("postgres", dsn)
+    testing.AssertNoError(err.Error(), "open")
+    res, _ := conn.Query("SELECT boom")
+    testing.AssertFalse(res.Next(), "no rows on error")
+    _, serr := res.Scan(0)
+    testing.AssertError(serr.Error(), "scan surfaces execution error")
+    testing.AssertContains(serr.Error(), "syntax error", "server message in facade error")
+    res.Close()
+    conn.Close()
+    waitMock(before)
+}
+
+// TestValueDecoding guards the typed value decoders (int64/float/bool)
+// over text-format wire values of the corresponding type OIDs.
+pub fn TestValueDecoding() {
+    resetMock()
+    gCols = append(gCols, "bignum")
+    gCols = append(gCols, "ratio")
+    gCols = append(gCols, "active")
+    gTypes = append(gTypes, 20)
+    gTypes = append(gTypes, 701)
+    gTypes = append(gTypes, 16)
+    gVals = append(gVals, "9223372036854775807")
+    gVals = append(gVals, "2.5")
+    gVals = append(gVals, "t")
+    gVals = append(gVals, "-42")
+    gVals = append(gVals, "-0.75")
+    gVals = append(gVals, "f")
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gNulls = append(gNulls, false)
+    gTag = "SELECT 2"
+    port, before := startMock(mockSimple)
+    c, ok := connectMock(port)
+    testing.AssertTrue(ok, "connect")
+    r, err := c.Query("SELECT bignum, ratio, active FROM t")
+    testing.AssertNoError(err.Error(), "query")
+    if r.ValueInt64(0, 0) != int64(9223372036854775807) {
+        testing.Errorf("int8 max decode")
+    }
+    testing.AssertEqualFloat(2.5, r.ValueFloat(0, 1), "float8 decode")
+    testing.AssertEqualBool(true, r.ValueBool(0, 2), "bool t decode")
+    if r.ValueInt64(1, 0) != int64(-42) {
+        testing.Errorf("negative int8 decode")
+    }
+    testing.AssertEqualFloat(-0.75, r.ValueFloat(1, 1), "negative float decode")
+    testing.AssertEqualBool(false, r.ValueBool(1, 2), "bool f decode")
+    testing.AssertEqualInt(20, r.ColumnType(0), "int8 oid")
+    testing.AssertEqualInt(701, r.ColumnType(1), "float8 oid")
+    testing.AssertEqualInt(16, r.ColumnType(2), "bool oid")
+    c.Close()
+    waitMock(before)
+}

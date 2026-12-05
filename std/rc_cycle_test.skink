@@ -1,0 +1,312 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/rc_cycle_test.skink
+// Purpose: Regression tests for the ARC cycle collector
+//          (Skink_rc_collect_cycles) and weak references
+//          (Skink_weak_make/Skink_weak_get) in std/runtime/rc_rt.c,
+//          exercised through the std/mem API. Guards soundness: live
+//          objects reachable only through closure captures, slice views,
+//          or external references must survive collection; only provably
+//          dead cycles may be reclaimed.
+//
+// NOTE ON TEST IDIOM: nodes are created via `return &CycNode{...}`
+// constructor expressions. The named-variable idiom
+// `n := CycNode{...}; p := &n` formerly leaked one reference per object
+// (the escaped variable's own reference was never released at scope exit);
+// that emitter defect is FIXED (comp_error.md #164 — struct-pointer
+// variables are no longer marked borrowed by `&x`, and
+// TestEscapedVarReferenceReleased/NoDelete guard the fix). This file keeps
+// the constructor idiom because it is the cleaner style for factory
+// functions, not because the named-variable form misbehaves.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module rc_cycle_test
+
+import "std/mem"
+import "testing"
+
+// CycNode is a linked-node fixture for building reference cycles.
+struct CycNode {
+    id: int
+    next: *CycNode
+    prev: *CycNode
+}
+
+// newNode allocates a heap node via the direct-literal address-of idiom
+// (see the file-header note).
+fn newNode(id: int) -> *CycNode {
+    return &CycNode{id: id, next: nil, prev: nil}
+}
+
+// makeCycle2 builds a two-node mutual cycle and drops every external
+// reference by returning nothing; the caller only observes collection.
+fn makeCycle2() {
+    pa := newNode(1)
+    pb := newNode(2)
+    pa.next = pb
+    pb.next = pa
+}
+
+// makeSelfCycle builds a one-node self-cycle and drops the reference.
+fn makeSelfCycle() {
+    pa := newNode(7)
+    pa.next = pa
+}
+
+// TestSimpleCycleCollected guards the collector regression: a 2-node
+// mutual cycle with no external references must be reclaimed, returning
+// a reclaimed count of at least one force-release per dead cycle (the
+// cascade through destructor edge releases reclaims the partner nodes).
+pub fn TestSimpleCycleCollected() {
+    Reset()
+    makeCycle2()
+    n := mem.CollectCycles()
+    AssertTrue(n >= 1, "2-node cycle should reclaim objects")
+}
+
+// TestSelfCycleCollected guards the collector regression: a single node
+// with a self-edge is a 1-vertex cycle and must be reclaimed.
+pub fn TestSelfCycleCollected() {
+    Reset()
+    makeSelfCycle()
+    n := mem.CollectCycles()
+    AssertTrue(n >= 1, "self-cycle should reclaim objects")
+}
+
+// TestSimpleCycleCountDelta guards the reclamation-completeness
+// regression: after collecting several dead cycles, the live-object count
+// must drop back near baseline (string temporaries of the test scope may
+// still be counted, so the assertion uses a bounded slack).
+pub fn TestSimpleCycleCountDelta() {
+    Reset()
+    base := LiveObjects()
+    i := 0
+    for i < 10 {
+        makeCycle2()
+        i = i + 1
+    }
+    mid := LiveObjects()
+    AssertTrue(int(mid - base) >= 20, "dead cycles accumulate before collection")
+    n := mem.CollectCycles()
+    AssertTrue(int(n) >= 10, "collection reclaims the dead cycles")
+    after := LiveObjects()
+    AssertTrue(int(after - base) < 10, "live-object count returns near baseline")
+}
+
+// TestLiveObjectsSurvive guards the soundness regression: a cycle that
+// still has a live external reference must NOT be collected — the surplus
+// refcount marks the externally-referenced node as a root and marking
+// floods to the whole cycle.
+pub fn TestLiveObjectsSurvive() {
+    Reset()
+    pa := newNode(11)
+    pb := newNode(12)
+    pa.next = pb
+    pb.next = pa
+    // pa and pb stay live across the collection.
+    n := mem.CollectCycles()
+    AssertEqualInt(0, int(n), "live cycle must not be reclaimed")
+    // Verify structure integrity after collection.
+    AssertEqualInt(12, pa.next.id, "live cycle node b intact after collect")
+    AssertEqualInt(11, pa.next.next.id, "live cycle node a intact via loop")
+    // Break the cycle so normal RC teardown handles scope exit.
+    pb.next = nil
+    pa.next = nil
+}
+
+// TestPartiallyLiveCycleSurvives guards the soundness regression: when
+// only ONE node of a cycle is externally referenced, the partner node
+// must survive too (it is reachable through the root's edges).
+pub fn TestPartiallyLiveCycleSurvives() {
+    Reset()
+    pa := newNode(13)
+    pb := newNode(14)
+    pa.next = pb
+    pb.next = pa
+    // Hold only pa live; let pb's own reference go by reassigning it.
+    pb = nil
+    n := mem.CollectCycles()
+    AssertEqualInt(0, int(n), "cycle with one live handle must survive fully")
+    AssertEqualInt(14, pa.next.id, "partner node intact through live root")
+    pa.next.next = nil
+    pa.next = nil
+}
+
+// TestAcyclicGarbageUntouched guards the no-crash regression: ordinary
+// acyclic structures are reclaimed by plain RC before any collection, and
+// collecting a heap of mixed live/dead acyclic objects must neither crash
+// nor double-free.
+pub fn TestAcyclicGarbageUntouched() {
+    Reset()
+    px := newNode(21)
+    py := newNode(22)
+    px.next = py
+    // Acyclic chain px -> py, both live here.
+    n := mem.CollectCycles()
+    AssertEqualInt(0, int(n), "live acyclic chain must not be reclaimed")
+    AssertEqualInt(22, px.next.id, "acyclic chain intact")
+}
+
+// TestClosureHiddenRefsSurvive guards the external-root accounting
+// regression: objects referenced only through closure captures or other
+// memory the scanner cannot see must survive collection because their
+// refcounts exceed their scanned in-degree.
+pub fn TestClosureHiddenRefsSurvive() {
+    Reset()
+    pa := newNode(31)
+    // Capture pa in a closure; the capture chain must not be misclassified.
+    f := fn() -> int {
+        return pa.id
+    }
+    n := mem.CollectCycles()
+    AssertEqualInt(0, int(n), "closure-captured object must survive")
+    AssertEqualInt(31, f(), "closure still reads correct field")
+}
+
+// makeWeakRefToDeadNode builds a node and a weakref to it inside a scope
+// where all strong refs die at return; the weakref (returned) outlives them.
+fn makeWeakRefToDeadNode() -> any {
+    pa := newNode(41)
+    w := mem.WeakMake(pa)
+    AssertNotNil(w, "WeakMake should return non-nil for a heap object")
+    return w
+}
+
+// TestWeakUpgradeLive guards the weakref regression: while a strong
+// reference exists, WeakGet returns a non-nil strong reference.
+pub fn TestWeakUpgradeLive() {
+    Reset()
+    pa := newNode(42)
+    w := mem.WeakMake(pa)
+    AssertNotNil(w, "weakref created")
+    s := mem.WeakGet(w)
+    AssertNotNil(s, "upgrade of live target should be non-nil")
+}
+
+// TestWeakZeroedAfterDeath guards the weakref-zeroing regression: after
+// the last strong reference dies (plain RC teardown, no cycle involved),
+// the weakref must upgrade to nil and using it must not crash.
+pub fn TestWeakZeroedAfterDeath() {
+    Reset()
+    w := makeWeakRefToDeadNode()
+    AssertNotNil(w, "weakref outlives its target scope")
+    s := mem.WeakGet(w)
+    AssertNil(s, "upgrade of dead target should be nil")
+    // Repeated upgrade must stay nil and not crash.
+    s2 := mem.WeakGet(w)
+    AssertNil(s2, "repeated upgrade of dead target should be nil")
+}
+
+// TestWeakMultiple guards the multi-weakref regression: several weakrefs
+// to the same target all upgrade while it lives and all zero when it dies.
+pub fn TestWeakMultiple() {
+    Reset()
+    pa := newNode(43)
+    w1 := mem.WeakMake(pa)
+    w2 := mem.WeakMake(pa)
+    AssertNotNil(mem.WeakGet(w1), "w1 live upgrade")
+    AssertNotNil(mem.WeakGet(w2), "w2 live upgrade")
+}
+
+// makeWeakPair is a helper producing two weakrefs to one short-lived node.
+fn makeWeakPair() -> []any {
+    pa := newNode(44)
+    w1 := mem.WeakMake(pa)
+    w2 := mem.WeakMake(pa)
+    var out []any
+    out = append(out, w1)
+    out = append(out, w2)
+    return out
+}
+
+// TestWeakMultipleZeroed guards the multi-weakref zeroing regression.
+pub fn TestWeakMultipleZeroed() {
+    Reset()
+    ws := makeWeakPair()
+    AssertNil(mem.WeakGet(ws[0]), "first weakref zeroed after death")
+    AssertNil(mem.WeakGet(ws[1]), "second weakref zeroed after death")
+}
+
+// makeWeakCycle builds a 2-node cycle, weakrefs both nodes, drops every
+// strong reference, and returns the two weakrefs packed in a slice.
+fn makeWeakCycle() -> []any {
+    pa := newNode(51)
+    pb := newNode(52)
+    pa.next = pb
+    pb.next = pa
+    w1 := mem.WeakMake(pa)
+    w2 := mem.WeakMake(pb)
+    var out []any
+    out = append(out, w1)
+    out = append(out, w2)
+    return out
+}
+
+// TestWeakZeroedAfterCycleCollection guards the interaction regression:
+// a weakref to an object whose only references are cyclic must be zeroed
+// once CollectCycles reclaims the cycle.
+pub fn TestWeakZeroedAfterCycleCollection() {
+    Reset()
+    ws := makeWeakCycle()
+    n := mem.CollectCycles()
+    AssertTrue(n >= 1, "cycle should be reclaimed underneath weakrefs")
+    AssertNil(mem.WeakGet(ws[0]), "weakref to collected cycle node zeroes")
+    AssertNil(mem.WeakGet(ws[1]), "second weakref to collected node zeroes")
+}
+
+// makeSliceCycle builds a cycle through slice backing arrays: two
+// []any slices each holding the other's slice header, forming
+// headerA -> backingA -> headerB -> backingB -> headerA.
+fn makeSliceCycle() {
+    // Each slice's first element is the OTHER slice's header; the writes
+    // go through index assignment after both backings exist so neither
+    // captured value can be a stale nil.
+    var sa []any
+    var sb []any
+    sa = append(sa, sa)
+    sb = append(sb, sb)
+    sa[0] = sb
+    sb[0] = sa
+}
+
+// TestCycleThroughSlices guards the collector regression for cycles that
+// never involve struct pointers at all: slice headers and their backing
+// arrays are graph vertices, so a pure slice/header cycle is collectible.
+pub fn TestCycleThroughSlices() {
+    Reset()
+    makeSliceCycle()
+    n := mem.CollectCycles()
+    AssertTrue(int(n) >= 1, "slice-backed cycle should be reclaimed")
+}
+
+// channelHide sends a node into a buffered channel and drops every
+// reference visible to the scanner; the only remaining reference is
+// inside the channel's malloc'd queue node, invisible to the conservative
+// scan.
+fn channelHide(ch: chan<*CycNode>) {
+    ch <- newNode(61)
+}
+
+// TestChannelHiddenRefsSurvive guards the unscannable-memory soundness
+// regression: an object referenced ONLY through a channel buffer must
+// survive collection. The queue node's retain inflates the object's
+// refcount beyond its scanned in-degree, so the collector treats it as
+// externally rooted — the safe direction.
+pub fn TestChannelHiddenRefsSurvive() {
+    Reset()
+    ch := make(chan<*CycNode>, 1)
+    channelHide(ch)
+    n := mem.CollectCycles()
+    AssertEqualInt(0, int(n), "channel-buffered object must survive collection")
+    got := <-ch
+    AssertEqualInt(61, got.id, "channel-buffered object intact after collection")
+}

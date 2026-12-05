@@ -1,0 +1,19 @@
+// expect: cannot compare
+module main
+// MsgNoError has `message: string` but no Error method returning
+// string, so it is not error-like and must not be nil-comparable.
+struct MsgNoError {
+    message: string
+
+    pub fn Describe(self: MsgNoError) -> string {
+        return self.message
+    }
+}
+// main exercises the rejected construct (expect: cannot compare).
+fn main() -> int {
+    m := MsgNoError{message: "x"}
+    if m == nil {
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,18 @@
+// expect: expected '{' or 'fn' after 'action:'
+// Strict-parser regression: an action target that is neither a block nor
+// an fn literal was silently dropped.
+module main
+
+var temp: float = 20.0
+
+ruleset BadActionRules {
+    rule high when temp > 30.0 {
+        action: 42
+        priority: 1
+    }
+}
+
+// main exercises the rejected construct (expect: expected '{' or 'fn' after 'action:').
+fn main() -> int {
+    return 0
+}

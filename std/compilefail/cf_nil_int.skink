@@ -1,0 +1,10 @@
+// expect: cannot compare int with nil
+module main
+// main exercises the rejected construct (expect: cannot compare int with nil).
+fn main() -> int {
+    x := 1
+    if x == nil {
+        return 1
+    }
+    return 0
+}

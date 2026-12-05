@@ -1,0 +1,8 @@
+// expect: cannot assign any to float
+module main
+// main exercises the rejected construct (expect: cannot assign any to float).
+fn main() -> int {
+    var a any = 1.5
+    var f float = a
+    return int(f)
+}

@@ -1,0 +1,244 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/select_block_test.skink
+// Purpose: Regression tests for the blocking (non-polling) select
+//          implementation in std/runtime/conc_rt.c. Skink_chan_select
+//          previously busy-polled all channels with a 100-microsecond
+//          sleep loop, burning a full CPU core per blocked select; it
+//          now blocks on a global condition variable keyed by a sequence
+//          counter that every channel state change publishes. These
+//          tests guard the CORRECTNESS of that redesign — no missed
+//          wakeups, prompt wakeups, accurate non-blocking behaviour,
+//          rendezvous pairing, close semantics, and nil-channel cases —
+//          since CPU-spin itself is not directly observable from Skink
+//          (the C-level harness additionally verifies cpu-time << wall
+//          time and timeout accuracy, neither of which is expressible
+//          through the select statement syntax).
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module select_block_test
+
+import "testing"
+import "std/time"
+import "std/waitgroup"
+
+// sbMs converts a nanosecond elapsed measurement to whole milliseconds.
+fn sbMs(ns: int64) -> int64 {
+    return ns / int64(1000000)
+}
+
+// sbDelayedSender sleeps ~100ms then sends v on ch. Used to verify a
+// blocked select wakes promptly when a send arrives.
+fn sbDelayedSender(ch: chan<int>, v: int) {
+    time.SleepMs(100)
+    ch <- v
+}
+
+// TestSelectBlocksUntilSend guards the no-missed-wakeup invariant of the
+// cond-var select: a blocking select (no default) on an empty channel
+// must sleep until a concurrent send arrives (~100ms) and then complete
+// promptly with the sent value. A missed wakeup hangs the suite instead.
+pub fn TestSelectBlocksUntilSend() {
+    ch := make(chan<int>, 1)
+    spawn sbDelayedSender(ch, 42)
+    start := time.MonotonicNano()
+    got := 0
+    fired := false
+    select {
+    case v := <-ch:
+        got = v
+        fired = true
+    }
+    elapsed := sbMs(time.MonotonicNano() - start)
+    testing.AssertTrue(fired, "blocking select received the delayed send")
+    testing.AssertEqualInt(42, got, "received the sent value")
+    // The send lands at ~100ms; allow generous scheduling slack both ways.
+    testing.AssertTrue(elapsed >= int64(80), "select actually blocked (did not fall through)")
+    testing.AssertTrue(elapsed < int64(1000), "select woke promptly after the send")
+}
+
+// sbDelayedCloser sleeps ~100ms then closes ch.
+fn sbDelayedCloser(ch: chan<int>) {
+    time.SleepMs(100)
+    close(ch)
+}
+
+// TestSelectCloseWakesBlockedSelect verifies a close on another thread
+// wakes a select blocked on that channel (closed-channel receive becomes
+// ready and yields the zero value, Go semantics).
+pub fn TestSelectCloseWakesBlockedSelect() {
+    ch := make(chan<int>, 1)
+    spawn sbDelayedCloser(ch)
+    start := time.MonotonicNano()
+    fired := false
+    select {
+    case <-ch:
+        fired = true
+    }
+    elapsed := sbMs(time.MonotonicNano() - start)
+    testing.AssertTrue(fired, "closed channel became ready in blocked select")
+    testing.AssertTrue(elapsed >= int64(80), "select blocked until the close")
+    testing.AssertTrue(elapsed < int64(1000), "select woke promptly after close")
+}
+
+// TestSelectNonBlockingFast verifies a select with default on empty
+// channels returns immediately — the scan-once path must not wait on the
+// condition variable at all.
+pub fn TestSelectNonBlockingFast() {
+    ch := make(chan<int>, 1)
+    start := time.MonotonicNano()
+    ran := false
+    select {
+    case <-ch:
+        testing.Errorf("empty channel must not be ready")
+    default:
+        ran = true
+    }
+    elapsed := sbMs(time.MonotonicNano() - start)
+    testing.AssertTrue(ran, "default case ran")
+    testing.AssertTrue(elapsed < int64(50), "non-blocking select returned immediately")
+}
+
+// sbNilSender sends on the real channel after ~50ms while a nil channel
+// case sits in the same select.
+fn sbNilSender(ch: chan<int>) {
+    time.SleepMs(50)
+    ch <- 7
+}
+
+// TestNilChannelSelectNeverFires verifies a nil-channel case in a
+// BLOCKING select never fires and never prevents a sibling real case
+// from firing — the select must block past the nil case until the real
+// channel receives. Complements the non-blocking coverage in
+// compiler_concurrency_test.TestSelectNilChannelSkipped.
+pub fn TestNilChannelSelectNeverFires() {
+    var nilCh: chan<int>
+    realCh := make(chan<int>, 1)
+    spawn sbNilSender(realCh)
+    nilFired := false
+    realFired := false
+    got := 0
+    select {
+    case <-nilCh:
+        nilFired = true
+    case v := <-realCh:
+        realFired = true
+        got = v
+    }
+    testing.AssertFalse(nilFired, "nil channel case never fires")
+    testing.AssertTrue(realFired, "real sibling channel fired in blocking select")
+    testing.AssertEqualInt(7, got, "received the sibling channel value")
+}
+
+// sbSelectSender sends v on a rendezvous channel through a BLOCKING
+// select send-case — the case only becomes ready once a receiver is
+// registered, exercising the recv_waiters publication path.
+fn sbSelectSender(ch: chan<int>, v: int, wg: *waitgroup.WaitGroup) {
+    defer wg.Done()
+    sent := false
+    select {
+    case ch <- v:
+        sent = true
+    }
+    if sent == false {
+        // Unreachable: a blocking select always fires one case.
+        testing.Errorf("blocking select-send returned without sending")
+    }
+}
+
+// TestSelectRendezvousStress hammers rendezvous (cap-0) pairing where
+// BOTH sides go through select: 3 worker threads each perform 20
+// blocking select-sends while the main thread performs 60 blocking
+// select-receives. Under the old poll loop this passed by accident of
+// timing; the cond-var redesign must pair every handoff without a missed
+// wakeup. Completion is the assertion — a lost wakeup deadlocks the test
+// and the harness timeout fails it.
+pub fn TestSelectRendezvousStress() {
+    ch := make(chan<int>)
+    wg := waitgroup.New()
+    total := 60
+    wg.Add(3)
+    // Each worker sends its share sequentially; spawn one thread per
+    // worker that loops 20 sends.
+    spawn sbSelectSenderLoop(ch, 20, &wg)
+    spawn sbSelectSenderLoop(ch, 20, &wg)
+    spawn sbSelectSenderLoop(ch, 20, &wg)
+    received := 0
+    sum := 0
+    for received < total {
+        select {
+        case v := <-ch:
+            sum = sum + v
+            received = received + 1
+        }
+    }
+    wg.Wait()
+    testing.AssertEqualInt(total, received, "every select-send paired with a select-recv")
+    testing.AssertEqualInt(60, sum, "all rendezvous values delivered intact")
+}
+
+// sbSelectSenderLoop performs n blocking select-sends of the value 1 on
+// the rendezvous channel ch.
+fn sbSelectSenderLoop(ch: chan<int>, n: int, wg: *waitgroup.WaitGroup) {
+    defer wg.Done()
+    for i := 0; i < n; i = i + 1 {
+        select {
+        case ch <- 1:
+            i = i + 0
+        }
+    }
+}
+
+// TestSelectRendezvousRecvSide is the mirror image: receivers pair
+// through select while the sender uses a plain blocking send, verifying
+// the send enqueue publication wakes a select blocked in a receive-case
+// on a cap-0 channel.
+pub fn TestSelectRendezvousRecvSide() {
+    ch := make(chan<int>)
+    spawn sbPlainSender(ch, 5)
+    got := 0
+    fired := false
+    select {
+    case v := <-ch:
+        got = v
+        fired = true
+    }
+    testing.AssertTrue(fired, "rendezvous recv-case paired with plain sender")
+    testing.AssertEqualInt(5, got, "rendezvous value delivered")
+}
+
+// sbPlainSender performs a plain blocking send on a rendezvous channel.
+fn sbPlainSender(ch: chan<int>, v: int) {
+    ch <- v
+}
+
+// TestSpawnNormalPathStillWorks verifies the spawn+future completion
+// path end-to-end after Skink_spawn's silent-failure returns were
+// replaced with loud panics: failure paths are not exercisable portably
+// (pthread_create failure requires resource exhaustion), so this guards
+// that the refactoring did not disturb the success path. Async/spawn
+// coverage also exists in async_test and spawn_args_test.
+pub fn TestSpawnNormalPathStillWorks() {
+    wg := waitgroup.New()
+    wg.Add(1)
+    spawn sbSpawnWorker(&wg)
+    wg.Wait()
+    testing.AssertTrue(sbSpawnRan, "spawned worker ran to completion")
+}
+
+var sbSpawnRan: bool
+
+// sbSpawnWorker records that it ran and signals Done — spawn capture test helper.
+fn sbSpawnWorker(wg: *waitgroup.WaitGroup) {
+    defer wg.Done()
+    sbSpawnRan = true
+}

@@ -1,0 +1,14 @@
+// expect: expected service name
+// Strict-parser regression: a service with no name was accepted.
+module main
+
+service {
+    fn foo() -> int {
+        return 1
+    }
+}
+
+// main exercises the rejected construct (expect: expected service name).
+fn main() -> int {
+    return 0
+}

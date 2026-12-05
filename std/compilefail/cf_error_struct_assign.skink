@@ -1,0 +1,16 @@
+// expect: cannot assign
+module main
+// NotErr is not error-like (no message: string field, no Error method
+// returning string), so it must not be assignable to the error type —
+// the vacuous error-interface check used to accept ANY struct here.
+struct NotErr {
+    x: int
+}
+// main exercises the rejected construct (expect: cannot assign).
+fn main() -> int {
+    var e error = NotErr{x: 1}
+    if e == nil {
+        return 1
+    }
+    return 0
+}

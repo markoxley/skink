@@ -1,0 +1,118 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/compiler_emitter_test.skink
+// Purpose: Regression tests for self-hosted emitter (codegen) fixes:
+//          variant-arm guards evaluating before payload bindings exist,
+//          string slicing with non-i32 (int64) bounds producing invalid
+//          IR, and the ** operator skipping operand coercion for
+//          mixed-width/mixed-type operands.
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module compiler_emitter_test
+
+import "testing"
+
+// === Variant-arm guard uses payload binding (emitter fix) ===
+//
+// Previously emitMatchExpr evaluated a variant arm's guard BEFORE
+// pushScope/bindVariantPayloads, so a guard referencing a payload
+// binding (EmCircle(r) if r > 0.5) resolved against the outer scope —
+// a compile error or the wrong variable. The emitter now branches on
+// the tag first, binds the payloads in a dedicated guard block, and
+// only then evaluates the guard.
+
+enum EmShape {
+    EmCircle(float)
+    EmSquare(float)
+    EmPoint
+}
+
+// emClassify pattern-matches an EmShape with guards — exercises match codegen over enum variants.
+fn emClassify(s: EmShape) -> int {
+    return match s {
+        EmCircle(r) if r > 0.5 => 1
+        EmCircle(_) => 2
+        EmSquare(w) if w > 100.0 => 4
+        EmSquare(_) => 3
+        _ => 0
+    }
+}
+
+// TestVariantGuardUsesPayloadBinding verifies that a variant-arm guard
+// can reference the arm's payload bindings, that a failing guard falls
+// through to the next arm, and that the wildcard arm still catches
+// everything else.
+pub fn TestVariantGuardUsesPayloadBinding() {
+    big := EmCircle(1.0)
+    testing.AssertEqualInt(1, emClassify(big), "circle r=1.0 passes r > 0.5 guard")
+    small := EmCircle(0.1)
+    testing.AssertEqualInt(2, emClassify(small), "circle r=0.1 fails guard, next circle arm")
+    smallSq := EmSquare(5.0)
+    testing.AssertEqualInt(3, emClassify(smallSq), "square w=5.0 fails guard, plain square arm")
+    bigSq := EmSquare(200.0)
+    testing.AssertEqualInt(4, emClassify(bigSq), "square w=200.0 passes w > 100.0 guard")
+    pt := EmPoint
+    testing.AssertEqualInt(0, emClassify(pt), "bare variant falls through to wildcard")
+}
+
+// === String slicing with int64 bounds (emitter fix) ===
+//
+// The string-slice path in emitSliceExpr used the raw emitted bound
+// registers in Skink_bounds_check(i32 ...), the length subtraction,
+// and the GEP offsets, so a non-i32 bound (int64) produced invalid
+// LLVM IR. Bounds are now coerced through emitIndexAsI32 exactly like
+// the array-slice path.
+
+// TestStringSliceInt64Bounds verifies string slicing with int64 bounds.
+pub fn TestStringSliceInt64Bounds() {
+    s := "hello"
+    var lo int64 = 1
+    var hi int64 = 4
+    sub := s[lo:hi]
+    testing.AssertEqualString("ell", sub, "hello[1:4] with int64 bounds")
+    // Mixed-width: int64 low, default high.
+    rest := s[lo:]
+    testing.AssertEqualString("ello", rest, "hello[1:] with int64 low")
+}
+
+// === Power operator operand coercion (emitter fix) ===
+//
+// emitPowerOp was invoked before the width-unification block and used
+// the left operand's type for BOTH operands: 2 ** int64(3) stored an
+// i64 exponent register into an i32 alloca (invalid IR), and 2.0 ** 3
+// passed an i32 exponent to llvm.pow.f64. The ** dispatch now coerces
+// both operands: to double when either side is float/double, otherwise
+// to the widest integer type involved.
+
+// TestPowerMixedOperands verifies mixed-width/mixed-type exponentiation.
+pub fn TestPowerMixedOperands() {
+    // int base, int64 exponent — exponent must truncate/coerce to the
+    // operation type instead of corrupting the IR.
+    testing.AssertEqualInt(8, int(2 ** int64(3)), "2 ** int64(3)")
+    // int64 base, int exponent.
+    var b int64 = 3
+    testing.AssertEqualInt(27, int(b ** 3), "int64(3) ** 3")
+    testing.AssertEqualInt(27, int(b ** int64(3)), "int64(3) ** int64(3)")
+    // float base, int exponent — exponent coerces to double for
+    // llvm.pow.f64.
+    testing.AssertEqualFloat(8.0, 2.0 ** 3, "2.0 ** 3")
+    testing.AssertEqualFloat(8.0, 2.0 ** 3.0, "2.0 ** 3.0")
+}
+
+// TestPowerFloatExponent verifies floating-point exponent semantics.
+pub fn TestPowerFloatExponent() {
+    testing.AssertEqualFloat(3.0, 9.0 ** 0.5, "9.0 ** 0.5 = sqrt(9)")
+    testing.AssertEqualFloat(0.5, 2.0 ** (0.0 - 1.0), "2.0 ** -1.0 = 0.5")
+    // Documented integer behavior: the integer power loop runs while
+    // exp > 0, so a negative integer exponent never enters the loop and
+    // yields 1 (the initial accumulator) rather than a reciprocal.
+    neg := 0 - 2
+    testing.AssertEqualInt(1, 2 ** neg, "2 ** -2 yields 1 for integer power (documented)")
+}

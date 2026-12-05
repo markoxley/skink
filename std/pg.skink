@@ -1,0 +1,1489 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/pg.skink
+// Purpose: PostgreSQL client implemented in pure Skink over the PostgreSQL
+//          frontend/backend wire protocol v3 (protocol version 196608) on
+//          raw TCP via std/net — no libpq or other C client library is used.
+//
+// Protocol coverage:
+//   - Startup message (protocol 3.0) with user/database parameters.
+//   - Authentication: AuthenticationOk, AuthenticationCleartextPassword,
+//     AuthenticationMD5Password, and AuthenticationSASL with SCRAM-SHA-256
+//     (RFC 5802/7677: PBKDF2-style Hi() over HMAC-SHA256, client proof,
+//     optional server-signature verification).
+//   - Simple query protocol ('Q'): RowDescription/DataRow/CommandComplete/
+//     ErrorResponse/NoticeResponse/ReadyForQuery handling. Multiple
+//     statements per query string are executed by the server; rows from
+//     all result sets are concatenated (use one statement per query for
+//     predictable column metadata).
+//   - Extended query protocol: Parse/Bind/Describe/Execute/Sync with
+//     text-format $1..$n parameters (injection-safe parameterization).
+//     NULL parameters are supported via QueryParamsNulls.
+//   - Transactions: Begin/Commit/Rollback helpers plus transaction-status
+//     tracking from ReadyForQuery ('I' idle, 'T' in transaction,
+//     'E' failed transaction).
+//   - Type decoding (text format): values are returned as strings;
+//     ValueInt/ValueInt64/ValueFloat/ValueBool helpers decode int2/4/8,
+//     float4/8, and bool. bytea arrives in hex format ("\x...") and can be
+//     decoded with DecodeBytea. timestamp/date/time values are returned as
+//     raw server-formatted strings (no calendar parsing — decode them with
+//     std/time helpers if needed).
+//   - Migrations: Migrate() applies numbered migrations in order, each in
+//     its own transaction, recording versions in a schema_migrations table.
+//
+// LIMITATIONS (read before use):
+//   - PLAINTEXT CONNECTIONS ONLY. SSLRequest/TLS negotiation is not
+//     implemented: connections are unencrypted and should only be used on
+//     localhost or trusted private networks. TLS support may be added on
+//     top of std/tls in the future.
+//   - All result values use the text format; binary-format decoding is
+//     not implemented.
+//   - LISTEN/NOTIFY, COPY, prepared-statement caching, and pipelining are
+//     not implemented.
+//   - Password strings are measured with strlen: a password containing an
+//     embedded NUL byte is truncated (same limitation as std/crypto).
+//   - NUL bytes cannot appear inside text-format column values or query
+//     strings (a protocol-level restriction as well).
+//
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module pg
+
+import "std/base64"
+import "std/crypto"
+import "std/errors"
+import "std/libc"
+import "std/net"
+import "std/str"
+import "std/strconv"
+
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+// OpenSSL MD5 with explicit length — used for the MD5 password response
+// where the input concatenates ASCII hex with 4 raw salt bytes that may
+// contain NULs (strlen-based Md5Hex would truncate silently).
+extern fn MD5(d: string, n: int64, md: string) -> string
+
+// protocolVersion is the v3.0 protocol identifier (3 << 16).
+const protocolVersion = 196608
+
+// Maximum accepted server message body size (64 MiB). Messages larger
+// than this are treated as a protocol violation so a corrupt length
+// prefix cannot trigger a huge allocation.
+const maxMessageSize = 67108864
+
+// Transaction status codes reported by ReadyForQuery.
+pub const TxIdle = 73      // 'I' — not in a transaction
+pub const TxInTrans = 84   // 'T' — inside a transaction
+pub const TxError = 69     // 'E' — inside a failed transaction
+
+// ---------------------------------------------------------------------------
+// Binary buffer writing helpers. The wire protocol is binary with embedded
+// NUL bytes, so messages are built byte-at-a-time in malloc'd memory with
+// explicit lengths rather than in Skink strings (NUL bytes are dangerous in
+// string interop).
+// ---------------------------------------------------------------------------
+
+// bufWriter accumulates bytes into a malloc'd buffer at a moving cursor.
+struct bufWriter {
+    buf: string  // the underlying malloc'd buffer
+    pos: int  // the write cursor
+    cap: int  // the allocated capacity in bytes
+}
+
+// bwNew allocates a bufWriter with the given capacity. Callers must size
+// the capacity exactly or generously; writes past the cap are dropped.
+fn bwNew(cap: int) -> bufWriter {
+    return bufWriter{buf: libc.calloc(cap, 1), pos: 0, cap: cap}
+}
+
+// bwByte appends one byte (low 8 bits of b).
+fn bwByte(w: *bufWriter, b: int) {
+    if w.pos < w.cap {
+        // Raw write: binary message buffer, not a string.
+        Skink_mem_write_byte(w.buf, int64(w.pos), b & 255)
+        w.pos = w.pos + 1
+    }
+}
+
+// bw32 appends a big-endian 32-bit integer (the protocol's length/oid format).
+fn bw32(w: *bufWriter, v: int) {
+    bwByte(w, (v >> 24) & 255)
+    bwByte(w, (v >> 16) & 255)
+    bwByte(w, (v >> 8) & 255)
+    bwByte(w, v & 255)
+}
+
+// bw16 appends a big-endian 16-bit integer.
+fn bw16(w: *bufWriter, v: int) {
+    bwByte(w, (v >> 8) & 255)
+    bwByte(w, v & 255)
+}
+
+// bwRaw appends len raw bytes from data (which may contain NULs).
+fn bwRaw(w: *bufWriter, data: string, len: int) {
+    if len <= 0 {
+        return
+    }
+    if w.pos + len > w.cap {
+        len = w.cap - w.pos
+        if len <= 0 {
+            return
+        }
+    }
+    libc.memcpy(string(int64(w.buf) + int64(w.pos)), data, int64(len))
+    w.pos = w.pos + len
+}
+
+// bwStr appends the bytes of s without a NUL terminator.
+fn bwStr(w: *bufWriter, s: string) {
+    bwRaw(w, s, str.Len(s))
+}
+
+// bwCStr appends s followed by a NUL terminator byte. memcpy of len+1
+// carries the source string's own terminator.
+fn bwCStr(w: *bufWriter, s: string) {
+    n := str.Len(s) + 1
+    if w.pos + n > w.cap {
+        return
+    }
+    libc.memcpy(string(int64(w.buf) + int64(w.pos)), s, int64(n))
+    w.pos = w.pos + n
+}
+
+// rd32 reads a big-endian 32-bit value from buf at offset off. Only safe
+// for lengths < 2^31, which the maxMessageSize cap guarantees.
+fn rd32(buf: string, off: int) -> int {
+    // Raw reads: binary protocol buffer.
+    b0 := Skink_mem_byte(buf, int64(off))
+    b1 := Skink_mem_byte(buf, int64(off + 1))
+    b2 := Skink_mem_byte(buf, int64(off + 2))
+    b3 := Skink_mem_byte(buf, int64(off + 3))
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+// rd16 reads a big-endian 16-bit value from buf at offset off.
+fn rd16(buf: string, off: int) -> int {
+    return (Skink_mem_byte(buf, int64(off)) << 8) | Skink_mem_byte(buf, int64(off + 1))
+}
+
+// isMinusOneLen reports whether the 4 bytes at off are all 0xFF — the
+// int32 -1 length that marks a NULL column value. Byte-tested rather than
+// sign-extended so the check is width-independent.
+fn isMinusOneLen(buf: string, off: int) -> bool {
+    return Skink_mem_byte(buf, int64(off)) == 255 &&
+        Skink_mem_byte(buf, int64(off + 1)) == 255 &&
+        Skink_mem_byte(buf, int64(off + 2)) == 255 &&
+        Skink_mem_byte(buf, int64(off + 3)) == 255
+}
+
+// copyBytes copies len bytes from buf+off into a fresh NUL-terminated
+// Skink string. Text-format protocol values never contain NUL bytes, so
+// the result is safe to use as an ordinary string.
+fn copyBytes(buf: string, off: int, len: int) -> string {
+    if len <= 0 {
+        out := libc.malloc(1)
+        Skink_mem_write_byte(out, int64(0), 0)
+        return out
+    }
+    out := libc.malloc(len + 1)
+    libc.memcpy(out, string(int64(buf) + int64(off)), int64(len))
+    Skink_mem_write_byte(out, int64(len), 0)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Socket-level framing
+// ---------------------------------------------------------------------------
+
+// readFull reads exactly n bytes into buf, looping over short reads.
+// Returns false on EOF, timeout, or socket error.
+fn readFull(nc: *net.Connection, buf: string, n: int) -> bool {
+    got := 0
+    for got < n {
+        r := nc.Read(string(int64(buf) + int64(got)), n - got)
+        if r <= 0 {
+            return false
+        }
+        got = got + r
+    }
+    return true
+}
+
+// inMsg is one decoded backend message: a type byte and its body.
+struct inMsg {
+    mtype: int  // the message type byte
+    body: string  // malloc'd body bytes (NUL-terminated one past len)
+    len: int  // body length in bytes
+}
+
+// readMsg reads one backend message: 1 type byte, 4 length bytes
+// (including themselves, excluding the type), then the body.
+// Returns ok=false on EOF/timeout or a corrupt length prefix.
+fn readMsg(nc: *net.Connection) -> (inMsg, bool) {
+    hdr := libc.malloc(6)
+    if !readFull(nc, hdr, 5) {
+        libc.free(hdr)
+        return inMsg{mtype: 0, body: "", len: 0}, false
+    }
+    t := Skink_mem_byte(hdr, int64(0))
+    bodyLen := rd32(hdr, 1) - 4
+    libc.free(hdr)
+    if bodyLen < 0 || bodyLen > maxMessageSize {
+        // Corrupt or hostile length prefix — bail out rather than
+        // attempting a giant allocation.
+        return inMsg{mtype: 0, body: "", len: 0}, false
+    }
+    body := libc.malloc(bodyLen + 1)
+    Skink_mem_write_byte(body, int64(bodyLen), 0)
+    if bodyLen > 0 {
+        if !readFull(nc, body, bodyLen) {
+            libc.free(body)
+            return inMsg{mtype: 0, body: "", len: 0}, false
+        }
+    }
+    return inMsg{mtype: t, body: body, len: bodyLen}, true
+}
+
+// sendFrame writes one complete frontend message: an optional type byte
+// (pass -1 for the typeless startup message), the big-endian length, and
+// the payload. Returns false if the socket write fails or truncates.
+fn sendFrame(nc: *net.Connection, mtype: int, payload: string, payloadLen: int) -> bool {
+    headLen := 5
+    if mtype < 0 {
+        headLen = 4
+    }
+    total := headLen + payloadLen
+    buf := libc.calloc(total + 1, 1)
+    pos := 0
+    if mtype >= 0 {
+        Skink_mem_write_byte(buf, int64(0), mtype & 255)
+        pos = 1
+    }
+    // Length counts itself but not the type byte.
+    lv := payloadLen + 4
+    Skink_mem_write_byte(buf, int64(pos), (lv >> 24) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 1), (lv >> 16) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 2), (lv >> 8) & 255)
+    Skink_mem_write_byte(buf, int64(pos + 3), lv & 255)
+    if payloadLen > 0 {
+        libc.memcpy(string(int64(buf) + int64(pos + 4)), payload, int64(payloadLen))
+    }
+    sent := nc.SendAll(buf, total)
+    libc.free(buf)
+    return sent == total
+}
+
+// ---------------------------------------------------------------------------
+// Result type
+// ---------------------------------------------------------------------------
+
+// Result holds a fully materialized query result: column metadata plus
+// every row, decoded from text format into strings with explicit NULL
+// tracking. Rows are stored row-major flattened across values/nulls.
+pub struct Result {
+    columns: []string  // column names
+    colTypes: []int  // column type OIDs (parallel to columns)
+    values: []string  // row-major flattened values, len == nrows*ncols
+    nulls: []bool  // row-major flattened NULL flags
+    nrows: int  // number of rows
+    ncols: int  // number of columns
+    tag: string  // the CommandComplete tag, e.g. "SELECT 2"
+    affected: int64  // rows affected, parsed from the tag when present
+
+    // RowCount returns the number of rows in the result.
+    pub fn RowCount(self: Result) -> int {
+        return self.nrows
+    }
+
+    // ColumnCount returns the number of columns in the result.
+    pub fn ColumnCount(self: Result) -> int {
+        return self.ncols
+    }
+
+    // ColumnName returns the name of column idx, or "" when out of range.
+    pub fn ColumnName(self: Result, idx: int) -> string {
+        if idx < 0 || idx >= len(self.columns) {
+            return ""
+        }
+        return self.columns[idx]
+    }
+
+    // ColumnType returns the PostgreSQL type OID of column idx
+    // (23=int4, 21=int2, 20=int8, 700=float4, 701=float8, 16=bool,
+    // 25=text, 1043=varchar, 17=bytea), or 0 when out of range.
+    pub fn ColumnType(self: Result, idx: int) -> int {
+        if idx < 0 || idx >= len(self.colTypes) {
+            return 0
+        }
+        return self.colTypes[idx]
+    }
+
+    // Value returns the text-format value at (row, col), or "" for NULL
+    // and out-of-range positions. Use IsNull to distinguish NULL from an
+    // empty string.
+    pub fn Value(self: Result, row: int, col: int) -> string {
+        if row < 0 || col < 0 || row >= self.nrows || col >= self.ncols {
+            return ""
+        }
+        return self.values[row * self.ncols + col]
+    }
+
+    // IsNull reports whether the value at (row, col) is SQL NULL.
+    pub fn IsNull(self: Result, row: int, col: int) -> bool {
+        if row < 0 || col < 0 || row >= self.nrows || col >= self.ncols {
+            return false
+        }
+        return self.nulls[row * self.ncols + col]
+    }
+
+    // ValueInt decodes the value at (row, col) as a 32-bit integer
+    // (int2/int4). Returns 0 for NULL, empty, or unparsable values.
+    pub fn ValueInt(self: Result, row: int, col: int) -> int {
+        v, ok := strconv.ParseInt(self.Value(row, col))
+        if !ok {
+            return 0
+        }
+        return v
+    }
+
+    // ValueInt64 decodes the value at (row, col) as a 64-bit integer
+    // (int8). Returns 0 for NULL, empty, or unparsable values.
+    pub fn ValueInt64(self: Result, row: int, col: int) -> int64 {
+        v, ok := strconv.ParseInt64(self.Value(row, col))
+        if !ok {
+            return int64(0)
+        }
+        return v
+    }
+
+    // ValueFloat decodes the value at (row, col) as a float (float4/8).
+    // Returns 0 for NULL, empty, or unparsable values.
+    pub fn ValueFloat(self: Result, row: int, col: int) -> float {
+        v, ok := strconv.ParseFloat(self.Value(row, col))
+        if !ok {
+            return 0.0
+        }
+        return v
+    }
+
+    // ValueBool decodes the value at (row, col) as a boolean. PostgreSQL
+    // text format emits 't'/'f' but the verbose forms are accepted too.
+    pub fn ValueBool(self: Result, row: int, col: int) -> bool {
+        s := self.Value(row, col)
+        v, ok := strconv.ParseBool(s)
+        if ok {
+            return v
+        }
+        return str.Equal(s, "t") || str.Equal(s, "true")
+    }
+}
+
+// DecodeBytea decodes a text-format bytea value in hex format ("\x0011ff")
+// into raw bytes inside a fresh buffer. Returns the buffer and the number
+// of bytes; non-hex input yields an empty buffer. Note the output may
+// contain NUL bytes — handle it with explicit lengths, never strlen.
+pub fn DecodeBytea(s: string) -> (string, int) {
+    n := str.Len(s)
+    if n < 2 || s[0] != 92 || s[1] != 120 { // "\x" prefix
+        return "", 0
+    }
+    hexLen := n - 2
+    outLen := hexLen / 2
+    out := libc.malloc(outLen + 1)
+    i := 0
+    for i < outLen {
+        hi := hexDigit(s[2 + i * 2])
+        lo := hexDigit(s[3 + i * 2])
+        if hi < 0 || lo < 0 {
+            libc.free(out)
+            return "", 0
+        }
+        Skink_mem_write_byte(out, int64(i), (hi << 4) | lo)
+        i = i + 1
+    }
+    Skink_mem_write_byte(out, int64(outLen), 0)
+    return out, outLen
+}
+
+// hexDigit converts one ASCII hex digit to its value, or -1 if invalid.
+fn hexDigit(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+// Conn is a PostgreSQL connection speaking wire protocol v3 over TCP.
+// Obtain one with Connect or ConnectParams. Not safe for concurrent use
+// from multiple threads — the protocol is a strict request/response
+// exchange on one socket.
+pub struct Conn {
+    nc: net.Connection  // the underlying TCP connection
+    connected: bool  // whether the startup handshake completed
+    txStatus: int  // last ReadyForQuery transaction status byte
+    lastErr: string  // most recent server or transport error message
+    host: string  // the connected host
+    port: int  // the connected port
+    user: string  // the authenticated user
+    dbname: string  // the connected database
+
+    // Close sends the Terminate message and closes the socket. Safe to
+    // call on an already-closed connection.
+    pub fn Close(self: *Conn) {
+        if self.connected {
+            // Best-effort Terminate ('X' with empty body).
+            sendFrame(&self.nc, 88, "", 0)
+            self.connected = false
+        }
+        self.nc.Close()
+    }
+
+    // TxStatus returns the transaction status byte from the most recent
+    // ReadyForQuery: TxIdle, TxInTrans, or TxError.
+    pub fn TxStatus(self: Conn) -> int {
+        return self.txStatus
+    }
+
+    // InTransaction reports whether the connection is inside a
+    // transaction block (including a failed one).
+    pub fn InTransaction(self: Conn) -> bool {
+        return self.txStatus == TxInTrans || self.txStatus == TxError
+    }
+
+    // LastError returns the most recent error message recorded on the
+    // connection, or "" if none.
+    pub fn LastError(self: Conn) -> string {
+        return self.lastErr
+    }
+
+    // SetTimeout applies a receive/send timeout in milliseconds to the
+    // underlying socket.
+    pub fn SetTimeout(self: *Conn, ms: int) {
+        self.nc.SetTimeout(ms)
+    }
+
+    // Query executes sql with the simple query protocol and returns the
+    // fully materialized result. The string may contain multiple
+    // statements separated by semicolons; rows from all result sets are
+    // concatenated, so prefer one statement per call.
+    pub fn Query(self: *Conn, sql: string) -> (Result, errors.Error) {
+        return self.simpleQuery(sql)
+    }
+
+    // Exec executes sql with the simple query protocol and returns the
+    // number of affected rows parsed from the CommandComplete tag.
+    pub fn Exec(self: *Conn, sql: string) -> (int64, errors.Error) {
+        r, err := self.simpleQuery(sql)
+        if err.message != "" {
+            return int64(0), err
+        }
+        return r.affected, errors.New("")
+    }
+
+    // QueryParams executes sql with the extended query protocol, binding
+    // text-format parameters to the $1..$n placeholders. This is the
+    // injection-safe way to interpolate values — never concatenate user
+    // input into SQL strings.
+    pub fn QueryParams(self: *Conn, sql: string, params: []string) -> (Result, errors.Error) {
+        var nulls []bool
+        for i := 0; i < len(params); i = i + 1 {
+            nulls = append(nulls, false)
+        }
+        return self.extendedQuery(sql, params, nulls)
+    }
+
+    // QueryParamsNulls is QueryParams with per-parameter NULL control:
+    // when nulls[i] is true the parameter is bound as SQL NULL regardless
+    // of params[i].
+    pub fn QueryParamsNulls(self: *Conn, sql: string, params: []string, nulls: []bool) -> (Result, errors.Error) {
+        return self.extendedQuery(sql, params, nulls)
+    }
+
+    // Begin starts a transaction block.
+    pub fn Begin(self: *Conn) -> errors.Error {
+        _, err := self.simpleQuery("BEGIN")
+        return err
+    }
+
+    // Commit commits the current transaction block. Note: committing a
+    // failed transaction performs a ROLLBACK server-side; check TxStatus
+    // after the call when in doubt.
+    pub fn Commit(self: *Conn) -> errors.Error {
+        _, err := self.simpleQuery("COMMIT")
+        return err
+    }
+
+    // Rollback aborts the current transaction block.
+    pub fn Rollback(self: *Conn) -> errors.Error {
+        _, err := self.simpleQuery("ROLLBACK")
+        return err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DSN parsing
+// ---------------------------------------------------------------------------
+
+// PgParams holds parsed connection parameters.
+pub struct PgParams {
+    host: string  // the server host
+    port: int  // the server port
+    user: string  // the user name
+    password: string  // the password
+    dbname: string  // the database name
+
+    // Host returns the configured host.
+    pub fn Host(self: PgParams) -> string {
+        return self.host
+    }
+
+    // Port returns the configured port.
+    pub fn Port(self: PgParams) -> int {
+        return self.port
+    }
+
+    // User returns the configured user.
+    pub fn User(self: PgParams) -> string {
+        return self.user
+    }
+
+    // Password returns the configured password.
+    pub fn Password(self: PgParams) -> string {
+        return self.password
+    }
+
+    // Dbname returns the configured database name.
+    pub fn Dbname(self: PgParams) -> string {
+        return self.dbname
+    }
+}
+
+// ParseDSN parses a PostgreSQL connection string. Two forms are supported:
+//
+//   URL form:      postgres://user:pass@host:port/dbname
+//                  (postgresql:// also accepted; user, pass, port optional,
+//                  percent-encoding is NOT decoded)
+//   key=value form: host=h port=5432 user=u password=p dbname=d
+//                  (space separated; values may not contain spaces)
+//
+// Defaults: host 127.0.0.1, port 5432, dbname same as user.
+pub fn ParseDSN(dsn: string) -> (PgParams, errors.Error) {
+    host := "127.0.0.1"
+    port := 5432
+    user := ""
+    password := ""
+    dbname := ""
+
+    if str.StartsWith(dsn, "postgres://") || str.StartsWith(dsn, "postgresql://") {
+        rest := dsn
+        if str.StartsWith(rest, "postgresql://") {
+            rest = str.Substr(rest, 13, str.Len(rest) - 13)
+        } else {
+            rest = str.Substr(rest, 11, str.Len(rest) - 11)
+        }
+        // Strip any query string or trailing slash path elements beyond dbname.
+        qm := str.IndexOf(rest, "?")
+        if qm >= 0 {
+            rest = str.Substr(rest, 0, qm)
+        }
+        // Split authority from path at the first '/'.
+        authority := rest
+        pathPart := ""
+        slash := str.IndexOf(rest, "/")
+        if slash >= 0 {
+            authority = str.Substr(rest, 0, slash)
+            pathPart = str.Substr(rest, slash + 1, str.Len(rest) - slash - 1)
+        }
+        dbname = pathPart
+        // Split userinfo from hostport at the last '@'.
+        hostport := authority
+        at := str.LastIndexOf(authority, "@")
+        if at >= 0 {
+            userinfo := str.Substr(authority, 0, at)
+            hostport = str.Substr(authority, at + 1, str.Len(authority) - at - 1)
+            colon := str.IndexOf(userinfo, ":")
+            if colon >= 0 {
+                user = str.Substr(userinfo, 0, colon)
+                password = str.Substr(userinfo, colon + 1, str.Len(userinfo) - colon - 1)
+            } else {
+                user = userinfo
+            }
+        }
+        // Split host and port.
+        if str.Len(hostport) > 0 {
+            colon := str.LastIndexOf(hostport, ":")
+            if colon >= 0 {
+                host = str.Substr(hostport, 0, colon)
+                pstr := str.Substr(hostport, colon + 1, str.Len(hostport) - colon - 1)
+                pv, ok := strconv.ParseInt(pstr)
+                if ok && pv > 0 {
+                    port = pv
+                }
+            } else {
+                host = hostport
+            }
+        }
+    } else {
+        // key=value pairs separated by whitespace.
+        parts := str.Split(dsn, " ")
+        for i := 0; i < len(parts); i = i + 1 {
+            kv := parts[i]
+            eq := str.IndexOf(kv, "=")
+            if eq <= 0 {
+                continue
+            }
+            key := str.Substr(kv, 0, eq)
+            val := str.Substr(kv, eq + 1, str.Len(kv) - eq - 1)
+            if str.Equal(key, "host") {
+                host = val
+            } else if str.Equal(key, "port") {
+                pv, ok := strconv.ParseInt(val)
+                if ok && pv > 0 {
+                    port = pv
+                }
+            } else if str.Equal(key, "user") {
+                user = val
+            } else if str.Equal(key, "password") {
+                password = val
+            } else if str.Equal(key, "dbname") || str.Equal(key, "database") {
+                dbname = val
+            }
+        }
+    }
+    if str.Len(user) == 0 {
+        return PgParams{host: host, port: port, user: user, password: password, dbname: dbname}, errors.New("pg: DSN requires a user")
+    }
+    if str.Len(dbname) == 0 {
+        dbname = user
+    }
+    return PgParams{host: host, port: port, user: user, password: password, dbname: dbname}, errors.New("")
+}
+
+// Connect opens a PostgreSQL connection using a DSN — see ParseDSN for
+// the accepted formats. A 5-second connect timeout and a 10-second
+// socket timeout are applied; adjust the latter with SetTimeout.
+pub fn Connect(dsn: string) -> (Conn, errors.Error) {
+    p, err := ParseDSN(dsn)
+    if err.message != "" {
+        return Conn{connected: false, txStatus: TxIdle, lastErr: "", host: "", port: 0, user: "", dbname: ""}, err
+    }
+    return ConnectParams(p.host, p.port, p.user, p.password, p.dbname)
+}
+
+// ConnectParams opens a PostgreSQL connection with explicit parameters.
+pub fn ConnectParams(host: string, port: int, user: string, password: string, dbname: string) -> (Conn, errors.Error) {
+    c := Conn{connected: false, txStatus: TxIdle, lastErr: "", host: host, port: port, user: user, dbname: dbname}
+    nc, cerr := net.ConnectWithTimeout(host, port, 5000)
+    if cerr.message != "" {
+        c.lastErr = "pg: connect failed"
+        return c, errors.New(c.lastErr)
+    }
+    c.nc = nc
+    // A 10s default socket timeout keeps malformed-server and dropped-
+    // connection cases from hanging the caller forever.
+    c.nc.SetTimeout(10000)
+    err := startup(&c, password)
+    if err.message != "" {
+        c.nc.Close()
+        c.lastErr = err.message
+        return c, err
+    }
+    c.connected = true
+    return c, errors.New("")
+}
+
+// ---------------------------------------------------------------------------
+// Startup and authentication
+// ---------------------------------------------------------------------------
+
+// startup performs the startup-message exchange and the authentication
+// conversation, returning once the first ReadyForQuery arrives.
+fn startup(c: *Conn, password: string) -> errors.Error {
+    // Build the startup payload: protocol version followed by
+    // NUL-terminated parameter key/value pairs and a final NUL.
+    w := bwNew(1024)
+    bw32(&w, protocolVersion)
+    bwCStr(&w, "user")
+    bwCStr(&w, c.user)
+    bwCStr(&w, "database")
+    bwCStr(&w, c.dbname)
+    bwByte(&w, 0)
+    ok := sendFrame(&c.nc, -1, w.buf, w.pos)
+    libc.free(w.buf)
+    if !ok {
+        return errors.New("pg: startup write failed")
+    }
+
+    // Authentication / parameter negotiation loop.
+    scram := ScramState{stage: 0, clientFirstBare: "", serverFirst: "", nonce: "", password: ""}
+    for {
+        msg, mok := readMsg(&c.nc)
+        if !mok {
+            return errors.New("pg: connection lost during startup")
+        }
+        t := msg.mtype
+        if t == 82 { // 'R' — authentication request family
+            sub := rd32(msg.body, 0)
+            if sub == 0 {
+                // AuthenticationOk — keep reading until ReadyForQuery.
+                libc.free(msg.body)
+            } else if sub == 3 {
+                // Cleartext password request.
+                libc.free(msg.body)
+                aerr := sendPassword(&c.nc, password)
+                if aerr.message != "" {
+                    return aerr
+                }
+            } else if sub == 5 {
+                // MD5 password request: 4-byte salt at body offset 4.
+                resp := md5Response(password, c.user, msg.body, 4)
+                libc.free(msg.body)
+                aerr := sendPassword(&c.nc, resp)
+                if aerr.message != "" {
+                    return aerr
+                }
+            } else if sub == 10 {
+                // SASL mechanism advertisement.
+                if !saslHasScram(msg.body, 4, msg.len) {
+                    libc.free(msg.body)
+                    return errors.New("pg: server requires SASL but SCRAM-SHA-256 is not offered")
+                }
+                libc.free(msg.body)
+                serr := scramStart(&c.nc, &scram, password)
+                if serr.message != "" {
+                    return serr
+                }
+            } else if sub == 11 {
+                // SASLContinue carrying the server-first-message.
+                body := copyBytes(msg.body, 4, msg.len - 4)
+                libc.free(msg.body)
+                serr := scramContinue(&c.nc, &scram, body)
+                if serr.message != "" {
+                    return serr
+                }
+            } else if sub == 12 {
+                // SASLFinal carrying the server-final-message.
+                body := copyBytes(msg.body, 4, msg.len - 4)
+                libc.free(msg.body)
+                serr := scramFinish(&scram, body)
+                if serr.message != "" {
+                    return serr
+                }
+            } else {
+                libc.free(msg.body)
+                return errors.New("pg: unsupported authentication method")
+            }
+        } else if t == 69 { // 'E' — ErrorResponse
+            m := parseErrorMessage(msg.body, msg.len)
+            libc.free(msg.body)
+            return errors.New(m)
+        } else if t == 90 { // 'Z' — ReadyForQuery, startup complete
+            if msg.len >= 1 {
+                c.txStatus = Skink_mem_byte(msg.body, int64(0))
+            }
+            libc.free(msg.body)
+            return errors.New("")
+        } else {
+            // 'S' ParameterStatus, 'K' BackendKeyData, 'N' NoticeResponse,
+            // and anything else: ignore and keep reading.
+            libc.free(msg.body)
+        }
+    }
+    return errors.New("pg: unreachable")
+}
+
+// sendPassword transmits one password message ('p').
+fn sendPassword(nc: *net.Connection, response: string) -> errors.Error {
+    n := str.Len(response)
+    w := bwNew(n + 8)
+    bwCStr(&w, response)
+    ok := sendFrame(nc, 112, w.buf, w.pos) // 'p'
+    libc.free(w.buf)
+    if !ok {
+        return errors.New("pg: password write failed")
+    }
+    return errors.New("")
+}
+
+// md5Response computes the MD5 password response:
+// "md5" + hex(md5(hex(md5(password + user)) + salt4)). The inner hash is
+// pure ASCII; the outer input mixes ASCII hex with 4 raw salt bytes, so
+// it uses the explicit-length MD5 extern.
+fn md5Response(password: string, user: string, saltBuf: string, saltOff: int) -> string {
+    inner := crypto.Md5Hex(str.Concat(password, user))
+    // 32 hex chars + 4 salt bytes.
+    buf := libc.calloc(37, 1)
+    libc.memcpy(buf, inner, int64(32))
+    libc.memcpy(string(int64(buf) + int64(32)), string(int64(saltBuf) + int64(saltOff)), int64(4))
+    digest := libc.malloc(16)
+    MD5(buf, int64(36), digest)
+    hexStr := crypto.HexEncode(digest, 16)
+    libc.free(digest)
+    libc.free(buf)
+    return str.Concat("md5", hexStr)
+}
+
+// ---------------------------------------------------------------------------
+// SCRAM-SHA-256 (RFC 5802 / RFC 7677)
+// ---------------------------------------------------------------------------
+
+// ScramState carries the SCRAM conversation state across the three
+// message exchanges.
+struct ScramState {
+    stage: int  // conversation progress marker
+    clientFirstBare: string  // the client-first-message-bare (for authMessage)
+    serverFirst: string  // the server-first-message (for authMessage)
+    nonce: string  // the combined client+server nonce
+    password: string  // the password (needed across steps)
+}
+
+// saslHasScram scans the NUL-separated mechanism list in an
+// AuthenticationSASL body for SCRAM-SHA-256.
+fn saslHasScram(body: string, off: int, len: int) -> bool {
+    i := off
+    for i < len {
+        // Compare one NUL-terminated mechanism name byte by byte.
+        mech := "SCRAM-SHA-256"
+        mlen := 13
+        isMatch := true
+        j := 0
+        for j < mlen {
+            if i + j >= len || Skink_mem_byte(body, int64(i + j)) != mech[j] {
+                isMatch = false
+                break
+            }
+            j = j + 1
+        }
+        if isMatch && i + mlen < len && Skink_mem_byte(body, int64(i + mlen)) == 0 {
+            return true
+        }
+        // Skip to the next NUL.
+        for i < len && Skink_mem_byte(body, int64(i)) != 0 {
+            i = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// scramStart sends the SASLInitialResponse carrying the
+// client-first-message: "n,," + "n=,r=<nonce>". The user field is empty
+// because PostgreSQL takes the user name from the startup message.
+fn scramStart(nc: *net.Connection, s: *ScramState, password: string) -> errors.Error {
+    raw := crypto.RandomBytes(18)
+    nonce := base64.Encode(raw, 18)
+    libc.free(raw)
+    s.clientFirstBare = str.Concat("n=,r=", nonce)
+    s.password = password
+    clientFirst := str.Concat("n,,", s.clientFirstBare)
+    cfLen := str.Len(clientFirst)
+    // Payload: mechanism cstring + int32 length + client-first bytes.
+    w := bwNew(cfLen + 32)
+    bwCStr(&w, "SCRAM-SHA-256")
+    bw32(&w, cfLen)
+    bwStr(&w, clientFirst)
+    ok := sendFrame(nc, 112, w.buf, w.pos) // 'p'
+    libc.free(w.buf)
+    if !ok {
+        return errors.New("pg: SCRAM initial write failed")
+    }
+    s.stage = 1
+    return errors.New("")
+}
+
+// scramContinue processes the server-first-message
+// ("r=<nonce>,s=<b64salt>,i=<iterations>"), computes the client proof,
+// and sends the client-final-message.
+fn scramContinue(nc: *net.Connection, s: *ScramState, serverFirst: string) -> errors.Error {
+    s.serverFirst = serverFirst
+    nonce := scramAttr(serverFirst, "r")
+    saltB64 := scramAttr(serverFirst, "s")
+    iterStr := scramAttr(serverFirst, "i")
+    if str.Len(nonce) == 0 || str.Len(saltB64) == 0 || str.Len(iterStr) == 0 {
+        return errors.New("pg: malformed SCRAM server-first-message")
+    }
+    // The server nonce must extend the client nonce (reflection check).
+    clientNonce := str.Substr(s.clientFirstBare, 5, str.Len(s.clientFirstBare) - 5)
+    if !str.StartsWith(nonce, clientNonce) {
+        return errors.New("pg: SCRAM server nonce does not extend client nonce")
+    }
+    s.nonce = nonce
+    iterations, iok := strconv.ParseInt(iterStr)
+    if !iok || iterations <= 0 {
+        return errors.New("pg: malformed SCRAM iteration count")
+    }
+
+    salt, derr := base64.Decode(saltB64)
+    if derr.message != "" {
+        return errors.New("pg: malformed SCRAM salt")
+    }
+    // base64.Decode does not report the output length; derive it from the
+    // input length and padding.
+    saltLen := b64DecodedLen(saltB64)
+
+    // SaltedPassword := Hi(password, salt, iterations) — PBKDF2-HMAC-SHA256
+    // reduced to a single 32-byte block.
+    pwLen := str.Len(s.password)
+    blk := libc.calloc(saltLen + 5, 1)
+    libc.memcpy(blk, salt, int64(saltLen))
+    // INT(1) big-endian block counter per PBKDF2.
+    Skink_mem_write_byte(blk, int64(saltLen), 0)
+    Skink_mem_write_byte(blk, int64(saltLen + 1), 0)
+    Skink_mem_write_byte(blk, int64(saltLen + 2), 0)
+    Skink_mem_write_byte(blk, int64(saltLen + 3), 1)
+    u := crypto.HmacSha256Bytes(s.password, pwLen, blk, saltLen + 4)
+    libc.free(blk)
+    libc.free(salt)
+    salted := libc.calloc(33, 1)
+    libc.memcpy(salted, u, int64(32))
+    it := 1
+    for it < iterations {
+        uNext := crypto.HmacSha256Bytes(s.password, pwLen, u, 32)
+        libc.free(u)
+        u = uNext
+        xi := 0
+        for xi < 32 {
+            cur := Skink_mem_byte(salted, int64(xi)) ^ Skink_mem_byte(u, int64(xi))
+            Skink_mem_write_byte(salted, int64(xi), cur)
+            xi = xi + 1
+        }
+        it = it + 1
+    }
+    libc.free(u)
+
+    // ClientKey = HMAC(salted, "Client Key"); StoredKey = SHA256(ClientKey).
+    clientKey := crypto.HmacSha256Bytes(salted, 32, "Client Key", 10)
+    storedKey := crypto.Sha256Bytes(clientKey, 32)
+
+    // AuthMessage = client-first-bare + "," + server-first + "," +
+    // client-final-without-proof.
+    finalWithoutProof := str.Concat("c=biws,r=", nonce)
+    authMsg := str.Concat(s.clientFirstBare, str.Concat(",", str.Concat(serverFirst, str.Concat(",", finalWithoutProof))))
+    clientSig := crypto.HmacSha256Bytes(storedKey, 32, authMsg, str.Len(authMsg))
+
+    // ClientProof = ClientKey XOR ClientSignature.
+    proof := libc.calloc(33, 1)
+    pi := 0
+    for pi < 32 {
+        Skink_mem_write_byte(proof, int64(pi), Skink_mem_byte(clientKey, int64(pi)) ^ Skink_mem_byte(clientSig, int64(pi)))
+        pi = pi + 1
+    }
+    proofB64 := base64.Encode(proof, 32)
+    clientFinal := str.Concat(finalWithoutProof, str.Concat(",p=", proofB64))
+
+    // Stash what scramFinish needs: salted password to derive ServerKey.
+    // (Recomputed there from `salted`, kept alive by copying into the
+    // state through the proof buffer trick is fragile — instead verify
+    // using the ServerSignature derived here.)
+    serverKey := crypto.HmacSha256Bytes(salted, 32, "Server Key", 10)
+    serverSig := crypto.HmacSha256Bytes(serverKey, 32, authMsg, str.Len(authMsg))
+    serverSigB64 := base64.Encode(serverSig, 32)
+    s.stage = 2
+    // Reuse clientFirstBare slot no longer needed to carry the expected
+    // server signature for verification in scramFinish.
+    s.clientFirstBare = serverSigB64
+
+    libc.free(salted)
+    libc.free(clientKey)
+    libc.free(storedKey)
+    libc.free(clientSig)
+    libc.free(serverKey)
+    libc.free(serverSig)
+    libc.free(proof)
+
+    cfLen := str.Len(clientFinal)
+    w := bwNew(cfLen + 8)
+    bwStr(&w, clientFinal)
+    ok := sendFrame(nc, 112, w.buf, w.pos) // 'p' — SASLResponse
+    libc.free(w.buf)
+    if !ok {
+        return errors.New("pg: SCRAM final write failed")
+    }
+    return errors.New("")
+}
+
+// scramFinish verifies the server-final-message's ServerSignature when
+// present. A mismatch means the server does not know the password —
+// a possible impersonation — so it is a hard error.
+fn scramFinish(s: *ScramState, serverFinal: string) -> errors.Error {
+    verifier := scramAttr(serverFinal, "v")
+    if str.Len(verifier) == 0 {
+        // Some proxies omit the verifier; accept but note the stage.
+        s.stage = 3
+        return errors.New("")
+    }
+    if !str.Equal(verifier, s.clientFirstBare) {
+        return errors.New("pg: SCRAM server signature mismatch")
+    }
+    s.stage = 3
+    return errors.New("")
+}
+
+// scramAttr extracts the value of attribute key (a single letter plus
+// '=') from a comma-separated SCRAM message.
+fn scramAttr(msg: string, key: string) -> string {
+    parts := str.Split(msg, ",")
+    for i := 0; i < len(parts); i = i + 1 {
+        p := parts[i]
+        if str.Len(p) > 2 && p[0] == key[0] && p[1] == 61 { // 'k='
+            return str.Substr(p, 2, str.Len(p) - 2)
+        }
+    }
+    return ""
+}
+
+// b64DecodedLen computes the decoded byte count of a padded base64 string.
+fn b64DecodedLen(s: string) -> int {
+    n := str.Len(s)
+    if n == 0 {
+        return 0
+    }
+    out := (n / 4) * 3
+    if s[n - 1] == 61 {
+        out = out - 1
+    }
+    if n >= 2 && s[n - 2] == 61 {
+        out = out - 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// ErrorResponse / NoticeResponse parsing
+// ---------------------------------------------------------------------------
+
+// parseErrorMessage extracts severity, code, and message fields from an
+// ErrorResponse body and formats them as "pg: SEVERITY message (code C)".
+fn parseErrorMessage(body: string, len: int) -> string {
+    severity := ""
+    code := ""
+    message := ""
+    i := 0
+    for i < len {
+        fieldType := Skink_mem_byte(body, int64(i))
+        if fieldType == 0 {
+            break
+        }
+        // Field value is a NUL-terminated string starting at i+1.
+        start := i + 1
+        end := start
+        for end < len && Skink_mem_byte(body, int64(end)) != 0 {
+            end = end + 1
+        }
+        val := copyBytes(body, start, end - start)
+        if fieldType == 83 { // 'S'
+            severity = val
+        } else if fieldType == 67 { // 'C'
+            code = val
+        } else if fieldType == 77 { // 'M'
+            message = val
+        }
+        i = end + 1
+    }
+    if str.Len(message) == 0 {
+        return "pg: server error"
+    }
+    if str.Len(code) > 0 {
+        return str.Concat("pg: ", str.Concat(severity, str.Concat(" ", str.Concat(message, str.Concat(" (SQLSTATE ", str.Concat(code, ")"))))))
+    }
+    return str.Concat("pg: ", str.Concat(severity, str.Concat(" ", message)))
+}
+
+// ---------------------------------------------------------------------------
+// Simple query protocol
+// ---------------------------------------------------------------------------
+
+// simpleQuery sends a 'Q' message and collects results until ReadyForQuery.
+fn simpleQuery(c: *Conn, sql: string) -> (Result, errors.Error) {
+    var empty Result
+    empty.ncols = 0
+    empty.nrows = 0
+    if !c.connected {
+        return empty, errors.New("pg: not connected")
+    }
+    n := str.Len(sql)
+    w := bwNew(n + 8)
+    bwCStr(&w, sql)
+    ok := sendFrame(&c.nc, 81, w.buf, w.pos) // 'Q'
+    libc.free(w.buf)
+    if !ok {
+        c.lastErr = "pg: query write failed"
+        return empty, errors.New(c.lastErr)
+    }
+    return collectResults(c, empty)
+}
+
+// collectResults reads backend messages until ReadyForQuery, filling res
+// with row descriptions and data rows. Shared by the simple and extended
+// protocols — both terminate in ReadyForQuery and carry the same 'T'/'D'/
+// 'C'/'E' message family.
+fn collectResults(c: *Conn, res: Result) -> (Result, errors.Error) {
+    errMsg := ""
+    for {
+        msg, mok := readMsg(&c.nc)
+        if !mok {
+            c.lastErr = "pg: connection lost during query"
+            return res, errors.New(c.lastErr)
+        }
+        t := msg.mtype
+        if t == 84 { // 'T' — RowDescription
+            parseRowDescription(&res, msg.body, msg.len)
+            libc.free(msg.body)
+        } else if t == 68 { // 'D' — DataRow
+            parseDataRow(&res, msg.body, msg.len)
+            libc.free(msg.body)
+        } else if t == 67 { // 'C' — CommandComplete
+            res.tag = copyBytes(msg.body, 0, cstrlen(msg.body, msg.len))
+            res.affected = tagAffected(res.tag)
+            libc.free(msg.body)
+        } else if t == 69 { // 'E' — ErrorResponse
+            errMsg = parseErrorMessage(msg.body, msg.len)
+            libc.free(msg.body)
+        } else if t == 90 { // 'Z' — ReadyForQuery: end of the exchange
+            if msg.len >= 1 {
+                c.txStatus = Skink_mem_byte(msg.body, int64(0))
+            }
+            libc.free(msg.body)
+            if str.Len(errMsg) > 0 {
+                c.lastErr = errMsg
+                return res, errors.New(errMsg)
+            }
+            return res, errors.New("")
+        } else if t == 78 { // 'N' — NoticeResponse: ignore
+            libc.free(msg.body)
+        } else if t == 110 { // 'n' — NoData (extended Describe of non-row statement)
+            libc.free(msg.body)
+        } else if t == 49 || t == 50 || t == 51 || t == 115 {
+            // '1' ParseComplete, '2' BindComplete, '3' CloseComplete,
+            // 's' PortalSuspended — progress markers, nothing to collect.
+            libc.free(msg.body)
+        } else if t == 73 { // 'I' — EmptyQueryResponse
+            libc.free(msg.body)
+        } else {
+            // Unknown message type: skip it for forward compatibility
+            // rather than crashing or desynchronizing — the length prefix
+            // has already been consumed by readMsg, so framing stays
+            // intact.
+            libc.free(msg.body)
+        }
+    }
+    return res, errors.New("pg: unreachable")
+}
+
+// parseRowDescription decodes a RowDescription body into the result's
+// column metadata. Body layout: int16 count, then per field a NUL-
+// terminated name, int32 table oid, int16 attnum, int32 type oid,
+// int16 typlen, int32 typmod, int16 format.
+fn parseRowDescription(res: *Result, body: string, len: int) {
+    if len < 2 {
+        return
+    }
+    count := rd16(body, 0)
+    // A fresh description replaces column metadata; in a multi-statement
+    // simple query only the last result set's columns are meaningful.
+    var cols []string
+    var types []int
+    off := 2
+    i := 0
+    for i < count {
+        if off >= len {
+            break
+        }
+        end := off
+        for end < len && Skink_mem_byte(body, int64(end)) != 0 {
+            end = end + 1
+        }
+        cols = append(cols, copyBytes(body, off, end - off))
+        // Skip past the NUL + oid/attnum/typlen/typmod/format fixed part.
+        typeOff := end + 1 + 4 + 2
+        if typeOff + 4 <= len {
+            types = append(types, rd32(body, typeOff))
+        } else {
+            types = append(types, 0)
+        }
+        off = end + 1 + 4 + 2 + 4 + 2 + 4 + 2
+        i = i + 1
+    }
+    res.columns = cols
+    res.colTypes = types
+    res.ncols = len(cols)
+}
+
+// parseDataRow decodes one DataRow body and appends its values to the
+// result. NULL columns (length -1) are tracked in the nulls array with
+// an empty-string placeholder value.
+fn parseDataRow(res: *Result, body: string, len: int) {
+    if len < 2 {
+        return
+    }
+    count := rd16(body, 0)
+    off := 2
+    i := 0
+    for i < count {
+        if off + 4 > len {
+            // Truncated row — stop decoding rather than reading garbage.
+            return
+        }
+        if isMinusOneLen(body, off) {
+            res.values = append(res.values, "")
+            res.nulls = append(res.nulls, true)
+            off = off + 4
+        } else {
+            vlen := rd32(body, off)
+            off = off + 4
+            if vlen < 0 || off + vlen > len {
+                return
+            }
+            res.values = append(res.values, copyBytes(body, off, vlen))
+            res.nulls = append(res.nulls, false)
+            off = off + vlen
+        }
+        i = i + 1
+    }
+    res.nrows = res.nrows + 1
+}
+
+// cstrlen measures a NUL-terminated string inside a binary buffer,
+// capped at len.
+fn cstrlen(buf: string, len: int) -> int {
+    i := 0
+    for i < len {
+        if Skink_mem_byte(buf, int64(i)) == 0 {
+            return i
+        }
+        i = i + 1
+    }
+    return len
+}
+
+// tagAffected extracts the row count from a CommandComplete tag — the
+// trailing integer in e.g. "SELECT 2", "UPDATE 5", "INSERT 0 1".
+fn tagAffected(tag: string) -> int64 {
+    parts := str.Split(tag, " ")
+    if len(parts) == 0 {
+        return int64(0)
+    }
+    last := parts[len(parts) - 1]
+    v, ok := strconv.ParseInt64(last)
+    if !ok {
+        return int64(0)
+    }
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Extended query protocol
+// ---------------------------------------------------------------------------
+
+// extendedQuery runs the Parse/Bind/Describe/Execute/Sync flow with
+// text-format parameters bound to the query's $1..$n placeholders.
+// All five messages are written in one pipelined burst, then results are
+// collected until ReadyForQuery.
+fn extendedQuery(c: *Conn, sql: string, params: []string, nulls: []bool) -> (Result, errors.Error) {
+    var empty Result
+    if !c.connected {
+        return empty, errors.New("pg: not connected")
+    }
+    sqlLen := str.Len(sql)
+    // Compute the total payload size exactly: Parse + Bind + Describe +
+    // Execute + Sync.
+    cap := sqlLen * 2 + 256
+    for i := 0; i < len(params); i = i + 1 {
+        cap = cap + str.Len(params[i]) + 16
+    }
+    w := bwNew(cap)
+
+    // Parse (unnamed statement): cstring "" + cstring query + int16 0.
+    bwByte(&w, 0)
+    bwCStr(&w, sql)
+    bw16(&w, 0)
+    if !flushFrame(c, &w, 80) { // 'P'
+        return empty, errors.New("pg: parse write failed")
+    }
+
+    // Bind (unnamed portal to unnamed statement): cstring + cstring +
+    // int16 0 param formats (all text) + int16 nparams + values +
+    // int16 0 result formats (all text).
+    bwByte(&w, 0)
+    bwByte(&w, 0)
+    bw16(&w, 0)
+    bw16(&w, len(params))
+    for i := 0; i < len(params); i = i + 1 {
+        isNull := false
+        if i < len(nulls) {
+            isNull = nulls[i]
+        }
+        if isNull {
+            bw32(&w, -1)
+        } else {
+            plen := str.Len(params[i])
+            bw32(&w, plen)
+            bwStr(&w, params[i])
+        }
+    }
+    bw16(&w, 0)
+    if !flushFrame(c, &w, 66) { // 'B'
+        return empty, errors.New("pg: bind write failed")
+    }
+
+    // Describe portal: 'P' + cstring "".
+    bwByte(&w, 80) // 'P' — portal variant
+    bwByte(&w, 0)
+    if !flushFrame(c, &w, 68) { // 'D'
+        return empty, errors.New("pg: describe write failed")
+    }
+
+    // Execute: cstring portal "" + int32 0 (no row limit).
+    bwByte(&w, 0)
+    bw32(&w, 0)
+    if !flushFrame(c, &w, 69) { // 'E'
+        return empty, errors.New("pg: execute write failed")
+    }
+
+    // Sync: empty body.
+    if !flushFrame(c, &w, 83) { // 'S'
+        return empty, errors.New("pg: sync write failed")
+    }
+
+    libc.free(w.buf)
+    return collectResults(c, empty)
+}
+
+// flushFrame wraps the payload accumulated so far in w into one framed
+// message and resets the writer cursor for the next message. The same
+// backing buffer is reused across the pipelined batch.
+fn flushFrame(c: *Conn, w: *bufWriter, mtype: int) -> bool {
+    ok := sendFrame(&c.nc, mtype, w.buf, w.pos)
+    w.pos = 0
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// Migrations
+// ---------------------------------------------------------------------------
+
+// Migration is one numbered schema migration. Versions must be unique;
+// migrations are applied in ascending version order regardless of the
+// order they appear in the slice passed to Migrate.
+pub struct Migration {
+    version: int  // the migration version number
+    name: string  // a short human-readable name
+    sql: string  // the SQL to apply (may contain multiple statements)
+
+    // Version returns the migration version number.
+    pub fn Version(self: Migration) -> int {
+        return self.version
+    }
+
+    // Name returns the migration name.
+    pub fn Name(self: Migration) -> string {
+        return self.name
+    }
+
+    // SQL returns the migration SQL.
+    pub fn SQL(self: Migration) -> string {
+        return self.sql
+    }
+}
+
+// NewMigration builds a Migration value.
+pub fn NewMigration(version: int, name: string, sql: string) -> Migration {
+    return Migration{version: version, name: name, sql: sql}
+}
+
+// Migrate applies pending migrations in ascending version order, each
+// inside its own transaction, recording applied versions in a
+// schema_migrations table (created when missing). Already-applied
+// versions are skipped, so Migrate is safe to run on every startup.
+// On the first failure the failed migration's transaction is rolled back
+// and the error returned; earlier migrations stay applied.
+pub fn Migrate(c: *Conn, migrations: []Migration) -> errors.Error {
+    _, err := c.Exec("CREATE TABLE IF NOT EXISTS schema_migrations (version integer primary key, name text not null)")
+    if err.message != "" {
+        return err
+    }
+    // Read the applied version set.
+    res, qerr := c.Query("SELECT version FROM schema_migrations")
+    if qerr.message != "" {
+        return qerr
+    }
+    var applied []int
+    for i := 0; i < res.RowCount(); i = i + 1 {
+        applied = append(applied, res.ValueInt(i, 0))
+    }
+    // Sort a copy of the migrations by version (insertion sort — the
+    // list is small by nature).
+    var sorted []Migration
+    for i := 0; i < len(migrations); i = i + 1 {
+        sorted = append(sorted, migrations[i])
+    }
+    for i := 1; i < len(sorted); i = i + 1 {
+        j := i
+        for j > 0 && sorted[j - 1].version > sorted[j].version {
+            tmp := sorted[j - 1]
+            sorted[j - 1] = sorted[j]
+            sorted[j] = tmp
+            j = j - 1
+        }
+    }
+    // Apply pending migrations.
+    for i := 0; i < len(sorted); i = i + 1 {
+        m := sorted[i]
+        if intSliceContains(applied, m.version) {
+            continue
+        }
+        berr := c.Begin()
+        if berr.message != "" {
+            return berr
+        }
+        _, xerr := c.Exec(m.sql)
+        if xerr.message != "" {
+            c.Rollback()
+            return xerr
+        }
+        var params []string
+        params = append(params, strconv.Itoa(m.version))
+        params = append(params, m.name)
+        _, ierr := c.QueryParams("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)", params)
+        if ierr.message != "" {
+            c.Rollback()
+            return ierr
+        }
+        cerr := c.Commit()
+        if cerr.message != "" {
+            return cerr
+        }
+    }
+    return errors.New("")
+}
+
+// intSliceContains reports whether v is present in xs.
+fn intSliceContains(xs: []int, v: int) -> bool {
+    for i := 0; i < len(xs); i = i + 1 {
+        if xs[i] == v {
+            return true
+        }
+    }
+    return false
+}

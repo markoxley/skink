@@ -1,0 +1,358 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR and ECMAScript/JavaScript via skinkjs.
+//
+// File:    std/js_test.skink
+// Purpose: Unit tests for std/js — the universal JavaScript interop module.
+//
+//          IMPORTANT — what is and is not testable here: std/js is a
+//          JavaScript-runtime interop surface. Its real behavior only exists
+//          inside programs transpiled with skinkjs, where js.Value wraps live
+//          JavaScript objects and every method delegates to the JS engine.
+//          The native (LLVM) bodies are deliberate inert stubs so programs
+//          importing std/js still compile, link, and run outside a JS engine.
+//          These tests therefore cover everything that IS meaningful natively:
+//            1. The entire public API surface compiles, links, and executes
+//               natively without crashing — every constructor, method, and
+//               callback signature.
+//            2. The documented stub return values are stable (e.g.
+//               TypeOf() = "undefined", StringifyJSON() = "{}", IsNull()
+//               and IsUndefined() are true, conversion getters yield zero
+//               values).
+//            3. The genuine native logic in the module: the handle-carrying
+//               constructors (Null/Undefined wrap handle 0; the object
+//               constructors wrap non-null handles), js.FromInt/FromFloat
+//               numeric handle conversion, and js.Value.Get handle
+//               propagation — verified white-box via the handle field, the
+//               same approach xml_test uses for xml.Node internals.
+//            4. Robustness: empty strings, unicode, very long strings,
+//               negative/huge indexes, and repeated invocations must never
+//               crash or hang.
+//          JS-engine-only behavior (real property access, method dispatch,
+//          prototype semantics, JSON round-trips, event listeners) cannot be
+//          tested natively and is documented per-test where relevant.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module js_test
+
+import "std/js"
+import "std/str"
+import "testing"
+
+// --- Constructors: handle semantics (real native logic, white-box) ---
+
+// TestNullUndefinedZeroHandle guards the native constructor contract:
+// js.Null and js.Undefined both wrap the zero handle (the canonical falsy
+// JS sentinel values in the native representation).
+pub fn TestNullUndefinedZeroHandle() {
+    n := js.Null()
+    u := js.Undefined()
+    testing.AssertEqualInt(0, int(n.handle), "Null should wrap handle 0")
+    testing.AssertEqualInt(0, int(u.handle), "Undefined should wrap handle 0")
+}
+
+// TestObjectConstructorsNonZeroHandle guards the native constructor
+// contract: every object-producing constructor wraps a non-null handle so
+// the value is distinguishable from null/undefined.
+pub fn TestObjectConstructorsNonZeroHandle() {
+    testing.AssertTrue(js.Global().handle != 0, "Global should wrap non-null handle")
+    testing.AssertTrue(js.Window().handle != 0, "Window should wrap non-null handle")
+    testing.AssertTrue(js.Document().handle != 0, "Document should wrap non-null handle")
+    testing.AssertTrue(js.NewObject().handle != 0, "NewObject should wrap non-null handle")
+    testing.AssertTrue(js.NewArray().handle != 0, "NewArray should wrap non-null handle")
+    testing.AssertTrue(js.FromString("x").handle != 0, "FromString should wrap non-null handle")
+    testing.AssertTrue(js.FromBool(true).handle != 0, "FromBool(true) should wrap non-null handle")
+    testing.AssertTrue(js.FromBool(false).handle != 0, "FromBool(false) should wrap non-null handle")
+}
+
+// TestFromIntHandleConversion guards the real native logic of js.FromInt:
+// the integer is converted into the value handle, preserving sign and
+// magnitude — including zero, negatives, and large values.
+pub fn TestFromIntHandleConversion() {
+    testing.AssertEqualInt(0, int(js.FromInt(0).handle), "FromInt(0) should carry 0")
+    testing.AssertEqualInt(1, int(js.FromInt(1).handle), "FromInt(1) should carry 1")
+    testing.AssertEqualInt(-5, int(js.FromInt(-5).handle), "FromInt(-5) should carry -5")
+    testing.AssertEqualInt(1000000, int(js.FromInt(1000000).handle), "FromInt(1e6) should carry magnitude")
+}
+
+// TestFromFloatHandleConversion guards the real native logic of
+// js.FromFloat: the float is truncated toward zero into the integer handle
+// (int64 conversion), documented native behavior for the stub runtime.
+pub fn TestFromFloatHandleConversion() {
+    testing.AssertEqualInt(3, int(js.FromFloat(3.7).handle), "FromFloat(3.7) should truncate to 3")
+    testing.AssertEqualInt(0, int(js.FromFloat(0.0).handle), "FromFloat(0.0) should carry 0")
+    testing.AssertEqualInt(-3, int(js.FromFloat(-3.7).handle), "FromFloat(-3.7) should truncate toward zero")
+    testing.AssertEqualInt(42, int(js.FromFloat(42.0).handle), "FromFloat(42.0) should carry 42")
+}
+
+// --- Value.Get handle propagation (real native logic, white-box) ---
+
+// TestValueGetHandlePropagation guards the one piece of native logic in
+// js.Value method stubs: Get propagates the receiver's handle into the
+// returned value rather than inventing a new one.
+pub fn TestValueGetHandlePropagation() {
+    parent := js.FromInt(77)
+    child := parent.Get("anything")
+    testing.AssertEqualInt(77, int(child.handle), "Get should propagate the receiver handle")
+    zero := js.Null()
+    zeroChild := zero.Get("x")
+    testing.AssertEqualInt(0, int(zeroChild.handle), "Get on null-handle value should propagate 0")
+    empty := parent.Get("")
+    testing.AssertEqualInt(77, int(empty.handle), "Get with empty prop should still propagate handle")
+    unicode := parent.Get("héllo ☃")
+    testing.AssertEqualInt(77, int(unicode.handle), "Get with unicode prop should not crash")
+}
+
+// --- Invocation stubs: zero-handle results ---
+
+// TestInvocationStubsReturnZeroHandle documents the native stub contract of
+// every invocation-shaped method: Index, Call0-Call3, Call, and Invoke all
+// yield zero-handle (null-equivalent) values natively.
+pub fn TestInvocationStubsReturnZeroHandle() {
+    obj := js.NewObject()
+    arg := js.FromInt(1)
+    testing.AssertEqualInt(0, int(obj.Index(0).handle), "Index stub should return zero handle")
+    testing.AssertEqualInt(0, int(obj.Index(-1).handle), "Index(-1) should not crash and return zero handle")
+    testing.AssertEqualInt(0, int(obj.Index(999999999).handle), "Index(huge) should not crash")
+    testing.AssertEqualInt(0, int(obj.Call0("m").handle), "Call0 stub should return zero handle")
+    testing.AssertEqualInt(0, int(obj.Call1("m", arg).handle), "Call1 stub should return zero handle")
+    testing.AssertEqualInt(0, int(obj.Call2("m", arg, arg).handle), "Call2 stub should return zero handle")
+    testing.AssertEqualInt(0, int(obj.Call3("m", arg, arg, arg).handle), "Call3 stub should return zero handle")
+    var args []js.Value
+    testing.AssertEqualInt(0, int(obj.Call("m", args).handle), "Call with empty slice should return zero handle")
+    testing.AssertEqualInt(0, int(obj.Invoke(args).handle), "Invoke with empty slice should return zero handle")
+}
+
+// TestCallSliceArguments exercises the slice-based Call/Invoke with
+// populated argument slices of varying sizes.
+pub fn TestCallSliceArguments() {
+    obj := js.NewObject()
+    var one []js.Value
+    one = append(one, js.FromInt(1))
+    var many []js.Value
+    for i := 0; i < 50; i = i + 1 {
+        many = append(many, js.FromInt(i))
+    }
+    testing.AssertEqualInt(0, int(obj.Call("m", one).handle), "Call with one arg should not crash")
+    testing.AssertEqualInt(0, int(obj.Call("m", many).handle), "Call with 50 args should not crash")
+    testing.AssertEqualInt(0, int(obj.Invoke(one).handle), "Invoke with one arg should not crash")
+    testing.AssertEqualInt(0, int(obj.Invoke(many).handle), "Invoke with 50 args should not crash")
+    testing.AssertEqualInt(0, int(obj.Call("", one).handle), "Call with empty method name should not crash")
+    testing.AssertEqualInt(0, int(obj.Call("héllo☃", one).handle), "Call with unicode method should not crash")
+}
+
+// --- Property mutators: no-crash coverage ---
+
+// TestPropertyMutatorsNoCrash exercises every property-mutating method at
+// least once, verifying the native stubs are safe no-ops.
+pub fn TestPropertyMutatorsNoCrash() {
+    obj := js.NewObject()
+    obj.Set("a", js.FromInt(1))
+    obj.SetString("s", "text")
+    obj.SetInt("i", 42)
+    obj.SetInt("neg", -42)
+    obj.SetFloat("f", 3.14)
+    obj.SetFloat("nf", -2.5)
+    obj.SetBool("b", true)
+    obj.SetBool("b2", false)
+    obj.Delete("a")
+    arr := js.NewArray()
+    arr.SetIndex(0, js.FromInt(10))
+    arr.SetIndex(-1, js.FromInt(1))
+    arr.SetIndex(1000000, js.FromInt(1))
+    arr.Push(js.FromInt(1))
+    arr.Push(js.FromString("s"))
+    arr.Push(js.Null())
+    arr.Push(js.Undefined())
+    testing.AssertTrue(true, "all property mutators completed without crashing")
+}
+
+// TestPropertyMutatorsBoundaryInputs feeds hostile inputs — empty and
+// unicode property names, very long strings — into the mutators. None may
+// crash or hang.
+pub fn TestPropertyMutatorsBoundaryInputs() {
+    obj := js.NewObject()
+    long := str.Repeat("p", 10000)
+    obj.Set("", js.Null())
+    obj.Set(long, obj)
+    obj.SetString("", "")
+    obj.SetString(long, long)
+    obj.SetString("key", "héllo ☃ 𝄞 — \"quoted\" 'and' <tags>")
+    obj.SetInt("", 0)
+    obj.SetFloat("", 0.0)
+    obj.SetBool("", false)
+    obj.Delete("")
+    obj.Delete(long)
+    testing.AssertTrue(true, "boundary-input mutators completed without crashing")
+}
+
+// --- Predicate/conversion stubs (documented inert values) ---
+
+// TestPredicateStubs documents the native stub contract of the js.Value
+// predicates: Has is false, IsNull and IsUndefined are unconditionally true,
+// IsTruthy is false. These are deliberately conservative placeholders — the
+// real answers depend on the JS engine and are browser/transpiler-only.
+pub fn TestPredicateStubs() {
+    obj := js.NewObject()
+    testing.AssertFalse(obj.Has("x"), "Has stub should be false")
+    testing.AssertFalse(obj.Has(""), "Has with empty prop should be false")
+    testing.AssertTrue(obj.IsNull(), "IsNull stub should be true")
+    testing.AssertTrue(js.Null().IsNull(), "IsNull on Null should be true")
+    testing.AssertTrue(obj.IsUndefined(), "IsUndefined stub should be true")
+    testing.AssertTrue(js.Undefined().IsUndefined(), "IsUndefined on Undefined should be true")
+    testing.AssertFalse(obj.IsTruthy(), "IsTruthy stub should be false")
+    testing.AssertEqualInt(0, obj.Length(), "Length stub should be 0")
+    testing.AssertEqualInt(0, js.NewArray().Length(), "array Length stub should be 0")
+}
+
+// TestConversionStubs documents the native stub contract of the js.Value
+// conversion getters: TypeOf is "undefined", String is empty, Int/Float are
+// zero, Bool is false.
+pub fn TestConversionStubs() {
+    obj := js.NewObject()
+    testing.AssertEqualString("undefined", obj.TypeOf(), "TypeOf stub should be 'undefined'")
+    testing.AssertEqualString("undefined", js.Null().TypeOf(), "TypeOf on Null should be 'undefined'")
+    testing.AssertEqualString("", obj.String(), "String stub should be empty")
+    testing.AssertEqualInt(0, obj.Int(), "Int stub should be 0")
+    testing.AssertEqualFloat(0.0, obj.Float(), "Float stub should be 0.0")
+    testing.AssertFalse(obj.Bool(), "Bool stub should be false")
+}
+
+// --- Constructor functions with arguments ---
+
+// TestNewConstructorStub documents the native stub of js.New: constructor
+// name and arguments are accepted in any shape and the result is a non-null
+// value; no real instantiation happens natively.
+pub fn TestNewConstructorStub() {
+    var noArgs []js.Value
+    v := js.New("Object", noArgs)
+    testing.AssertTrue(v.handle != 0, "New stub should return non-null handle")
+    var args []js.Value
+    args = append(args, js.FromInt(1))
+    args = append(args, js.FromString("x"))
+    v2 := js.New("Array", args)
+    testing.AssertTrue(v2.handle != 0, "New with args should return non-null handle")
+    v3 := js.New("", noArgs)
+    testing.AssertTrue(v3.handle != 0, "New with empty ctor name should not crash")
+    v4 := js.New("héllo☃", args)
+    testing.AssertTrue(v4.handle != 0, "New with unicode ctor name should not crash")
+}
+
+// TestEvalStub documents the native stub of js.Eval: any source string is
+// accepted without evaluation and a non-null placeholder is returned.
+pub fn TestEvalStub() {
+    testing.AssertTrue(js.Eval("1 + 1").handle != 0, "Eval should return non-null handle")
+    testing.AssertTrue(js.Eval("").handle != 0, "Eval with empty source should not crash")
+    testing.AssertTrue(js.Eval("this is not valid javascript ((((").handle != 0, "Eval with malformed source should not crash natively")
+    testing.AssertTrue(js.Eval(str.Repeat("x", 10000)).handle != 0, "Eval with 10k-char source should not crash")
+}
+
+// TestParseJSONStub documents the native stub of js.ParseJSON: any input —
+// valid, malformed, empty — is accepted without parsing natively (real JSON
+// parsing is JS-engine-only) and yields a non-null placeholder.
+pub fn TestParseJSONStub() {
+    testing.AssertTrue(js.ParseJSON("{}").handle != 0, "ParseJSON object literal should not crash")
+    testing.AssertTrue(js.ParseJSON("[1, 2, 3]").handle != 0, "ParseJSON array literal should not crash")
+    testing.AssertTrue(js.ParseJSON("").handle != 0, "ParseJSON empty input should not crash natively")
+    testing.AssertTrue(js.ParseJSON("{not valid json").handle != 0, "ParseJSON malformed input should not crash natively")
+    testing.AssertTrue(js.ParseJSON("{\"key\": \"héllo ☃\"}").handle != 0, "ParseJSON unicode input should not crash")
+    testing.AssertTrue(js.ParseJSON(str.Repeat("[", 5000)).handle != 0, "ParseJSON deeply-nested malformed input should not crash or hang")
+}
+
+// TestStringifyJSONStub documents the native stub of js.StringifyJSON: it
+// always returns the empty-object literal "{}" regardless of input.
+pub fn TestStringifyJSONStub() {
+    testing.AssertEqualString("{}", js.StringifyJSON(js.NewObject()), "StringifyJSON stub should return {}")
+    testing.AssertEqualString("{}", js.StringifyJSON(js.NewArray()), "StringifyJSON array stub should return {}")
+    testing.AssertEqualString("{}", js.StringifyJSON(js.Null()), "StringifyJSON null stub should return {}")
+    testing.AssertEqualString("{}", js.StringifyJSON(js.Undefined()), "StringifyJSON undefined stub should return {}")
+    testing.AssertEqualString("{}", js.StringifyJSON(js.FromInt(42)), "StringifyJSON int stub should return {}")
+}
+
+// --- Console logging ---
+
+// TestConsoleStubsNoCrash exercises Log/Warn/Error with empty, unicode,
+// long, and control-character-bearing messages; all are safe no-ops
+// natively (real console output is JS-engine-only).
+pub fn TestConsoleStubsNoCrash() {
+    js.Log("")
+    js.Log("hello")
+    js.Log("héllo ☃ 𝄞")
+    js.Log(str.Repeat("m", 10000))
+    js.Log("line1\nline2\ttab")
+    js.Warn("")
+    js.Warn("warning")
+    js.Error("")
+    js.Error("error")
+    testing.AssertTrue(true, "console stubs completed without crashing")
+}
+
+// --- Event listener registration ---
+
+// TestOnListenerRegistration verifies Value.On accepts a correctly-typed
+// handler and never invokes it natively (event dispatch is JS-engine-only).
+pub fn TestOnListenerRegistration() {
+    obj := js.NewObject()
+    fired := false
+    obj.On("click", fn(v: js.Value) {
+        fired = true
+    })
+    obj.On("", fn(v: js.Value) {
+        fired = true
+    })
+    obj.On("héllo☃", fn(v: js.Value) {
+        fired = true
+    })
+    testing.AssertFalse(fired, "native On stub must not invoke handlers")
+}
+
+// --- Structural composition ---
+
+// TestValueCompositionNesting exercises deep composition: values built from
+// values passed through mutators and invocations in arbitrary nesting must
+// remain crash-free, mirroring how real interop code chains calls.
+pub fn TestValueCompositionNesting() {
+    root := js.NewObject()
+    child := js.NewObject()
+    grandchild := js.NewArray()
+    grandchild.Push(js.FromInt(1))
+    grandchild.Push(js.FromString("deep"))
+    child.Set("arr", grandchild)
+    root.Set("child", child)
+    // Chain invocations the way transpiled interop code would.
+    result := root.Get("child")
+    deeper := result.Get("arr")
+    _ := deeper.Index(0)
+    _ := deeper.Call0("toString")
+    var args []js.Value
+    args = append(args, root)
+    args = append(args, child)
+    _ := root.Call2("method", child, grandchild)
+    _ = root.Invoke(args)
+    testing.AssertTrue(true, "deeply composed value operations completed without crashing")
+}
+
+// TestRepeatedInvocationRobustness hammers a representative sample of the
+// API in a loop, guarding against hidden native state corruption or
+// accumulation-dependent crashes in the stub plumbing.
+pub fn TestRepeatedInvocationRobustness() {
+    for i := 0; i < 500; i = i + 1 {
+        obj := js.NewObject()
+        obj.SetInt("i", i)
+        obj.Set("self", obj)
+        arr := js.NewArray()
+        arr.Push(js.FromInt(i))
+        _ := arr.Index(0)
+        _ := obj.Get("self")
+        _ := js.StringifyJSON(obj)
+        _ := js.ParseJSON("{}")
+        _ = js.Eval("0")
+    }
+    testing.AssertTrue(true, "500 repeated API iterations completed without crashing")
+}

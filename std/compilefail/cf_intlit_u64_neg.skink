@@ -1,0 +1,8 @@
+// expect: constant overflows uint64
+module main
+// main exercises the rejected construct (expect: constant overflows uint64).
+fn main() -> int {
+    var u uint64 = -1
+    _ = u
+    return 0
+}

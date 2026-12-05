@@ -1,0 +1,14 @@
+// expect: cannot compare
+module main
+// Plain is a fixture type for this compile-fail test (expect: cannot compare).
+struct Plain {
+    x: int
+}
+// main exercises the rejected construct (expect: cannot compare).
+fn main() -> int {
+    p := Plain{x: 1}
+    if p == nil {
+        return 1
+    }
+    return 0
+}
