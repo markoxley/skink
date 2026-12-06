@@ -1342,9 +1342,22 @@ static inline size_t rc_weak_hash(void *target) {
 }
 
 // rc_weak_slot returns a pointer to the weakref's atomic target word.
+// The pointed-to type must be platform-dependent: the POSIX path uses C11
+// stdatomic, whose functions require _Atomic-qualified objects, while the
+// Windows shim forwards to __atomic builtins, which REJECT _Atomic-
+// qualified pointees on strict targets (llvm-mingw clang errors with
+// "address argument to atomic operation must be a pointer to integer,
+// pointer or supported floating point type"). On Windows the builtins
+// themselves carry the atomicity, so the plain pointer type is correct.
+#if defined(_WIN32) || defined(__MINGW32__)
+static inline void **rc_weak_slot(void *weakref) {
+  return (void **)weakref;
+}
+#else
 static inline _Atomic(void *) *rc_weak_slot(void *weakref) {
   return (_Atomic(void *) *)weakref;
 }
+#endif
 
 // rc_weak_zero_target_locked zeroes the payload slot of every weakref
 // targeting `target` and unlinks their nodes.  Must be called with the
