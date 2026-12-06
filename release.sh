@@ -357,8 +357,12 @@ commit_push_repo() {
                 info "[dry-run] git push ${tname} to ${upstream}"
             else
                 info "Pushing ${tname} to ${upstream}..."
-                git -C "$tdir" push \
-                    || fail "git push of ${tname} failed — resolve and re-run release.sh"
+                # Push is provenance, not product: a missing credential must
+                # never abort artifact production. The repos are committed
+                # locally either way — push manually when auth is available.
+                if ! git -C "$tdir" push 2>/dev/null; then
+                    warn "git push of ${tname} failed (auth?) — continuing; push manually afterward"
+                fi
             fi
         fi
     else
