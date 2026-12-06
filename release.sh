@@ -453,6 +453,12 @@ SHIM
     info "OpenSSL-3 link redirect active via clang shim"
 }
 
+# Preserve the unmodified PATH: the shim redirects -lssl/-lcrypto to x86_64
+# OpenSSL-3 libraries, which are incompatible with the aarch64/Windows
+# cross-build linkers that run later. Native builds use the shimmed path;
+# cross phases restore the original.
+PRE_SHIM_PATH="$PATH"
+
 setup_portable_openssl
 
 # ============================================================================
@@ -744,6 +750,13 @@ info "Checksum: ${CHECKSUM_PATH}"
 # Linux-specific.
 
 ARM64_ARCHIVE_PATH=""
+# Cross-builds must not see the OpenSSL-3 redirect shim: its -L path holds
+# x86_64 libraries that the aarch64/Windows linkers rightly reject.
+if [[ -n "$CLANG_SHIM_DIR" ]]; then
+    PATH="$PRE_SHIM_PATH"
+    info "OpenSSL-3 shim deactivated for cross-builds"
+fi
+
 if [[ "$SKIP_ARM64" -eq 0 && "$OS" == "linux" && "$TARGET_OS" == "linux" ]]; then
     if [[ -f "${SCRIPT_DIR}/build_pi_dist.sh" ]]; then
         info "Building linux-arm64 (Raspberry Pi) archive..."
