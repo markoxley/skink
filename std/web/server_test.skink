@@ -97,3 +97,15 @@ pub fn TestSerializeResponseEmptyBody() {
         Errorf("Content-Length should be 0 for empty body: " + resp)
     }
 }
+
+// TestNewRequestBytesBinaryBody guards comp_error.md #161: the binary
+// constructor must preserve the caller-provided length instead of the
+// NUL-truncated strlen that NewRequest derives.
+pub fn TestNewRequestBytesBinaryBody() {
+    headers := make(map[string]string)
+    // Simulate a binary payload whose first NUL would truncate str.Len.
+    r := types.NewRequestBytes("POST", "/upload", "", headers, "ab", 128)
+    testing.AssertEqualInt(128, r.BodyLen(), "explicit binary length preserved")
+    r2 := types.NewRequest("POST", "/upload", "", headers, "ab")
+    testing.AssertEqualInt(2, r2.BodyLen(), "text constructor still strlen-derived")
+}

@@ -291,6 +291,12 @@ pub fn ReadAll(path: string) -> (string, errors.Error) {
     return buf, errors.New("")
 }
 
+// WriteFile writes data to path — a convenience alias for WriteAll using
+// the io.WriteFile naming porters expect (comp_error.md #161 API naming).
+pub fn WriteFile(path: string, data: string) -> errors.Error {
+    return WriteAll(path, data)
+}
+
 // WriteAll writes data to a file at path, replacing any existing contents.
 pub fn WriteAll(path: string, data: string) -> errors.Error {
     if isIntPath(path) {

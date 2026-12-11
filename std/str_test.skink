@@ -209,3 +209,13 @@ pub fn TestSubstrHugeIndices() {
         Errorf("Substr with huge length should clamp to the tail")
     }
 }
+
+// TestHasPrefixAlias guards comp_error.md #161 API naming: the Go-style
+// HasPrefix alias must behave exactly like StartsWith.
+pub fn TestHasPrefixAlias() {
+    testing.AssertTrue(str.HasPrefix("hello world", "hello"), "prefix hit")
+    testing.AssertTrue(!str.HasPrefix("hello world", "world"), "prefix miss")
+    testing.AssertTrue(str.HasPrefix("hello", "hello"), "exact match")
+    testing.AssertTrue(str.HasPrefix("hello", ""), "empty prefix")
+    testing.AssertTrue(!str.HasPrefix("", "x"), "empty string non-empty prefix")
+}

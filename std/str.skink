@@ -257,6 +257,12 @@ fn matchesAt(s: string, pos: int, part: string) -> bool {
     return true
 }
 
+// HasPrefix reports whether s begins with prefix — a Go-style alias for
+// StartsWith, added for port ergonomics (comp_error.md #161 API naming).
+pub fn HasPrefix(s: string, prefix: string) -> bool {
+    return StartsWith(s, prefix)
+}
+
 // StartsWith reports whether s begins with prefix.
 pub fn StartsWith(s: string, prefix: string) -> bool {
     return matchesAt(s, 0, prefix)

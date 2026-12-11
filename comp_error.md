@@ -170,7 +170,18 @@ New issues discovered since the archive at `artifacts/comp_error.md` (#1–#138)
 
 - Initially logged while writing #149 tests as a suspected propagation failure in `defer fn() { saved = recover() }()`. Re-verified with a direct repro: a deferred closure writing a captured local during panic unwind propagates correctly (`saved` reads `"boom"` in a subsequent deferred fn, and the closure capture mechanism boxes the var by reference). The earlier observation was a test-scoping artifact — the capture was read by the *caller* after `invoke` returned, but the captured local is only visible within the deferring frame. No compiler defect.
 
-## #161 — stdlib gaps found porting a real project (skink-nexus) — DOCUMENTED (worked around, not fixed)
+## #161 — stdlib gaps found porting a real project (skink-nexus) — MOSTLY FIXED 2026-12-11
+
+**Resolution addendum (2026-12-11):**
+- **RSA-PSS — FIXED.** `RSACipher.SignPSS`/`VerifyPSS` added to `std/encrypt` using exactly the recipe documented below: `RSA_padding_add_PKCS1_PSS_mgf1` + raw trapdoor with RSA_NO_PADDING, SHA-256 as content and MGF hash, sLen=-2 (max-salt sign / auto-recover verify, matching Go's nil PSSOptions). Regressions: `TestRSASignVerifyPSS`/`TestRSAPSSWrongKey`/`TestRSAPSSNoPrivateKey` in encrypt_test.
+- **YAML gaps — FIXED.** All four: `- key: val` array-of-maps items keep the inline first key (merged as the leading entry of the nested object); trailing ` # comments` strip correctly (quote- and mid-word-aware); quoted scalars unquote and never keyword-interpret (`"true"` stays a string, single-quote `''` escape, minimal double-quote escapes); flow lists `[a, b]` parse as arrays with quote-aware comma splitting. Regressions: `TestArrayOfMapsInlineKey`/`TestYamlCommentStripping`/`TestYamlQuotedScalars`/`TestYamlFlowList` in yaml_test.
+- **API naming — FIXED.** `str.HasPrefix` (alias of StartsWith) and `fs.WriteFile` (alias of WriteAll) added for port ergonomics. Regressions: `TestHasPrefixAlias`/`TestWriteFileAlias`.
+- **web test surface — FIXED.** `types.NewRequestBytes` accepts an explicit body length so binary (NUL-containing) bodies can be constructed in unit tests; `NewRequest` keeps its strlen-derived behavior for text. Regression: `TestNewRequestBytesBinaryBody`.
+- **Integer literals, time, JSON precision, testing aborts** — already fixed in the 2026-12-05 remediation (#162, time split, json precision, RunProtected).
+- **Remaining documented (not defects):** binary-safety of string ops is a language-design constraint — use the explicit-length APIs and `Skink_mem_*` helpers documented below.
+
+Original entry (for the porting context and the binary-data guidance, still accurate):
+
 
 Not compiler bugs — missing stdlib surface and sharp edges hit while porting
 the Go Nexus pub/sub server to Skink (`~/Projects/test/skink-nexus`). All
@@ -292,6 +303,7 @@ The #161 items are resolved, closing the documented workarounds:
 - **Impact:** objects reachable only through such a receiver leak for process lifetime; the cycle collector cannot help because the surplus refcount makes them look externally rooted.
 - **Workaround:** spawn closures capturing pointer receivers (`*T`) rather than value receivers, or pass the receiver as an explicit pointer argument.
 - **Why deferred:** outside the 2026-12-04 review scope; the fix requires emitting a type-driven field-release walk inside spawn thunk synthesis. Tracked here per the review's "deferred items need tracking" requirement.
+- **Assessment (2026-12-11):** feasibility re-examined. The correct fix is a recursive field walk — heap-typed fields of the packed struct must each be GEP'd, loaded, and released inside the thunk, including nested struct-by-value fields and arrays — with exact ARC balance. The correctness risk is asymmetric: a wrong walk introduces double-free or use-after-free *in concurrent code* (far worse than the bounded leak), and the pattern itself is narrow (value-receiver struct method values passed to spawn) with clean workarounds. Decision: remains OPEN and tracked; the walk is implementable but should be undertaken as a dedicated change with targeted ownership tests, not folded into unrelated work.
 
 ## #170 — time.Duration float accessors truncate to integer units — FIXED 2026-12-05
 
@@ -340,3 +352,36 @@ intVal had been verified.
 - **Root cause:** `testing.Errorf` used `print` (no newline) instead of a newline-terminated write, and the generated harness mains only tracked a boolean — emitting nothing per test.
 - **Fix:** `Errorf` uses `println`; both harness generators (`run_tests.sh`, `skink_test.sh`) now print `PASS <TestName>` / `FAIL <TestName>` per test function — the documented per-test reporting contract (see docs/testing.md). Assertion-level `FAIL: <message>` output remains diagnostic-only so intentional-failure negative tests (testing_test) are not misattributed.
 - **Verification:** IDE parser simulation against real harness output — 29/29 testing_test functions correctly pass, and a probe with a genuine failure attributes `FAIL` to exactly the failing test while subsequent tests still run.
+
+## #174 — missing qualified export can fall back to a same-named export from another module and emit invalid IR — FIXED 2026-12-11
+
+- **Severity:** high — invalid LLVM IR / clang failure instead of a compile-time diagnostic.
+- **Status:** FIXED 2026-12-11. Root cause was exactly as suspected, in two layers: the module-qualified call/field-access paths in `std/checker.skink` used loose `resolve()` — which itself strips a dotted name to its last segment and retries the bare name on a miss — and then explicitly retried the bare field name a second time. Both paths now use exact `resolveWithKey()` resolution with no bare fallback: a qualified name either resolves within that module or is a missing-export diagnostic, never a cross-module hijack.
+- **Verification:** plain fixture reproduction (no scales cache needed) — two sibling modules, `alpha` exporting `MajorVersion`, `beta` not — `beta.MajorVersion()` now fails at compile time with `module "beta" has no exported symbol "MajorVersion"` at the exact call position; positive control `alpha.MajorVersion()` and `beta.BetaMajor()` resolve and run correctly.
+- **Regression:** compilefail fixture `std/compilefail/cf_qualified_export_fallback.skink` (multi-module, helpers in `std/compilefail/q174helper/` — subdirectories are skipped by the snippet harness) plus the controls above.
+- **Original reproduction context** (kept for reference): recorded 2026-12-11 while integration-testing `modules/skink-gnome` package imports.
+- **Symptom:** when both a root package module and one of its submodules are imported, a qualified call to a missing export can be misresolved if the unqualified function name exists in the other module. Example:
+
+  ```skink
+  module main
+
+  import "mod/markoxley/skink-gnome"
+  import "mod/markoxley/skink-gnome/adwaita"
+
+  fn main() -> int {
+      println(adwaita.MajorVersion())
+      return 0
+  }
+  ```
+
+  `gnome.MajorVersion()` exists, but `adwaita.MajorVersion()` does not. The expected result is `module "adwaita" has no exported symbol "MajorVersion"`. Instead, compilation reached clang and failed with:
+
+  ```text
+  error: global variable reference must have pointer type
+    call void @MajorVersion(i32 @adwaita)
+  ```
+
+- **Control case:** a genuinely unknown name produces the correct diagnostic. Replacing the call with `adwaita.NoSuchFunction()` yields `module "adwaita" has no exported symbol "NoSuchFunction"` before codegen. This strongly suggests a qualified-name resolution fallback specific to names present in another imported module, not a general missing-export hole.
+- **Suspected root cause:** module-qualified lookup in the checker or emitter strips the qualifier and falls back to a bare global (`MajorVersion` from `gnome`) after the exact `adwaita.MajorVersion` lookup misses. The emitter then treats the module constant/global `@adwaita` as a callable/argument pair and emits invalid IR. This needs source analysis before trusting the details; the exact resolution path was not audited when the reproducer was recorded.
+- **Reproduction context:** discovered with a temporary scales-cache package layout because the reproducer imported both `mod/markoxley/skink-gnome` and `mod/markoxley/skink-gnome/adwaita`. It is worth first checking whether plain neighboring imports reproduce the same behavior with two small fixture modules: one exporting `MajorVersion`, one not exporting it, both imported by `main`.
+- **Required regression test when fixed:** a compile-fail fixture importing two modules where `a.MajorVersion()` exists and `b.MajorVersion()` does not; `b.MajorVersion()` must produce the missing-export diagnostic and must never reach emitter/clang. Include a positive control that `a.MajorVersion()` still resolves normally.

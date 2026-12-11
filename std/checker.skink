@@ -5583,10 +5583,13 @@ fn checkMethodCall(c: *Checker, e: ast.Expr) -> TType {
         if isModuleName {
             markImportUsed(c, ident.ident)
             fqName := str.Concat(str.Concat(moduleName, "."), fa.fieldName)
-            typ := resolve(c, fqName)
-            if typ.kind == TK_UNKNOWN {
-                typ = resolve(c, fa.fieldName)
-            }
+            // Exact resolution only — comp_error.md #174: a loose resolve()
+            // here stripped the qualifier on a miss and fell back to a bare
+            // same-named export from ANOTHER imported module, so a call to a
+            // nonexistent export (beta.MajorVersion) silently bound to
+            // alpha.MajorVersion and the emitter produced invalid IR instead
+            // of the missing-export diagnostic.
+            typ := resolveWithKey(c, fqName)
             if typ.kind != TK_UNKNOWN {
                 if typ.kind != TK_FUNCTION {
                     report(c, str.Concat("cannot call non-function ", typeString(typ)))
@@ -6249,11 +6252,9 @@ fn checkFieldAccessExpr(c: *Checker, e: ast.Expr) -> TType {
         if isModuleName {
             markImportUsed(c, ident.ident)
             fqName := str.Concat(str.Concat(moduleName, "."), e.fieldName)
-            typ := resolve(c, fqName)
-            if typ.kind != TK_UNKNOWN {
-                return typ
-            }
-            typ = resolve(c, e.fieldName)
+            // Exact resolution only — same #174 fallback hazard as the
+            // qualified-call path above.
+            typ := resolveWithKey(c, fqName)
             if typ.kind != TK_UNKNOWN {
                 return typ
             }

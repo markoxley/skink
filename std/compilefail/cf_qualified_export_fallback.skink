@@ -1,0 +1,16 @@
+// expect: has no exported symbol "MajorVersion"
+module main
+
+import "q174helper/q174alpha"
+import "q174helper/q174beta"
+
+// comp_error.md #174: q174beta.MajorVersion does not exist. A loose
+// qualified-name fallback used to strip the qualifier and bind the
+// same-named export from q174alpha, emitting invalid IR instead of the
+// missing-export diagnostic. Positive control: q174alpha.MajorVersion
+// must still resolve normally.
+fn main() -> int {
+    println(int(q174alpha.MajorVersion()))
+    println(int(q174beta.MajorVersion()))
+    return 0
+}

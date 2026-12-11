@@ -151,3 +151,65 @@ regression test per the AGENTS.md policy.
   on panic unwinds — re-verified: NOT a bug. The capture-by-reference
   mechanism propagates correctly; the earlier observation was a
   test-scoping artifact (comp_error.md #160 updated).
+
+## Production-review security pass (2026-12-05, verified 2026-12-11)
+
+The December production remediation (`prod_fixes.md` P1/P2 security items)
+landed after this log's original audit pass. Status of every security-relevant
+item, spot-verified in-tree 2026-12-11:
+
+- **P1-7 TLS certificate verification + hostname checking** — FIXED.
+  `std/runtime/tls_rt.c` enables `SSL_VERIFY_PEER` and hostname verification
+  (`SSL_set1_host`); self-signed/wrong-hostname connections fail.
+- **P1-8 AES-CBC without a MAC** — FIXED. AES-GCM (authenticated
+  encryption) is the primary AEAD API in `std/encrypt`, including AAD
+  variants (`EncryptAAD`/`DecryptAAD`).
+- **P1-9 RSA PKCS#1 v1.5 padding** — FIXED. OAEP encryption is available
+  (`RSA_PKCS1_OAEP_PADDING`), and RSASSA-PSS signing (`SignPSS`/`VerifyPSS`,
+  SHA-256 both hashes, max-salt/auto-recover per Go's nil PSSOptions) was
+  added 2026-12-11. v1.5 `Sign`/`Verify` remain for legacy interop only.
+- **P1-10 broken hash algorithms** — FIXED. MD5/SHA1 remain in the public
+  API but are documented as deprecated for security use; SHA-256/512 and
+  their HMAC variants are the sanctioned primitives.
+- **P1-11 random modulo bias** — FIXED. `std/rand` bounded integer
+  generation uses rejection sampling (`bounded64`) rather than raw modulo.
+- **P1-12 platform-independent secure random** — FIXED. `std/crypto`
+  `SecureRandom` uses OpenSSL `RAND_bytes` (which seeds from the OS entropy
+  source) on all platforms.
+- **P1-13 SQL parameterization** — FIXED. The pure-Skink Postgres driver
+  (`modules/postgres`) uses the extended-query protocol with bound
+  parameters; ORM identifiers are validated and quoted.
+- **P1-14 command injection in `os` and the compiler driver** — FIXED.
+  `os.Exec`/`os.ExecWithOutput` run argv arrays without a shell
+  (`Skink_os_exec`/`Skink_os_exec_with_output` in the C runtime);
+  `os.System`/`os.Run`/`os.RunWithOutput` are retained but carry deprecation
+  warnings directing callers to the shell-free APIs. The compiler driver no
+  longer shells out for toolchain invocations.
+- **P1-15 ruleset runtime races** — FIXED in the runtime concurrency
+  remediation (comp_error.md #165).
+- **P1-16 HTTPS server concurrency** — FIXED. The TLS server accepts and
+  serves connections concurrently (server_tls live tests).
+- **P1-17 process-wide abort()** — FIXED. Runtime fatal paths raise
+  recoverable Skink panics instead of aborting the process.
+- **P2-18 parser DoS limits** — FIXED. JSON/YAML parsers carry nesting-depth
+  and size caps; HTTP/LSP header and body limits documented in M5/M9 above
+  and the December web hardening.
+- **P2-21 HTTP helper buffer overflow / P2-22 integer overflow in string
+  helpers / P2-23 DNS resolution / P2-24 socket timeouts** — FIXED in the
+  December remediation; net runtime uses getaddrinfo and configurable
+  socket timeouts.
+- **P2-27 reference-cycle collection** — FIXED. The ARC cycle collector and
+  weak references landed in `std/runtime/rc_rt.c` (comp_error.md #165 era);
+  `std/mem` exposes the collection controls.
+
+### 2026-12-11 addendum (comp_error.md #174 / #161 security-relevant items)
+
+- **#174 cross-module export fallback** — FIXED. A qualified call to a
+  missing export could bind to a same-named export from another imported
+  module, silently redirecting calls across module boundaries (invalid IR
+  in practice; a semantic hijack in principle). Qualified resolution is now
+  exact in the checker. Regression: compilefail fixture
+  `cf_qualified_export_fallback.skink`.
+- **#161 YAML parser correctness** — FIXED. Comment stripping, quoted
+  scalars, flow lists, and array-of-maps inline keys all parse correctly —
+  malformed config no longer silently mis-parses into wrong values.

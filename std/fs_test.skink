@@ -16,6 +16,7 @@
 module fs_test
 
 import "std/fs"
+import "std/io"
 import "std/str"
 import "std/strconv"
 import "testing"
@@ -177,5 +178,17 @@ pub fn TestReadAllRCReclaimed() {
     if after != before {
         Errorf(str.Concat(str.Concat("ReadAll buffer leaked: live objects ", strconv.Itoa(before)), str.Concat(" -> ", strconv.Itoa(after))))
     }
+    fs.Remove(path)
+}
+
+// TestWriteFileAlias guards comp_error.md #161 API naming: the fs.WriteFile
+// convenience alias must write exactly like WriteAll.
+pub fn TestWriteFileAlias() {
+    path := "/tmp/skink_fs_writefile_alias_test.txt"
+    err := fs.WriteFile(path, "alias-content")
+    testing.AssertEqualString("", err.message, "write ok")
+    data, rerr := io.ReadFile(path)
+    testing.AssertEqualString("", rerr.Error(), "read ok")
+    testing.AssertEqualString("alias-content", data, "round trip")
     fs.Remove(path)
 }

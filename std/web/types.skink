@@ -381,6 +381,16 @@ pub fn NewRequest(method: string, path: string, query: string, headers: map[stri
     return Request{method: method, path: path, query: query, proto: "HTTP/1.1", headers: headers, params: make(map[string]string), body: body, bodyBuf: body, bodyLen: str.Len(body)}
 }
 
+// NewRequestBytes creates a Request for tests with an explicit body byte
+// length. Use it for binary bodies: NewRequest derives bodyLen with
+// str.Len, which stops at the first NUL and truncates binary payloads
+// (comp_error.md #161 test-surface gap). The caller-provided len must not
+// exceed the allocation backing body — it is trusted, exactly like the
+// live server's socket-read path.
+pub fn NewRequestBytes(method: string, path: string, query: string, headers: map[string]string, body: string, bodyLen: int) -> Request {
+    return Request{method: method, path: path, query: query, proto: "HTTP/1.1", headers: headers, params: make(map[string]string), body: body, bodyBuf: body, bodyLen: bodyLen}
+}
+
 // NewResponseWriter creates a fresh ResponseWriter pointer with default
 // status 200 and empty headers/body.
 pub fn NewResponseWriter() -> *ResponseWriter {

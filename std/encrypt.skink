@@ -77,9 +77,25 @@ extern fn RSA_sign(sigType: int, m: string, mLen: int, sigret: string, siglen: s
 extern fn RSA_verify(sigType: int, m: string, mLen: int, sigbuf: string, siglen: int, rsa: string) -> int
 // SHA256 hashes n bytes from d into the 32-byte buffer md.
 extern fn SHA256(d: string, n: int64, md: string) -> string
+// EVP_sha256 returns the OpenSSL EVP_MD method table pointer for SHA-256,
+// required by the PSS padding helpers.
+extern fn EVP_sha256() -> string
+// RSA PSS primitives used by SignPSS/VerifyPSS: padding_add builds the
+// encoded message block (EM) inside a buffer of RSA_size bytes; the
+// private/public raw operations then apply the trapdoor with
+// RSA_NO_PADDING because the PSS block construction is done explicitly.
+// sLen -2 selects maximum salt length when signing and auto-recovery when
+// verifying — matching Go's nil PSSOptions (comp_error.md #161).
+extern fn RSA_padding_add_PKCS1_PSS_mgf1(rsa: string, em: string, mhash: string, hash: string, mgfhash: string, sLen: int) -> int
+extern fn RSA_verify_PKCS1_PSS_mgf1(rsa: string, mhash: string, hash: string, mgfhash: string, em: string, sLen: int) -> int
+extern fn RSA_private_encrypt(flen: int, src: string, dst: string, rsa: string, padding: int) -> int
+extern fn RSA_public_decrypt(flen: int, src: string, dst: string, rsa: string, padding: int) -> int
 
 // RSA_PKCS1_OAEP_PADDING is the OpenSSL constant for OAEP padding mode.
 pub const RSA_PKCS1_OAEP_PADDING = 4
+// RSA_NO_PADDING is the OpenSSL constant for raw trapdoor operations —
+// used with PSS because the encoded block is built explicitly.
+pub const RSA_NO_PADDING = 3
 // AES_BLOCK_SIZE is the AES block size in bytes (128 bits).
 pub const AES_BLOCK_SIZE = 16
 // GCM_NONCE_SIZE is the GCM nonce/IV size in bytes (96 bits).
@@ -508,6 +524,90 @@ pub struct RSACipher {
         ok := RSA_verify(NID_SHA256, digest, 32, sig, sigLen, rsa)
         RSA_free(rsa)
         libc.free(digest)
+        return ok == 1, errors.New("")
+    }
+
+    // SignPSS produces an RSASSA-PSS signature over the SHA-256 digest of
+    // message[0..msgLen) using the private key, with SHA-256 as both the
+    // content and mask-generation hash and maximum salt length (sLen=-2,
+    // matching Go's nil PSSOptions). comp_error.md #161: PSS is the
+    // padding modern protocols require — PKCS1-v1_5 Sign exists for
+    // legacy interop only.
+    pub fn SignPSS(self: RSACipher, message: string, msgLen: int) -> (CipherResult, errors.Error) {
+        if str.Len(self.privKey) == 0 {
+            return CipherResult{}, errors.New("no private key available")
+        }
+        if msgLen < 0 {
+            return CipherResult{}, errors.New("message length must be non-negative")
+        }
+        bio := BIO_new_mem_buf(self.privKey, str.Len(self.privKey))
+        if int64(bio) == 0 {
+            return CipherResult{}, errors.New("failed to create BIO")
+        }
+        rsa := PEM_read_bio_RSAPrivateKey(bio, string(int64(0)), string(int64(0)), string(int64(0)))
+        BIO_free(bio)
+        if int64(rsa) == 0 {
+            return CipherResult{}, errors.New("failed to parse private key")
+        }
+        digest := libc.malloc(32)
+        SHA256(message, int64(msgLen), digest)
+        rsaSize := RSA_size(rsa)
+        em := libc.malloc(rsaSize)
+        md := EVP_sha256()
+        padOk := RSA_padding_add_PKCS1_PSS_mgf1(rsa, em, digest, md, md, -2)
+        if padOk != 1 {
+            RSA_free(rsa)
+            libc.free(digest)
+            libc.free(em)
+            return CipherResult{}, errors.New("PSS padding failed — key too small for SHA-256 with salt")
+        }
+        sigBuf := libc.malloc(rsaSize + 1)
+        wrote := RSA_private_encrypt(rsaSize, em, sigBuf, rsa, RSA_NO_PADDING)
+        RSA_free(rsa)
+        libc.free(digest)
+        libc.free(em)
+        if wrote <= 0 {
+            libc.free(sigBuf)
+            return CipherResult{}, errors.New("PSS signing failed")
+        }
+        result := CipherResult{data: sigBuf, length: wrote}
+        return result, errors.New("")
+    }
+
+    // VerifyPSS checks an RSASSA-PSS signature produced by SignPSS (or any
+    // implementation using SHA-256 for both hashes with recoverable salt
+    // length). Returns true only when the signature is valid.
+    pub fn VerifyPSS(self: RSACipher, message: string, msgLen: int, sig: string, sigLen: int) -> (bool, errors.Error) {
+        if str.Len(self.pubKey) == 0 {
+            return false, errors.New("no public key available")
+        }
+        if msgLen < 0 || sigLen <= 0 {
+            return false, errors.New("invalid message or signature length")
+        }
+        bio := BIO_new_mem_buf(self.pubKey, str.Len(self.pubKey))
+        if int64(bio) == 0 {
+            return false, errors.New("failed to create BIO")
+        }
+        rsa := PEM_read_bio_RSA_PUBKEY(bio, string(int64(0)), string(int64(0)), string(int64(0)))
+        BIO_free(bio)
+        if int64(rsa) == 0 {
+            return false, errors.New("failed to parse public key")
+        }
+        rsaSize := RSA_size(rsa)
+        em := libc.malloc(rsaSize)
+        dec := RSA_public_decrypt(sigLen, sig, em, rsa, RSA_NO_PADDING)
+        if dec <= 0 {
+            RSA_free(rsa)
+            libc.free(em)
+            return false, errors.New("")
+        }
+        digest := libc.malloc(32)
+        SHA256(message, int64(msgLen), digest)
+        md := EVP_sha256()
+        ok := RSA_verify_PKCS1_PSS_mgf1(rsa, digest, md, md, em, -2)
+        RSA_free(rsa)
+        libc.free(digest)
+        libc.free(em)
         return ok == 1, errors.New("")
     }
 }

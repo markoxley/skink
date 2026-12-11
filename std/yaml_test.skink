@@ -667,3 +667,62 @@ pub fn TestYamlStructFloatField() {
         Errorf("float field d (-2.5e-10) should round-trip exactly")
     }
 }
+
+// TestArrayOfMapsInlineKey guards comp_error.md #161: `- key: val` array
+// items must keep the inline first key — the nested parse starts at the
+// following line and never sees the dash-line entry.
+pub fn TestArrayOfMapsInlineKey() {
+    src := "servers:\n  - host: alpha\n    port: 8080\n  - host: beta\n    port: 9090\n"
+    v, err := yaml.Unmarshal(src)
+    testing.AssertEqualString("", err.message, "unmarshal ok")
+    servers := yaml.ObjectGet(v, "servers")
+    testing.AssertEqualInt(2, yaml.ArrayLen(servers), "two servers")
+    first := yaml.ArrayGet(servers, 0)
+    testing.AssertEqualString("alpha", yaml.AsString(yaml.ObjectGet(first, "host")), "inline first key host")
+    testing.AssertTrue(yaml.AsInt64(yaml.ObjectGet(first, "port")) == int64(8080), "nested key port")
+    second := yaml.ArrayGet(servers, 1)
+    testing.AssertEqualString("beta", yaml.AsString(yaml.ObjectGet(second, "host")), "second inline host")
+    testing.AssertTrue(yaml.AsInt64(yaml.ObjectGet(second, "port")) == int64(9090), "second nested port")
+}
+
+// TestYamlCommentStripping guards comp_error.md #161: trailing comments
+// must be stripped, but '#' inside quotes or mid-word is content.
+pub fn TestYamlCommentStripping() {
+    src := "name: alpha  # the name\nhex: a#b\nquoted: \"x # not a comment\"\n"
+    v, err := yaml.Unmarshal(src)
+    testing.AssertEqualString("", err.message, "unmarshal ok")
+    testing.AssertEqualString("alpha", yaml.AsString(yaml.ObjectGet(v, "name")), "trailing comment stripped")
+    testing.AssertEqualString("a#b", yaml.AsString(yaml.ObjectGet(v, "hex")), "mid-word hash is content")
+    testing.AssertEqualString("x # not a comment", yaml.AsString(yaml.ObjectGet(v, "quoted")), "hash inside quotes is content")
+}
+
+// TestYamlQuotedScalars guards comp_error.md #161: quoted scalars strip
+// their quotes and never interpret keywords/numbers — "true" is a string.
+pub fn TestYamlQuotedScalars() {
+    src := "path: \"/etc/cert.pem\"\ntruthy: \"true\"\nsingle: 'it''s'\n"
+    v, err := yaml.Unmarshal(src)
+    testing.AssertEqualString("", err.message, "unmarshal ok")
+    testing.AssertEqualString("/etc/cert.pem", yaml.AsString(yaml.ObjectGet(v, "path")), "double quotes stripped")
+    truthy := yaml.ObjectGet(v, "truthy")
+    // AsString returns "" for non-string kinds, so equality here proves
+    // the value is a genuine string, not a boolean true.
+    testing.AssertEqualString("true", yaml.AsString(truthy), "quoted true keeps literal text")
+    testing.AssertEqualString("it's", yaml.AsString(yaml.ObjectGet(v, "single")), "single-quote escape")
+}
+
+// TestYamlFlowList guards comp_error.md #161: flow lists [a, b] parse as
+// arrays, not literal strings.
+pub fn TestYamlFlowList() {
+    src := "ports: [80, 443, 8080]\ntags: []\nnames: [\"a, b\", c]\n"
+    v, err := yaml.Unmarshal(src)
+    testing.AssertEqualString("", err.message, "unmarshal ok")
+    ports := yaml.ObjectGet(v, "ports")
+    testing.AssertEqualInt(3, yaml.ArrayLen(ports), "three ports")
+    testing.AssertTrue(yaml.AsInt64(yaml.ArrayGet(ports, 0)) == int64(80), "first port")
+    testing.AssertTrue(yaml.AsInt64(yaml.ArrayGet(ports, 2)) == int64(8080), "last port")
+    testing.AssertEqualInt(0, yaml.ArrayLen(yaml.ObjectGet(v, "tags")), "empty flow list")
+    names := yaml.ObjectGet(v, "names")
+    testing.AssertEqualInt(2, yaml.ArrayLen(names), "quoted comma does not split")
+    testing.AssertEqualString("a, b", yaml.AsString(yaml.ArrayGet(names, 0)), "quoted item keeps comma")
+    testing.AssertEqualString("c", yaml.AsString(yaml.ArrayGet(names, 1)), "second item")
+}

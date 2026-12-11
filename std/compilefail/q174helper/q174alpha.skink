@@ -1,0 +1,6 @@
+module q174alpha
+
+// MajorVersion exists only here — the positive control export.
+pub fn MajorVersion() -> int {
+    return 3
+}

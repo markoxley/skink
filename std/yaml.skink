@@ -764,8 +764,145 @@ fn countIndent(s: string) -> int {
 // strtod, correctly rounded). The YAML core-schema non-finite tokens
 // ".nan"/".inf"/"-.inf" (any capitalization) are recognized as well —
 // floatToString emits them.
+// stripYamlComment removes a trailing ` # comment` from a scalar lexeme:
+// a '#' preceded by whitespace (or at the very start) begins a comment in
+// YAML — but only OUTSIDE quotes. '#' mid-word (no preceding space) is
+// content, and anything inside quotes is content.
+fn stripYamlComment(s: string) -> string {
+    inS := false
+    inD := false
+    i := 0
+    n := str.Len(s)
+    for i < n {
+        ch := s[i]
+        if ch == 39 && !inD { // '''
+            inS = !inS
+        } else if ch == 34 && !inS { // '"'
+            inD = !inD
+        } else if ch == 35 && !inS && !inD { // '#'
+            if i == 0 || s[i-1] == 32 || s[i-1] == 9 {
+                return str.Trim(str.Substr(s, 0, i))
+            }
+        }
+        i = i + 1
+    }
+    return s
+}
+
+// splitFlowItems splits the inner text of a flow list `a, b, c` on
+// top-level commas — commas inside quotes do not split.
+fn splitFlowItems(s: string) -> []string {
+    var out []string
+    inS := false
+    inD := false
+    depth := 0
+    start := 0
+    i := 0
+    n := str.Len(s)
+    for i <= n {
+        atEnd := i == n
+        ch := 0
+        if !atEnd {
+            ch = s[i]
+        }
+        if !atEnd && ch == 39 && !inD {
+            inS = !inS
+        } else if !atEnd && ch == 34 && !inS {
+            inD = !inD
+        } else if !atEnd && ch == 91 && !inS && !inD { // '['
+            depth = depth + 1
+        } else if !atEnd && ch == 93 && !inS && !inD { // ']'
+            depth = depth - 1
+        }
+        if atEnd || (ch == 44 && !inS && !inD && depth == 0) { // ','
+            item := str.Trim(str.Substr(s, start, i - start))
+            if str.Len(item) > 0 {
+                out = append(out, item)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// unquoteScalar strips one layer of matching surrounding quotes. Double-
+// quoted scalars process the common escapes (\\n \\t \\\\ \\"); single-
+// quoted scalars are verbatim except '' meaning one quote.
+fn unquoteScalar(s: string) -> string {
+    n := str.Len(s)
+    if n < 2 {
+        return s
+    }
+    q := s[0]
+    if (q == 34 || q == 39) && s[n-1] == q {
+        inner := str.Substr(s, 1, n - 2)
+        if q == 39 { // '''
+            return str.Replace(inner, "''", "'")
+        }
+        out := ""
+        i := 0
+        m := str.Len(inner)
+        for i < m {
+            ch := inner[i]
+            if ch == 92 && i + 1 < m { // backslash
+                nx := inner[i+1]
+                if nx == 110 { // 'n'
+                    out = str.Concat(out, "\n")
+                } else if nx == 116 { // 't'
+                    out = str.Concat(out, "\t")
+                } else if nx == 34 { // '"'
+                    out = str.Concat(out, "\"")
+                } else if nx == 92 {
+                    out = str.Concat(out, "\\")
+                } else {
+                    out = str.Concat(out, str.Concat(str.Substr(inner, i, 1), str.Substr(inner, i + 1, 1)))
+                }
+                i = i + 2
+            } else {
+                out = str.Concat(out, str.Substr(inner, i, 1))
+                i = i + 1
+            }
+        }
+        return out
+    }
+    return s
+}
+
+// parseScalar converts a YAML scalar lexeme to a Value. Quoted scalars
+// are unquoted and always strings; flow lists `[a, b]` become arrays;
+// trailing ` # comments` are stripped (quote-aware); then the standard
+// keyword/numeric recognition applies.
+// Number recognition validates the ENTIRE scalar as a numeric lexeme
+// (the old parseInt loop overflowed int32 beyond ~2^31 and silently
+// treated every fractional/exponent value as a string). Integer lexemes
+// capture their exact digits in numRaw so values beyond 2^53 survive
+// round-trips; float lexemes parse through strconv.ParseFloat (libc
+// strtod, correctly rounded). The YAML core-schema non-finite tokens
+// ".nan"/".inf"/"-.inf" (any capitalization) are recognized as well —
+// floatToString emits them.
 fn parseScalar(s: string) -> Value {
     trimmed := trimLeft(s)
+    trimmed = stripYamlComment(trimmed)
+    // Quoted scalars are ALWAYS strings — quote marks are the explicit
+    // YAML mechanism for suppressing keyword/number interpretation, so
+    // this check must precede every keyword and numeric branch.
+    qn := str.Len(trimmed)
+    if qn >= 2 && (trimmed[0] == 34 || trimmed[0] == 39) && trimmed[qn-1] == trimmed[0] {
+        return FromString(unquoteScalar(trimmed))
+    }
+    // Flow lists `[a, b, c]` parse as arrays rather than literal strings.
+    if qn >= 2 && trimmed[0] == 91 && trimmed[qn-1] == 93 { // '[' ... ']'
+        inner := str.Substr(trimmed, 1, qn - 2)
+        var items []Value
+        if str.Len(str.Trim(inner)) > 0 {
+            parts := splitFlowItems(inner)
+            for pi := 0; pi < len(parts); pi = pi + 1 {
+                items = append(items, parseScalar(parts[pi]))
+            }
+        }
+        return FromArray(items)
+    }
     // Null variants: "null", empty, or "~"
     if str.Equal(trimmed, "null") || str.Equal(trimmed, "") || str.Equal(trimmed, "~") {
         return Null()
@@ -928,6 +1065,25 @@ fn parseArrayLines(lines: []string, start: int, end: int, baseIndent: int) -> Va
             if hasNested {
                 // Multi-line value: parse as nested object
                 val := parseObjectLines(lines, i + 1, j, baseIndent + 2)
+                // `- key: val` array-of-maps entries carry their FIRST
+                // key inline on the dash line — the nested parse starts at
+                // the following line and never sees it, so merge it back
+                // as the leading entry (comp_error.md #161). Only mapping
+                // entries (with a colon) merge; a bare scalar dash line
+                // leaves the nested value untouched.
+                inlineColon := -1
+                for ic := 0; ic < str.Len(itemStr); ic = ic + 1 {
+                    if itemStr[ic] == 58 {
+                        inlineColon = ic
+                        break
+                    }
+                }
+                if inlineColon >= 0 && val.kind == 5 {
+                    ikey := str.Trim(str.Substr(itemStr, 0, inlineColon))
+                    ival := parseScalar(trimLeft(str.Substr(itemStr, inlineColon + 1, str.Len(itemStr) - inlineColon - 1)))
+                    val.objKeys = append([]string{ikey}, val.objKeys...)
+                    val.objVals = append([]Value{ival}, val.objVals...)
+                }
                 arr = append(arr, val)
             } else {
                 // Single-line scalar item

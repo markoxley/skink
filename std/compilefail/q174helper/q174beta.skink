@@ -1,0 +1,6 @@
+module q174beta
+
+// BetaMajor is q174beta's own export — there is NO MajorVersion here.
+pub fn BetaMajor() -> int {
+    return 9
+}

@@ -495,3 +495,50 @@ pub fn TestRSAVerifyNoPublicKey() {
         Errorf("Verify without public key should fail")
     }
 }
+
+// TestRSASignVerifyPSS guards comp_error.md #161: RSASSA-PSS signatures
+// must round-trip across separate private/public instances, reject
+// tampering, and reject the wrong key — the same contract as the PKCS1
+// tests but for the modern padding mode.
+pub fn TestRSASignVerifyPSS() {
+    kp, e := encrypt.GenerateRSAKeyPair(2048)
+    testing.AssertEqualString("", e.message, "keygen ok")
+    signer := encrypt.NewRSA("", kp.privateKey)
+    verifier := encrypt.NewRSA(kp.publicKey, "")
+    msg := "sign this message with pss"
+    sig, e1 := signer.SignPSS(msg, str.Len(msg))
+    testing.AssertEqualString("", e1.message, "sign ok")
+    testing.AssertEqualInt(256, sig.length, "2048-bit key = 256-byte signature")
+    ok, e2 := verifier.VerifyPSS(msg, str.Len(msg), sig.data, sig.length)
+    testing.AssertEqualString("", e2.message, "verify transports cleanly")
+    testing.AssertTrue(ok, "valid PSS signature verifies")
+    // Tampered message must not verify.
+    bad, _ := verifier.VerifyPSS("sign this message with psx", str.Len(msg), sig.data, sig.length)
+    testing.AssertTrue(!bad, "tampered message rejected")
+    // Truncated signature must not verify.
+    bad2, _ := verifier.VerifyPSS(msg, str.Len(msg), sig.data, sig.length - 1)
+    testing.AssertTrue(!bad2, "truncated signature rejected")
+}
+
+// TestRSAPSSWrongKey verifies a signature does not validate under a
+// different key pair.
+pub fn TestRSAPSSWrongKey() {
+    kp1, _ := encrypt.GenerateRSAKeyPair(2048)
+    kp2, _ := encrypt.GenerateRSAKeyPair(2048)
+    signer := encrypt.NewRSA("", kp1.privateKey)
+    wrongVerifier := encrypt.NewRSA(kp2.publicKey, "")
+    msg := "cross-key test"
+    sig, e1 := signer.SignPSS(msg, str.Len(msg))
+    testing.AssertEqualString("", e1.message, "sign ok")
+    ok, _ := wrongVerifier.VerifyPSS(msg, str.Len(msg), sig.data, sig.length)
+    testing.AssertTrue(!ok, "wrong key rejects")
+}
+
+// TestRSAPSSNoPrivateKey verifies the error surface mirrors the PKCS1 API.
+pub fn TestRSAPSSNoPrivateKey() {
+    kp, _ := encrypt.GenerateRSAKeyPair(2048)
+    pubOnly := encrypt.NewRSA(kp.publicKey, "")
+    msg := "x"
+    _, e := pubOnly.SignPSS(msg, 1)
+    testing.AssertTrue(str.Len(e.message) > 0, "signing without private key errors")
+}
