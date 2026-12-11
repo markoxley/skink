@@ -32,6 +32,8 @@ import "std/sync"
 import "std/strconv"
 import "std/str"
 import "std/regress_helper"
+import "std/parser"
+import "std/lexer"
 import "std/aliasfix_hub"
 import "std/aliasfix_two"
 
@@ -2134,4 +2136,25 @@ pub fn TestMatchI64LiteralPatterns() {
         _ => { hit = 2 },
     }
     testing.AssertEqualInt(1, hit, "i32 match still correct")
+}
+
+// === Parser function-body presence metadata ==============================
+// Bodyless declarations (`fn missing() -> int`) and empty definitions
+// (`fn empty() {}`) both have zero statements in fnBody, but they are not
+// the same construct. Downstream compilers need fnHasBody to reject a
+// bodyless non-extern definition instead of silently emitting a function
+// that falls off the end.
+
+// TestParserFunctionHasBodyMetadata verifies that the parser records body
+// presence independently of statement count: an empty block counts as a
+// body, while a declaration without braces does not.
+pub fn TestParserFunctionHasBodyMetadata() {
+    tokens := lexer.Tokenize("module main\n\nfn empty() {}\nfn declared() -> int\n")
+    p := parser.New(tokens)
+    decls := parser.ParseFile(&p)
+    testing.AssertEqualInt(3, len(decls), "module plus two function declarations parsed")
+    if len(decls) == 3 {
+        testing.AssertTrue(decls[1].decl.fnHasBody, "empty block still counts as a function body")
+        testing.AssertFalse(decls[2].decl.fnHasBody, "missing braces mean no function body")
+    }
 }

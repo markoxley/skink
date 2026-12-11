@@ -570,7 +570,9 @@ fn parseFnDecl(p: *Parser, isPub: bool, attrs: []string) -> ast.Stmt {
     }
 
     var body []ast.Stmt
+    hasBody := false
     if curIs(p, lexer.T_LBRACE) {
+        hasBody = true
         body = parseBlock(p)
     }
 
@@ -580,6 +582,7 @@ fn parseFnDecl(p: *Parser, isPub: bool, attrs: []string) -> ast.Stmt {
     d.fnRetTypes = retTypes
     d.fnRetNames = retNames
     d.fnBody = body
+    d.fnHasBody = hasBody
     d.fnGenerics = generics
     d.fnIsPub = isPub
     d.fnAttrs = attrs

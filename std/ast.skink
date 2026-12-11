@@ -204,6 +204,7 @@ struct Decl {
     fnRetTypes: []Type      // the function return value types
     fnRetNames: []string    // named return values (empty if unnamed)
     fnBody:     []Stmt      // the function body
+    fnHasBody:  bool        // whether a body block was present (empty blocks count)
     fnGenerics: []TypeParam // the function generics
     fnIsPub:    bool        // the function is pub
     fnIsExtern: bool        // the function is extern
