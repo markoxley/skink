@@ -36,6 +36,7 @@ import "std/parser"
 import "std/lexer"
 import "std/aliasfix_hub"
 import "std/aliasfix_two"
+import "std/enumfix_helper"
 
 // ==========================================================================
 // Map codegen: map ops without make() in the same function (CHRIS bug 1)
@@ -1987,6 +1988,41 @@ pub fn TestEnumNominalUse() {
     default:
         testing.Fail()
     }
+}
+
+// === comp_error.md #174 follow-up — qualified simple enum variants ===
+
+// TestCrossModuleSimpleEnumVariant guards the exact module-resolution fix:
+// helper.Variant is a legitimate explicit qualification for a payload-free
+// enum export and must not be rejected merely because the checker also keeps
+// the traditional bare variant spelling. The bare spelling remains valid for
+// compatibility with existing Skink code.
+pub fn TestCrossModuleSimpleEnumVariant() {
+    testing.AssertEqualInt(0, enumfix_helper.EnumCrossAlpha, "qualified first enum variant resolves")
+    testing.AssertEqualInt(1, enumfix_helper.EnumCrossBeta, "qualified second enum variant resolves")
+    testing.AssertEqualInt(1, EnumCrossBeta, "bare imported enum variant spelling remains compatible")
+}
+
+// crossShapeRadius extracts the payload from the tagged-union fixture. The
+// match intentionally uses the traditional bare variant spellings; qualified
+// match patterns are a separate parser/checker feature outside this regression.
+fn crossShapeRadius(s: enumfix_helper.CrossShape) -> float {
+    return match s {
+        EnumCrossCircle(r) => r
+        EnumCrossEmpty => 0.0
+        _ => -1.0
+    }
+}
+
+// TestCrossModuleTaggedUnionVariant extends the qualified-export regression
+// to tagged unions: both constructor calls and payload-less variant values
+// must resolve exactly through their owning module rather than relying on
+// the removed bare-name fallback.
+pub fn TestCrossModuleTaggedUnionVariant() {
+    circle := enumfix_helper.EnumCrossCircle(2.5)
+    testing.AssertEqualFloat(2.5, crossShapeRadius(circle), "qualified tagged constructor resolves and emits")
+    empty := enumfix_helper.EnumCrossEmpty
+    testing.AssertEqualFloat(0.0, crossShapeRadius(empty), "qualified empty tagged variant resolves and emits")
 }
 
 // === comp_error.md #129 — byte is a transparent uint8 alias ===

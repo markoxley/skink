@@ -1553,6 +1553,22 @@ fn declare(c: *Checker, name: string, typ: TType) {
     scopeSet(current, name, b)
 }
 
+// declareEnumVariant registers one enum variant under its historical bare
+// spelling and, when the enum belongs to a non-main module, under its exact
+// module-qualified spelling as well. The bare spelling preserves existing
+// Skink code; the qualified spelling makes helper.Variant a real export
+// rather than depending on qualifier-stripping fallback resolution.
+fn declareEnumVariant(c: *Checker, enumName: string, variantName: string, typ: TType) {
+    declare(c, variantName, typ)
+    enumDot := str.IndexOf(enumName, ".")
+    if enumDot <= 0 {
+        return
+    }
+    ownerModule := str.Substr(enumName, 0, enumDot)
+    qualifiedVariant := str.Concat(str.Concat(ownerModule, "."), variantName)
+    declare(c, qualifiedVariant, typ)
+}
+
 // declareParam adds a function parameter binding to the current scope.
 fn declareParam(c: *Checker, name: string, typ: TType) {
     current := &c.scopes[c.scopeDepth]
@@ -2360,9 +2376,9 @@ pub fn checkProgram(c: *Checker, decls: []ast.Stmt) -> bool {
                         var rets []TType
                         rets = append(rets, tu)
                         ctor := functionType(pts, rets)
-                        declare(c, d.enumVariants[j].name, ctor)
+                        declareEnumVariant(c, d.enumName, d.enumVariants[j].name, ctor)
                     } else {
-                        declare(c, d.enumVariants[j].name, tu)
+                        declareEnumVariant(c, d.enumName, d.enumVariants[j].name, tu)
                     }
                 }
             } else {
@@ -2543,7 +2559,7 @@ pub fn checkProgram(c: *Checker, decls: []ast.Stmt) -> bool {
             }
             if !isTaggedUnion {
                 for j := 0; j < len(d.enumVariants); j = j + 1 {
-                    declare(c, d.enumVariants[j].name, builtinType("int"))
+                    declareEnumVariant(c, d.enumName, d.enumVariants[j].name, builtinType("int"))
                 }
             }
         } else if decl.kind == ast.ST_SERVICE {

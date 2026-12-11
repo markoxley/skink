@@ -2305,6 +2305,23 @@ fn mapStringDeclHasKeyTU2(m: map[string]ast.Decl, key: string) -> bool {
     return str.Len(v.enumName) > 0
 }
 
+// tuVariantOwnedBy reports whether the bare tagged-union variant key belongs
+// to an enum in moduleName. Variant spellings are globally unique across a
+// compilation, so once ownership is verified the existing bare emitter key
+// is unambiguous; the module qualifier is a checker-level export spelling.
+fn tuVariantOwnedBy(cg: *CodeGen, variantName: string, moduleName: string) -> bool {
+    if !mapStringDeclHasKeyTU2(cg.tuVariantDecl, variantName) {
+        return false
+    }
+    d := cg.tuVariantDecl[variantName]
+    enumDot := str.IndexOf(d.enumName, ".")
+    if enumDot <= 0 {
+        return false
+    }
+    ownerModule := str.Substr(d.enumName, 0, enumDot)
+    return str.Equal(ownerModule, moduleName)
+}
+
 // tuVariantIndex returns the index of variant `vname` in decl d, or -1.
 fn tuVariantIndex(d: ast.Decl, vname: string) -> int {
     i := 0
@@ -11189,6 +11206,26 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
     receiverExpr := fnExpr.fieldTarget[0]
     methodName := fnExpr.fieldName
 
+    // Module-qualified tagged-union constructors (helper.Some(x)) are not
+    // functions in fnRetTypes, but their checker type is TK_FUNCTION. Handle
+    // them before the closure-field fast path so that type does not cause the
+    // module qualifier to be emitted as a closure value.
+    if receiverExpr.kind == ast.EX_IDENT {
+        receiverName := receiverExpr.ident
+        _, isLocal := lookupVar(cg, receiverName)
+        isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverName)
+        if !isLocal && !isGlobal {
+            resolvedModule := resolveImportAliasCG(cg, receiverName)
+            if tuVariantOwnedBy(cg, methodName, resolvedModule) {
+                d := cg.tuVariantDecl[methodName]
+                vidx := cg.tuVariantIdx[methodName]
+                if len(d.enumVariants[vidx].payloads) > 0 {
+                    return emitTUCtor(cg, methodName, e.callArgs)
+                }
+            }
+        }
+    }
+
     // A fn-typed struct field invoked as obj.f(args): the checker only
     // records the field access's semantic type in the field-closure
     // branch, so TK_FUNCTION here unambiguously means "call the stored
@@ -11725,8 +11762,29 @@ fn emitIndexExpr(cg: *CodeGen, e: ast.Expr) -> string {
 
 // emitFieldAccessExpr handles struct field access.
 fn emitFieldAccessExpr(cg: *CodeGen, e: ast.Expr) -> string {
-    target := emitExpression(cg, e.fieldTarget[0])
     fieldName := e.fieldName
+
+    // A module-qualified payload-less tagged-union variant (helper.None) is
+    // a value, not a struct field. Resolve it before evaluating the module
+    // identifier as if it were a runtime value. Ownership is checked before
+    // using the bare variant key so one module cannot hijack another's export.
+    if e.fieldTarget[0].kind == ast.EX_IDENT {
+        receiverName := e.fieldTarget[0].ident
+        _, isLocal := lookupVar(cg, receiverName)
+        isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverName)
+        if !isLocal && !isGlobal {
+            resolvedModule := resolveImportAliasCG(cg, receiverName)
+            if tuVariantOwnedBy(cg, fieldName, resolvedModule) {
+                d := cg.tuVariantDecl[fieldName]
+                vidx := cg.tuVariantIdx[fieldName]
+                if len(d.enumVariants[vidx].payloads) == 0 {
+                    return emitTUBareVariant(cg, fieldName)
+                }
+            }
+        }
+    }
+
+    target := emitExpression(cg, e.fieldTarget[0])
 
     // Get the struct type of the receiver
     leftType := exprLLType(cg, e.fieldTarget[0])

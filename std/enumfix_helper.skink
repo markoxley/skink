@@ -1,0 +1,33 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/enumfix_helper.skink
+// Purpose: Helper module for the cross-module simple-enum regression
+//          test (compiler_fixes_test.TestCrossModuleSimpleEnumVariant).
+//          Its payload-free variants are intentionally referenced through
+//          the module-qualified spelling by the importing test.
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module enumfix_helper
+
+// CrossKind is a payload-free enum whose variants lower to integer
+// constants. Payload-free variants are the case affected by exact
+// module-qualified export resolution.
+pub enum CrossKind {
+    EnumCrossAlpha
+    EnumCrossBeta
+}
+
+// CrossShape is a tagged union with both payload-carrying and empty
+// variants. It verifies that qualified tagged-union constructors and values
+// follow the same module-export rules as payload-free enum constants.
+pub enum CrossShape {
+    EnumCrossCircle(float)
+    EnumCrossEmpty
+}
