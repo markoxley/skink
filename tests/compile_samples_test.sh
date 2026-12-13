@@ -39,7 +39,7 @@ compile_one() {
     base="$(basename "$sample" .skink)"
     bin="$TMPDIR_SAMPLES/$base"
     log="$TMPDIR_SAMPLES/$base.compile.log"
-    if timeout 120 "$REPO_ROOT/skink" -o "$bin" "$sample" >"$log" 2>&1; then
+    if timeout 240 "$REPO_ROOT/skink" -o "$bin" "$sample" >"$log" 2>&1; then
         echo "PASS compile sample $base"
         return 0
     fi

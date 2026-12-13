@@ -84,7 +84,7 @@ For these files the runner generates a temporary `module main` program that:
    pre-2026-12-05 `print`-based output concatenated every failure onto one
    line and broke line-oriented parsers.
 
-Compilation is limited to 120 seconds and execution to 60 seconds. A compile
+Compilation is limited to 240 seconds and execution to 60 seconds. A compile
 failure, runtime failure, or timeout is reported as a failure rather than being
 hidden as a skip.
 

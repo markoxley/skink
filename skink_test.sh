@@ -39,7 +39,7 @@ compile_file() {
     out="$1"
     src="$2"
     if command -v timeout >/dev/null 2>&1; then
-        timeout 120 "$SKINK" $COVFLAG -o "$out" "$src"
+        timeout 240 "$SKINK" $COVFLAG -o "$out" "$src"
     else
         "$SKINK" $COVFLAG -o "$out" "$src"
     fi

@@ -296,14 +296,12 @@ The #161 items are resolved, closing the documented workarounds:
 - **Fix:** bitwise and shift results are wrapped in `emitNarrowIntResult` exactly like arithmetic. Operating wide and truncating matches C integer-promotion semantics (the shift-count guard limit is the wide width's, as in C).
 - **Regression:** `std/compiler_narrow_int_test.skink` (`int16(100) >> 2`, `uint8(128) >> 1`) — compile-failures before the fix, green after; full `compiler_semantics_test` suite (which embedded the same pattern) restored to green.
 
-## #169 — passByRef struct receivers in spawn thunks leak retained fields — OPEN (tracked, bounded)
+## #169 — passByRef struct receivers in spawn thunks leak retained fields — FIXED 2026-12-13
 
 - **Severity:** low — bounded leak in a narrow pattern: `spawn` of a method value whose receiver is a pass-by-value struct with reference-counted fields.
-- **Status:** OPEN — documented in `std/emitter.skink` (~line 12744). The thunk releases per-argument references correctly, but the passByRef struct receiver's retained FIELDS need a field-by-field walk that the thunk text stream cannot emit cheaply.
-- **Impact:** objects reachable only through such a receiver leak for process lifetime; the cycle collector cannot help because the surplus refcount makes them look externally rooted.
-- **Workaround:** spawn closures capturing pointer receivers (`*T`) rather than value receivers, or pass the receiver as an explicit pointer argument.
-- **Why deferred:** outside the 2026-12-04 review scope; the fix requires emitting a type-driven field-release walk inside spawn thunk synthesis. Tracked here per the review's "deferred items need tracking" requirement.
-- **Assessment (2026-12-11):** feasibility re-examined. The correct fix is a recursive field walk — heap-typed fields of the packed struct must each be GEP'd, loaded, and released inside the thunk, including nested struct-by-value fields and arrays — with exact ARC balance. The correctness risk is asymmetric: a wrong walk introduces double-free or use-after-free *in concurrent code* (far worse than the bounded leak), and the pattern itself is narrow (value-receiver struct method values passed to spawn) with clean workarounds. Decision: remains OPEN and tracked; the walk is implementable but should be undertaken as a dedicated change with targeted ownership tests, not folded into unrelated work.
+- **Root cause:** spawn thunk synthesis retained every heap-typed field while packing a pass-by-value struct receiver, but the thunk epilogue skipped teardown for passByRef composite arguments. Scalar heap arguments were released correctly; struct fields needed the same type-driven recursive walk used by ordinary struct scope teardown.
+- **Fix:** `std/emitter.skink` now emits a text-stream equivalent of `emitReleaseStructHeapFields` for spawn thunks. `spawnStructHeapFieldReleaseIR` walks heap-typed fields recursively (using nested destructor trampolines where present) and `spawnReleaseHeapValueIR` releases each field after bitcasting non-`i8*` values for `Skink_rc_release`. `emitSpawnStmt` invokes the walk for passByRef composite arguments before releasing the argument pack.
+- **Regression:** `std/compiler_spawn_receiver_test.skink` (`TestSpawnValueReceiverReleasesFields`, `TestSpawnNestedValueReceiverReleasesFields`) compares spawned value receivers against no-spawn controls using `Skink_rc_live_objects`; both tests fail on the old emitter with one or more surplus live objects and pass after the fix.
 
 ## #170 — time.Duration float accessors truncate to integer units — FIXED 2026-12-05
 

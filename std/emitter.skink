@@ -12572,6 +12572,78 @@ fn emitMatchStmt(cg: *CodeGen, stmt: ast.Stmt) {
 // emitSpawnStmt handles: spawn funcCall(args...)
 // It generates a thunk function that unpacks a struct of arguments and calls
 // the spawned function, then calls Skink_spawn to run it in a detached thread.
+// spawnReleaseHeapValueIR returns LLVM IR releasing one heap-typed value
+// inside a generated spawn thunk. Thunks are assembled as text rather than
+// emitted into the current function stream, so emitRelease cannot be used
+// directly. Register allocation through nextReg is still safe: LLVM register
+// names are function-local and the counter need only make each name unique.
+fn spawnReleaseHeapValueIR(cg: *CodeGen, reg: string, llType: string) -> string {
+    if !isHeapLLType(llType) || str.Equal(reg, "0") || str.Equal(reg, "null") {
+        return ""
+    }
+    src := reg
+    out := ""
+    if !str.Equal(llType, "i8*") {
+        src = nextReg(cg)
+        out = str.Concat(out, "  " + src + " = bitcast " + llType + " " + reg + " to i8*\n")
+    }
+    out = str.Concat(out, "  call void @Skink_rc_release(i8* " + src + ")\n")
+    return out
+}
+
+// spawnStructHeapFieldReleaseIR returns LLVM IR releasing every RC-managed
+// field of a struct-by-value stored at allocaReg inside a spawn thunk. It
+// mirrors emitReleaseStructHeapFields — including recursion into nested
+// struct-by-value fields and use of a nested destructor trampoline where
+// one exists — but emits to a string because spawn thunks are synthesized
+// out-of-line in the thunk text stream. This is the teardown half of the
+// emitRetainStructHeapFields call made when a pass-by-value receiver is
+// packed for spawn (comp_error.md #169).
+fn spawnStructHeapFieldReleaseIR(cg: *CodeGen, allocaReg: string, structLLType: string) -> string {
+    if str.Equal(allocaReg, "") || str.Equal(allocaReg, "0") {
+        return ""
+    }
+    if !str.StartsWith(structLLType, "%struct.") && !str.StartsWith(structLLType, "%map_") && !str.StartsWith(structLLType, "%set.") {
+        return ""
+    }
+    if str.EndsWith(structLLType, "*") {
+        return ""
+    }
+    layout := cg.structLayouts[structLLKey(structLLType)]
+    if str.Len(layout.llType) == 0 {
+        return ""
+    }
+    out := ""
+    structPtrType := str.Concat(structLLType, "*")
+    j := 0
+    for j < len(layout.fields) {
+        fieldType := layout.fieldTypes[j]
+        if isHeapLLType(fieldType) {
+            fieldPtr := nextReg(cg)
+            fieldVal := nextReg(cg)
+            idx := strconv.Itoa(j)
+            out = str.Concat(out, "  " + fieldPtr + " = getelementptr inbounds " + structLLType + ", " + structPtrType + " " + allocaReg + ", i32 0, i32 " + idx + "\n")
+            out = str.Concat(out, "  " + fieldVal + " = load " + fieldType + ", " + fieldType + "* " + fieldPtr + "\n")
+            out = str.Concat(out, spawnReleaseHeapValueIR(cg, fieldVal, fieldType))
+        } else if str.StartsWith(fieldType, "%struct.") && !str.EndsWith(fieldType, "*") {
+            fieldPtr := nextReg(cg)
+            idx := strconv.Itoa(j)
+            out = str.Concat(out, "  " + fieldPtr + " = getelementptr inbounds " + structLLType + ", " + structPtrType + " " + allocaReg + ", i32 0, i32 " + idx + "\n")
+            nestedLayout := cg.structLayouts[structLLKey(fieldType)]
+            if str.Len(nestedLayout.llType) > 0 && structHasDtorTrampoline(cg, nestedLayout) {
+                nestedDtorName := str.Concat(str.Substr(nestedLayout.llType, str.Len("%struct."), str.Len(nestedLayout.llType) - str.Len("%struct.")), "__dtor")
+                fieldRaw := nextReg(cg)
+                out = str.Concat(out, "  " + fieldRaw + " = bitcast " + fieldType + "* " + fieldPtr + " to i8*\n")
+                out = str.Concat(out, "  call void @" + nestedDtorName + "(i8* " + fieldRaw + ")\n")
+            } else {
+                out = str.Concat(out, spawnStructHeapFieldReleaseIR(cg, fieldPtr, fieldType))
+            }
+        }
+        j = j + 1
+    }
+    return out
+}
+
 fn emitSpawnStmt(cg: *CodeGen, stmt: ast.Stmt) {
     if len(stmt.spawnCall) == 0 {
         return
@@ -12813,11 +12885,13 @@ fn emitSpawnStmt(cg: *CodeGen, stmt: ast.Stmt) {
     // Release the per-argument references that emitSpawnStmt retained
     // into the pack — the callee treats parameters as borrowed (params
     // are never released inside the callee), so the thunk owns them.
-    // passByRef struct receivers still leak their retained fields
-    // (pre-existing; their release needs a field walk we can't emit
-    // into the thunk text stream cheaply).
+    // passByRef struct receivers were packed by value after retaining
+    // every heap field recursively; release that same field tree in the
+    // thunk before releasing the argument pack (comp_error.md #169).
     for i := 0; i < nArgs; i = i + 1 {
-        if !passByRef[i] && isHeapLLType(argTypes[i]) {
+        if passByRef[i] && isCompositeType(argTypes[i]) && !str.EndsWith(argTypes[i], "*") {
+            thunkParts = append(thunkParts, spawnStructHeapFieldReleaseIR(cg, "%a" + strconv.Itoa(i), argTypes[i]))
+        } else if !passByRef[i] && isHeapLLType(argTypes[i]) {
             vname := "%v" + strconv.Itoa(i)
             if str.Equal(argTypes[i], "i8*") {
                 thunkParts = append(thunkParts, "  call void @Skink_rc_release(i8* " + vname + ")\n")

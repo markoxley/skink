@@ -1,0 +1,173 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/compiler_spawn_receiver_test.skink
+// Purpose: Regression tests for spawn thunk ownership of pass-by-value
+//          struct receivers (comp_error.md #169).
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module compiler_spawn_receiver_test
+
+import "testing"
+import "std/time"
+import "std/str"
+import "std/strconv"
+
+// Skink_rc_live_objects returns the number of RC-managed blocks currently
+// allocated; it is the runtime leak probe used by this regression test.
+extern fn Skink_rc_live_objects() -> int64
+
+// spawnValueReceiver exercises a method whose receiver is a struct value
+// (not a pointer) and whose fields are RC-managed. spawn packs a copy of
+// the receiver for the worker, so the copy owns the retained fields and
+// must release them when the thunk finishes.
+struct spawnValueReceiver {
+    name: string
+    nums: []int
+    done: chan<int>
+
+    // Run signals completion. The value receiver is intentional: it is
+    // the regression shape for comp_error.md #169.
+    pub fn Run(self: spawnValueReceiver) {
+        self.done <- len(self.name) + len(self.nums)
+    }
+}
+
+// spawnValueDone carries the worker result back to the test.
+var spawnValueDone chan<int>
+
+// spawnValueStart confines the original receiver to a short-lived frame.
+// When it returns, only the spawn thunk's packed copy should still own
+// references created for the copy.
+fn spawnValueStart() {
+    var v spawnValueReceiver
+    v.name = str.Concat("spawn", strconv.Itoa(123456789))
+    v.nums = []int{1, 2, 3}
+    v.done = spawnValueDone
+    spawn v.Run()
+    // Clear the original field ownership after the spawn pack has been
+    // copied. This leaves the thunk copy as the only owner that can keep
+    // the concatenated string alive, making the leak observable as a
+    // live-object count delta.
+    v.name = ""
+}
+
+// spawnValueNoSpawn constructs and destroys the same value-receiver shape
+// without spawning it. Comparing against this control isolates the extra
+// ownership retained by the spawn thunk from any independent ownership
+// behavior of ordinary by-value struct locals. Both helpers clear the
+// original string field so the control itself does not keep the object alive.
+fn spawnValueNoSpawn() {
+    var v spawnValueReceiver
+    v.name = str.Concat("spawn", strconv.Itoa(123456789))
+    v.nums = []int{1, 2, 3}
+    v.done = spawnValueDone
+    v.name = ""
+}
+
+
+// waitForLiveObjects polls until the runtime live-object count reaches
+// target or a short timeout expires. Spawn thunk teardown happens after the
+// worker method sends its result, so polling avoids a fragile fixed-size
+// race while still bounding the test on implementations that leak.
+fn waitForLiveObjects(target: int64) -> int64 {
+    for i := 0; i < 100; i = i + 1 {
+        current := Skink_rc_live_objects()
+        if current <= target {
+            return current
+        }
+        time.SleepMs(10)
+    }
+    return Skink_rc_live_objects()
+}
+
+// TestSpawnValueReceiverReleasesFields guards comp_error.md #169: retained
+// fields of a pass-by-value struct receiver packed into a spawn thunk must
+// be released when the thunk completes. On the old emitter the thunk
+// skipped passByRef teardown entirely, so the spawned case retained its
+// string and slice backing objects beyond the no-spawn control.
+pub fn TestSpawnValueReceiverReleasesFields() {
+    spawnValueDone = make(chan<int>)
+
+    controlBefore := Skink_rc_live_objects()
+    spawnValueNoSpawn()
+    controlDelta := Skink_rc_live_objects() - controlBefore
+
+    before := Skink_rc_live_objects()
+    spawnValueStart()
+    got := <-spawnValueDone
+    testing.AssertEqualInt(17, got, "spawned value receiver method result")
+    // The result is sent before the thunk epilogue runs, so poll for the
+    // detached worker's ownership teardown instead of assuming a fixed delay.
+    expectedLive := before + controlDelta
+    actualLive := waitForLiveObjects(expectedLive)
+    spawnDelta := actualLive - before
+    testing.AssertEqualInt(int(controlDelta), int(spawnDelta), "pass-by-value spawn receiver leaked retained fields")
+}
+
+// spawnNestedInner is a struct-by-value field containing an RC-managed
+// string, exercising recursive field teardown inside the packed receiver.
+struct spawnNestedInner {
+    name: string
+}
+
+// spawnNestedReceiver nests heap ownership one struct level below the
+// pass-by-value receiver.
+struct spawnNestedReceiver {
+    inner: spawnNestedInner
+    done: chan<int>
+
+    // Run signals the nested string length through the channel.
+    pub fn Run(self: spawnNestedReceiver) {
+        self.done <- len(self.inner.name)
+    }
+}
+
+// spawnNestedDone carries the nested-receiver worker result.
+var spawnNestedDone chan<int>
+
+// spawnNestedStart spawns a pass-by-value receiver with a nested struct
+// field, then clears the original nested string ownership.
+fn spawnNestedStart() {
+    var v spawnNestedReceiver
+    v.inner.name = str.Concat("nested", strconv.Itoa(1234567))
+    v.done = spawnNestedDone
+    spawn v.Run()
+    v.inner.name = ""
+}
+
+// spawnNestedNoSpawn is the no-spawn control for the nested-receiver test.
+fn spawnNestedNoSpawn() {
+    var v spawnNestedReceiver
+    v.inner.name = str.Concat("nested", strconv.Itoa(1234567))
+    v.done = spawnNestedDone
+    v.inner.name = ""
+}
+
+// TestSpawnNestedValueReceiverReleasesFields extends the comp_error.md
+// #169 regression to a heap-managed field nested inside a struct-by-value
+// field of the packed receiver.
+pub fn TestSpawnNestedValueReceiverReleasesFields() {
+    spawnNestedDone = make(chan<int>)
+
+    controlBefore := Skink_rc_live_objects()
+    spawnNestedNoSpawn()
+    controlDelta := Skink_rc_live_objects() - controlBefore
+
+    before := Skink_rc_live_objects()
+    spawnNestedStart()
+    got := <-spawnNestedDone
+    testing.AssertEqualInt(13, got, "spawned nested value receiver method result")
+    expectedLive := before + controlDelta
+    actualLive := waitForLiveObjects(expectedLive)
+    spawnDelta := actualLive - before
+    testing.AssertEqualInt(int(controlDelta), int(spawnDelta), "nested pass-by-value spawn receiver leaked retained fields")
+}
