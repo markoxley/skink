@@ -18,6 +18,7 @@ module tensor
 import "std/math"
 import "std/libc"
 import "std/time"
+import "std/errors"
 
 var prngSeed = int64(0)
 
@@ -572,28 +573,205 @@ pub fn Cross(a: Tensor, b: Tensor) -> Tensor {
     return result
 }
 
-// Eigenvalues computes eigenvalues of a 2x2 matrix.
-// Returns a 2-element tensor with the eigenvalues.
-// Panics when the discriminant is negative (complex eigenvalues).
-pub fn Eigenvalues(t: Tensor) -> Tensor {
-    if t.rank != 2 || t.shape[0] != 2 || t.shape[1] != 2 {
-        panic("Eigenvalues: only 2x2 matrices are supported")
+// eigenQRDecompose factors the n x n row-major matrix a into q * r.
+// q and r must be caller-provided n*n arrays. The implementation uses
+// Givens rotations, which is stable for the small/medium dense matrices
+// this tensor module targets and avoids a native LAPACK dependency.
+fn eigenQRDecompose(a: []float, n: int, q: []float, r: []float) {
+    for i := 0; i < n*n; i = i + 1 {
+        r[i] = a[i]
+        q[i] = 0.0
     }
-    a := t.data[0]
-    b := t.data[1]
-    c := t.data[2]
-    d := t.data[3]
-    trace := a + d
-    det := a * d - b * c
-    disc := trace * trace - 4.0 * det
-    if disc < 0.0 {
-        panic("Eigenvalues: complex eigenvalues are not supported")
+    for i := 0; i < n; i = i + 1 {
+        q[i*n+i] = 1.0
     }
-    sq := math.Sqrt(disc)
-    result := Zeros([2])
-    result.data[0] = (trace + sq) / 2.0
-    result.data[1] = (trace - sq) / 2.0
-    return result
+    for col := 0; col < n - 1; col = col + 1 {
+        for row := col + 1; row < n; row = row + 1 {
+            a0 := r[col*n+col]
+            b0 := r[row*n+col]
+            if math.Abs(b0) <= 1.0e-300 {
+                continue
+            }
+            norm := math.Sqrt(a0*a0 + b0*b0)
+            c := a0 / norm
+            s := b0 / norm
+            for j := col; j < n; j = j + 1 {
+                x := r[col*n+j]
+                y := r[row*n+j]
+                r[col*n+j] = c*x + s*y
+                r[row*n+j] = c*y - s*x
+            }
+            // Accumulate Q on the right so Q*R reproduces the input.
+            for i := 0; i < n; i = i + 1 {
+                x := q[i*n+col]
+                y := q[i*n+row]
+                q[i*n+col] = c*x + s*y
+                q[i*n+row] = c*y - s*x
+            }
+        }
+    }
+}
+
+// eigenMatMul multiplies n x n row-major matrices a and b into out.
+fn eigenMatMul(a: []float, b: []float, out: []float, n: int) {
+    for i := 0; i < n; i = i + 1 {
+        for j := 0; j < n; j = j + 1 {
+            sum := 0.0
+            for k := 0; k < n; k = k + 1 {
+                sum = sum + a[i*n+k] * b[k*n+j]
+            }
+            out[i*n+j] = sum
+        }
+    }
+}
+
+// eigenSortAscending insertion-sorts a small eigenvalue vector so the
+// public result order is deterministic rather than QR-deflation order.
+fn eigenSortAscending(vals: []float) {
+    for i := 1; i < len(vals); i = i + 1 {
+        v := vals[i]
+        j := i - 1
+        for j >= 0 && vals[j] > v {
+            vals[j+1] = vals[j]
+            j = j - 1
+        }
+        vals[j+1] = v
+    }
+}
+
+// Eigenvalues computes the eigenvalues of a real square NxN matrix whose
+// eigenvalues are all real. It returns (values, error): values is an
+// N-element tensor sorted in ascending order on success. If the matrix is
+// not square, has a complex-conjugate eigenvalue pair, or the shifted QR
+// iteration does not converge, the error is non-empty; Eigenvalues never
+// panics for those mathematical inputs.
+//
+// Numerical method: a real shifted QR iteration with Wilkinson shifts.
+// The implementation deliberately does not expose or synthesize complex
+// eigenvalues — matrices whose Schur form would require a complex pair
+// produce an error instead, as documented above.
+pub fn Eigenvalues(t: Tensor) -> (Tensor, errors.Error) {
+    if t.rank != 2 || t.shape[0] != t.shape[1] {
+        return t, errors.New("Eigenvalues: matrix must be square")
+    }
+    n := t.shape[0]
+    if n <= 0 {
+        return t, errors.New("Eigenvalues: matrix must be non-empty")
+    }
+
+    // Work on a copy: QR iteration is a similarity transformation and is
+    // destructive to its input matrix.
+    work := make([]float, n*n)
+    for i := 0; i < n*n; i = i + 1 {
+        work[i] = t.data[i]
+    }
+    vals := make([]float, n)
+    sub := make([]float, n*n)
+    q := make([]float, n*n)
+    r := make([]float, n*n)
+    prod := make([]float, n*n)
+
+    remaining := n
+    iterations := 0
+    maxIterations := 1000
+    for remaining > 2 {
+        bottom := remaining - 1
+        prev := remaining - 2
+        scale := math.Max(1.0, math.Max(math.Abs(work[bottom*n+bottom]), math.Abs(work[prev*n+prev])))
+        if math.Abs(work[bottom*n+prev]) <= 1.0e-12 * scale {
+            // The bottom row has deflated: its diagonal entry is a real
+            // eigenvalue and the remaining leading principal submatrix can
+            // be processed independently.
+            vals[bottom] = work[bottom*n+bottom]
+            remaining = remaining - 1
+            iterations = 0
+            continue
+        }
+        if iterations >= maxIterations {
+            return t, errors.New("Eigenvalues: QR iteration did not converge; matrix may have complex eigenvalues")
+        }
+
+        // Wilkinson shift from the trailing 2x2 block. When that block's
+        // eigenvalues are complex, use its bottom-right entry as a real
+        // shift; such systems are expected not to converge and are reported
+        // as errors rather than represented as complex numbers.
+        a11 := work[prev*n+prev]
+        a12 := work[prev*n+bottom]
+        a21 := work[bottom*n+prev]
+        a22 := work[bottom*n+bottom]
+        halfTrace := (a11 + a22) / 2.0
+        disc := (a11 - a22) * (a11 - a22) / 4.0 + a12*a21
+        shift := a22
+        if disc >= 0.0 {
+            root := math.Sqrt(disc)
+            lam1 := halfTrace + root
+            lam2 := halfTrace - root
+            if math.Abs(lam1 - a22) <= math.Abs(lam2 - a22) {
+                shift = lam1
+            } else {
+                shift = lam2
+            }
+        }
+
+        // Copy the active leading submatrix, subtract the shift, factor it,
+        // and form R*Q + shift*I. Because A-shift*I = Q*R, this is the
+        // similarity transform Q^-1*A*Q and preserves eigenvalues.
+        for i := 0; i < remaining; i = i + 1 {
+            for j := 0; j < remaining; j = j + 1 {
+                v := work[i*n+j]
+                if i == j {
+                    v = v - shift
+                }
+                sub[i*remaining+j] = v
+            }
+        }
+        eigenQRDecompose(sub, remaining, q, r)
+        eigenMatMul(r, q, prod, remaining)
+        for i := 0; i < remaining; i = i + 1 {
+            for j := 0; j < remaining; j = j + 1 {
+                v := prod[i*remaining+j]
+                if i == j {
+                    v = v + shift
+                }
+                work[i*n+j] = v
+            }
+        }
+        iterations = iterations + 1
+    }
+
+    if remaining == 2 {
+        // At a 2x2 active block the eigenvalues can be computed directly.
+        // A negative discriminant is exactly the complex-pair case the API
+        // reports as an error instead of inventing a complex result type.
+        a := work[0]
+        b := work[1]
+        c := work[n]
+        d := work[n+1]
+        trace := a + d
+        det := a*d - b*c
+        disc := trace*trace - 4.0*det
+        tol := 1.0e-12 * math.Max(1.0, math.Max(math.Abs(trace), math.Abs(det)))
+        if disc < 0.0 - tol {
+            return t, errors.New("Eigenvalues: complex eigenvalues are not supported")
+        }
+        if disc < 0.0 {
+            disc = 0.0
+        }
+        sq := math.Sqrt(disc)
+        vals[0] = (trace - sq) / 2.0
+        vals[1] = (trace + sq) / 2.0
+    } else if remaining == 1 {
+        vals[0] = work[0]
+    }
+
+    eigenSortAscending(vals)
+    shape := make([]int, 1)
+    shape[0] = n
+    result := Zeros(shape)
+    for i := 0; i < n; i = i + 1 {
+        result.data[i] = vals[i]
+    }
+    return result, errors.None()
 }
 
 // LSTM is a multi-layer LSTM with a final linear output layer.
