@@ -77,7 +77,7 @@ Returns "unknown" inside generic functions where T is a type parameter. This is 
 These are additional features that need to be implemented as part of the standard library
 
 - [x] Simple neural network module to allow people to rapidly spin up a ANN. This is for a single hidden layer network, nothing fancy. — `std/nn.skink`
-- [ ] Bindings for OpenCV — deferred (requires C library dependencies)
+- [x] Bindings for OpenCV — done in `markoxley/skink-cv` (the `ocv/` backend covers the vision pipeline end to end; see its `ocv/README.md` coverage table)
 - [x] Prose like nlp processing. We will call this lib nlp. This library must duplicate all the functionality of the Prose module for Go — `std/nlp.skink` (tokenization, sentence segmentation, POS tagging)
 - [x] Benchmarking - We need the test lib to be able to benchmark as welll as test — `std/benchmark.skink` enhanced with Elapsed/PerOp/Report
 - [x] Prolog style predicates — `std/logic.skink` (unification, facts, rules, backtracking)
