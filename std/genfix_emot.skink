@@ -1,0 +1,52 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/genfix_emot.skink
+// Purpose: Regression helper for the cross-module generic method-receiver
+//          miscompile (see compiler_fixes_test.skink
+//          TestGlobalGenericMethodReceiver). Mirrors the skink-vox
+//          emoticon module shape: a package-level monomorphized generic
+//          container populated and queried through the module's own
+//          functions. Not part of the public stdlib API.
+//
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module genfix_emot
+
+import "std/hashmap"
+
+// emotSet is the package-level generic container whose method calls must
+// keep their receiver when compiled inside this (non-main) module.
+var emotSet = hashmap.New<string, int>()
+var loaded = false
+
+// ensure lazily populates the set, mirroring vox's internal/emoticon.
+fn ensure() {
+    if loaded {
+        return
+    }
+    emotSet.Put(":-)", 1)
+    emotSet.Put(":(", 1)
+    emotSet.Put("8-D", 1)
+    loaded = true
+}
+
+// Is reports membership, forcing the lazy population on first use.
+pub fn Is(s: string) -> bool {
+    ensure()
+    return emotSet.Has(s)
+}
+
+// Count exposes the number of inserted keys for the regression test.
+pub fn Count() -> int {
+    ensure()
+    return emotSet.Len()
+}

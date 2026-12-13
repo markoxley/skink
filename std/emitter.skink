@@ -879,6 +879,25 @@ fn lookupVar(cg: *CodeGen, name: string) -> (ScopeVar, bool) {
     return ScopeVar{}, false
 }
 
+// isGlobalVarCG reports whether name refers to a package-level variable,
+// checking both the bare spelling and the current-module-qualified key.
+// Non-main modules register globals under "module.name", so a bare-only
+// check misclassifies a same-module global as a module qualifier: the
+// receiver of a method call was then dropped from the emitted call and
+// the arguments shifted into the receiver slot (vox emoticon crash).
+fn isGlobalVarCG(cg: *CodeGen, name: string) -> bool {
+    if mapStringStringHasKeyCG(cg.globalVarTypes, name) {
+        return true
+    }
+    if str.Len(cg.currentModule) > 0 {
+        qn := str.Concat(str.Concat(cg.currentModule, "."), name)
+        if mapStringStringHasKeyCG(cg.globalVarTypes, qn) {
+            return true
+        }
+    }
+    return false
+}
+
 // markBorrowed marks a variable as borrowed (its address was taken via &var
 // or it was passed by pointer to another function). Borrowed variables are
 // not released at scope exit to avoid use-after-free.
@@ -11049,7 +11068,7 @@ fn resolveMethodCallFnName(cg: *CodeGen, fnExpr: ast.Expr) -> (string, bool) {
         isMonoModule := false
         if receiverExpr.kind == ast.EX_IDENT {
             _, isLocal := lookupVar(cg, receiverExpr.ident)
-            isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverExpr.ident)
+            isGlobal := isGlobalVarCG(cg, receiverExpr.ident)
             if !isLocal && !isGlobal {
                 isMonoModule = true
             }
@@ -11142,7 +11161,7 @@ fn resolveMethodCallFnName(cg: *CodeGen, fnExpr: ast.Expr) -> (string, bool) {
     if receiverExpr.kind == ast.EX_IDENT {
         receiverName := receiverExpr.ident
         _, isLocal := lookupVar(cg, receiverName)
-        isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverName)
+        isGlobal := isGlobalVarCG(cg, receiverName)
         if !isLocal && !isGlobal {
             // Resolve import alias (e.g. "tsr" -> "tensor")
             resolvedModule := resolveImportAliasCG(cg, receiverName)
@@ -11213,7 +11232,7 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
     if receiverExpr.kind == ast.EX_IDENT {
         receiverName := receiverExpr.ident
         _, isLocal := lookupVar(cg, receiverName)
-        isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverName)
+        isGlobal := isGlobalVarCG(cg, receiverName)
         if !isLocal && !isGlobal {
             resolvedModule := resolveImportAliasCG(cg, receiverName)
             if tuVariantOwnedBy(cg, methodName, resolvedModule) {
@@ -11273,7 +11292,7 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
         if str.Len(recvName) > 0 {
             // Check both short and qualified names
             _, isLocal := lookupVar(cg, recvName)
-            isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, recvName)
+            isGlobal := isGlobalVarCG(cg, recvName)
             if !isLocal && !isGlobal {
                 // It's a module/type name — check if it's a ruleset
                 // by looking up the registerRule function
@@ -11771,7 +11790,7 @@ fn emitFieldAccessExpr(cg: *CodeGen, e: ast.Expr) -> string {
     if e.fieldTarget[0].kind == ast.EX_IDENT {
         receiverName := e.fieldTarget[0].ident
         _, isLocal := lookupVar(cg, receiverName)
-        isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverName)
+        isGlobal := isGlobalVarCG(cg, receiverName)
         if !isLocal && !isGlobal {
             resolvedModule := resolveImportAliasCG(cg, receiverName)
             if tuVariantOwnedBy(cg, fieldName, resolvedModule) {
@@ -11794,7 +11813,7 @@ fn emitFieldAccessExpr(cg: *CodeGen, e: ast.Expr) -> string {
         receiverName := e.fieldTarget[0].ident
         // Check if receiver is a module name (not a local variable)
         _, isLocal := lookupVar(cg, receiverName)
-        isGlobal := mapStringStringHasKeyCG(cg.globalVarTypes, receiverName)
+        isGlobal := isGlobalVarCG(cg, receiverName)
         if !isLocal && !isGlobal {
             // This is a module-qualified access: module.field
             qualifiedName := str.Concat(receiverName, str.Concat(".", fieldName))
