@@ -23,6 +23,26 @@ extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
 import "testing"
 
+// repeatedTestByte allocates count copies of value as a raw byte buffer.
+// The returned pointer is intentionally not NUL-terminated: callers pass
+// explicit lengths to the crypto APIs under test and free the buffer.
+fn repeatedTestByte(value: int, count: int) -> string {
+    buf := libc.malloc(count)
+    for i := 0; i < count; i = i + 1 {
+        Skink_mem_write_byte(buf, int64(i), value)
+    }
+    return buf
+}
+
+// sequenceTestByte allocates count bytes containing 1, 2, 3, ... count.
+fn sequenceTestByte(count: int) -> string {
+    buf := libc.malloc(count)
+    for i := 0; i < count; i = i + 1 {
+        Skink_mem_write_byte(buf, int64(i), i + 1)
+    }
+    return buf
+}
+
 // TestHexEncode verifies that HexEncode produces correct hex strings.
 pub fn TestHexEncode() {
     data := "ABC"
@@ -74,6 +94,126 @@ pub fn TestHmacSha256() {
     if str.Len(crypto.HexEncode(hmac, 32)) != 64 {
         Errorf("HmacSha256 hex should be 64 characters")
     }
+}
+
+
+// TestSha512FipsVectors verifies SHA-512 against the FIPS 180-4 /
+// RFC 4634 empty-string, abc, 448-bit alphabet, and million-'a' vectors.
+pub fn TestSha512FipsVectors() {
+    testing.AssertEqualString("cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e", crypto.HexEncode(crypto.Sha512(""), 64), "SHA-512 empty vector")
+    testing.AssertEqualString("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", crypto.HexEncode(crypto.Sha512("abc"), 64), "SHA-512 abc vector")
+    testing.AssertEqualString("204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445", crypto.HexEncode(crypto.Sha512("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), 64), "SHA-512 448-bit vector")
+    testing.AssertEqualString("e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b", crypto.HexEncode(crypto.Sha512(str.Repeat("a", 1000000)), 64), "SHA-512 million-a vector")
+}
+
+// TestSha512HexSmoke verifies the hex convenience wrapper has the
+// documented 128-character output shape.
+pub fn TestSha512HexSmoke() {
+    testing.AssertEqualInt(128, str.Len(crypto.Sha512Hex("hello")), "SHA512 hex length")
+}
+
+// TestSha512BytesBinary guards the explicit-length SHA-512 API: input
+// containing an interior NUL must hash all bytes, not a strlen prefix.
+pub fn TestSha512BytesBinary() {
+    b := libc.malloc(4)
+    Skink_mem_write_byte(b, int64(0), 97)
+    Skink_mem_write_byte(b, int64(1), 98)
+    Skink_mem_write_byte(b, int64(2), 0)
+    Skink_mem_write_byte(b, int64(3), 99)
+    full := crypto.Sha512Bytes(b, 4)
+    trunc := crypto.Sha512Bytes(b, 2)
+    testing.AssertTrue(!str.Equal(full, trunc), "NUL-containing SHA-512 input must differ from truncated")
+    libc.free(b)
+}
+
+// TestHmacSha512RFC4231 verifies HMAC-SHA512 against RFC 4231 test cases
+// 1-7, including the keys longer than the 128-byte SHA-512 HMAC block.
+pub fn TestHmacSha512RFC4231() {
+    key1 := repeatedTestByte(11, 20) // 0x0b x 20
+    testing.AssertEqualString("87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854", crypto.HexEncode(crypto.HmacSha512Bytes(key1, 20, "Hi There", 8), 64), "RFC4231 case 1")
+    libc.free(key1)
+
+    testing.AssertEqualString("164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737", crypto.HexEncode(crypto.HmacSha512("Jefe", "what do ya want for nothing?"), 64), "RFC4231 case 2")
+
+    key3 := repeatedTestByte(170, 20) // 0xaa x 20
+    data3 := repeatedTestByte(221, 50) // 0xdd x 50
+    testing.AssertEqualString("fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb", crypto.HexEncode(crypto.HmacSha512Bytes(key3, 20, data3, 50), 64), "RFC4231 case 3")
+    libc.free(key3)
+    libc.free(data3)
+
+    key4 := sequenceTestByte(25) // 0x01..0x19
+    data4 := repeatedTestByte(205, 50) // 0xcd x 50
+    testing.AssertEqualString("b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd", crypto.HexEncode(crypto.HmacSha512Bytes(key4, 25, data4, 50), 64), "RFC4231 case 4")
+    libc.free(key4)
+    libc.free(data4)
+
+    key5 := repeatedTestByte(12, 20) // 0x0c x 20
+    out5 := crypto.HexEncode(crypto.HmacSha512Bytes(key5, 20, "Test With Truncation", 20), 64)
+    testing.AssertEqualString("415fad6271580a531d4179bc891d87a6", str.Substr(out5, 0, 32), "RFC4231 case 5 truncated to 128 bits")
+    libc.free(key5)
+
+    key6 := repeatedTestByte(170, 131) // 0xaa x 131, longer than block size
+    testing.AssertEqualString("80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598", crypto.HexEncode(crypto.HmacSha512Bytes(key6, 131, "Test Using Larger Than Block-Size Key - Hash Key First", 54), 64), "RFC4231 case 6 long key")
+    libc.free(key6)
+
+    key7 := repeatedTestByte(170, 131)
+    data7 := "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+    testing.AssertEqualString("e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58", crypto.HexEncode(crypto.HmacSha512Bytes(key7, 131, data7, str.Len(data7)), 64), "RFC4231 case 7 long key and data")
+    libc.free(key7)
+}
+
+// TestHmacSha512BytesBinary guards the explicit-length HMAC-SHA512 API:
+// NUL bytes in either key or message are significant input bytes.
+pub fn TestHmacSha512BytesBinary() {
+    k := libc.malloc(4)
+    Skink_mem_write_byte(k, int64(0), 107)
+    Skink_mem_write_byte(k, int64(1), 0)
+    Skink_mem_write_byte(k, int64(2), 101)
+    Skink_mem_write_byte(k, int64(3), 121)
+    m := libc.malloc(4)
+    Skink_mem_write_byte(m, int64(0), 109)
+    Skink_mem_write_byte(m, int64(1), 0)
+    Skink_mem_write_byte(m, int64(2), 115)
+    Skink_mem_write_byte(m, int64(3), 103)
+    full := crypto.HmacSha512Bytes(k, 4, m, 4)
+    trunc := crypto.HmacSha512Bytes(k, 1, m, 1)
+    testing.AssertTrue(!str.Equal(full, trunc), "NUL-containing HMAC-SHA512 inputs must differ from truncated")
+    libc.free(k)
+    libc.free(m)
+}
+
+// TestPbkdf2Sha512Vectors verifies PBKDF2-HMAC-SHA512 against widely
+// cross-checked RFC 6070-shaped vectors. RFC 7914 publishes vectors only
+// for PBKDF2-HMAC-SHA256; the final two cases reuse RFC 7914's inputs
+// with independently computed SHA-512 outputs.
+pub fn TestPbkdf2Sha512Vectors() {
+    testing.AssertEqualString("867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce", crypto.HexEncode(crypto.Pbkdf2Sha512("password", "salt", 1, 64), 64), "PBKDF2-HMAC-SHA512 c=1")
+    testing.AssertEqualString("e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e", crypto.HexEncode(crypto.Pbkdf2Sha512("password", "salt", 2, 64), 64), "PBKDF2-HMAC-SHA512 c=2")
+    testing.AssertEqualString("d197b1b33db0143e018b12f3d1d1479e6cdebdcc97c5c0f87f6902e072f457b5143f30602641b3d55cd335988cb36b84376060ecd532e039b742a239434af2d5", crypto.HexEncode(crypto.Pbkdf2Sha512("password", "salt", 4096, 64), 64), "PBKDF2-HMAC-SHA512 c=4096")
+    testing.AssertEqualString("8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868c005174dc4ee71115b59f9e60cd9532fa33e0f75aefe30225c583a186cd82bd4daea9724a3d3b8", crypto.HexEncode(crypto.Pbkdf2Sha512("passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 64), 64), "PBKDF2-HMAC-SHA512 long password/salt")
+    testing.AssertEqualString("c74319d99499fc3e9013acff597c23c5baf0a0bec5634c46b8352b793e324723d55caa76b2b25c43402dcfdc06cdcf66f95b7d0429420b39520006749c51a04e", crypto.HexEncode(crypto.Pbkdf2Sha512("passwd", "salt", 1, 64), 64), "RFC7914-shaped passwd/salt input")
+}
+
+// TestPbkdf2Sha512BytesBinary verifies the explicit-length PBKDF2 API
+// treats NUL bytes in password and salt as significant input bytes.
+pub fn TestPbkdf2Sha512BytesBinary() {
+    p := libc.malloc(4)
+    Skink_mem_write_byte(p, int64(0), 112)
+    Skink_mem_write_byte(p, int64(1), 0)
+    Skink_mem_write_byte(p, int64(2), 119)
+    Skink_mem_write_byte(p, int64(3), 100)
+    s := libc.malloc(4)
+    Skink_mem_write_byte(s, int64(0), 115)
+    Skink_mem_write_byte(s, int64(1), 0)
+    Skink_mem_write_byte(s, int64(2), 97)
+    Skink_mem_write_byte(s, int64(3), 108)
+    full := crypto.Pbkdf2Sha512Bytes(p, 4, s, 4, 2, 64)
+    trunc := crypto.Pbkdf2Sha512Bytes(p, 1, s, 1, 2, 64)
+    testing.AssertTrue(!str.Equal(full, trunc), "NUL-containing PBKDF2 inputs must differ from truncated")
+    testing.AssertTrue(str.Equal(crypto.Pbkdf2Sha512Bytes(p, 4, s, 4, 0, 64), ""), "zero iterations must fail")
+    testing.AssertTrue(str.Equal(crypto.Pbkdf2Sha512Bytes(p, 4, s, 4, 2, 0), ""), "zero key length must fail")
+    libc.free(p)
+    libc.free(s)
 }
 
 // --- VULN-22 security regressions ---
