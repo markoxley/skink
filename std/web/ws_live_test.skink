@@ -1,0 +1,272 @@
+// File:    std/web/ws_live_test.skink
+// Purpose: Live end-to-end verification of the WebSocket module moved
+//          in per item 11 — a real HTTP upgrade to 101 Switching
+//          Protocols through the std/web hijack hook, then text and
+//          binary frames in both directions, a ping/pong round trip
+//          and a clean close, over a real TCP connection.
+module main
+
+import "std/web/ws"
+import "std/web/types"
+import "std/web/router"
+import "std/web/server"
+import "std/net"
+import "std/str"
+import "std/time"
+import "std/errors"
+import "std/libc"
+
+// Raw byte accessors for binary buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+var failures = 0
+
+fn check(ok: bool, what: string) {
+    if !ok {
+        println("FAIL:", what)
+        failures = failures + 1
+    }
+}
+
+const PORT = 18212
+
+fn wsEcho(ws: *ws.Conn) {
+    for {
+        f, err := ws.Read(ws)
+        if str.Len(err.message) > 0 {
+            ws.Close(ws)
+            return
+        }
+        if f.Op == ws.OP_CLOSE {
+            ws.Close(ws)
+            return
+        }
+        if f.Op == ws.OP_PING {
+            ws.Pong(ws, f.Data, f.Len)
+            continue
+        }
+        ws.Write(ws, f.Op, f.Data, f.Len)
+    }
+}
+
+// hWS mounts the WebSocket endpoint directly on the std/web pair.
+fn hWS(req: types.Request, res: *types.ResponseWriter) {
+    err := ws.Upgrade(req, res, wsEcho)
+    if str.Len(err.message) > 0 {
+        res.WriteHeader(400)
+    }
+}
+
+fn atoi(s: string) -> int {
+    n := 0
+    for i := 0; i < str.Len(s); i = i + 1 {
+        c := Skink_mem_byte(s, int64(i))
+        if c >= 48 && c <= 57 {
+            n = n * 10 + (c - 48)
+        }
+    }
+    return n
+}
+
+// statusLine extracts the numeric status.
+fn statusCode(resp: string) -> int {
+    if str.Len(resp) < 12 {
+        return -1
+    }
+    // "HTTP/1.1 NNN "
+    return atoi(str.Substr(resp, 9, 3))
+}
+
+// responseBody returns the text after the blank line.
+fn responseBody(resp: string) -> string {
+    idx := str.IndexOf(resp, "\r\n\r\n")
+    if idx < 0 {
+        return ""
+    }
+    return str.Substr(resp, idx + 4, str.Len(resp) - idx - 4)
+}
+
+// wsClient wraps a TCP conn for the handshake + frame IO.
+struct wsClient {
+    conn: net.Connection
+}
+
+fn wsDial(path: string) -> (wsClient, bool) {
+    var wc wsClient
+    conn, err := net.Connect("127.0.0.1", PORT)
+    if str.Len(err.message) > 0 {
+        return wc, false
+    }
+    conn.SetTimeout(5000)
+    wc.conn = conn
+    req := str.Concat("GET ", str.Concat(path,
+        str.Concat(" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "\r\nSec-WebSocket-Version: 13\r\n\r\n")))
+    conn.SendAll(req, str.Len(req))
+    // read the 101 response
+    resp := ""
+    for i := 0; i < 40; i = i + 1 {
+        ch, rerr := conn.Recv(4096)
+        if str.Len(rerr.message) > 0 {
+            return wc, false
+        }
+        resp = str.Concat(resp, ch)
+        if str.Contains(resp, "\r\n\r\n") {
+            break
+        }
+    }
+    if !str.Contains(resp, "101") || !str.Contains(resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+        println("bad ws handshake:", resp)
+        return wc, false
+    }
+    return wc, true
+}
+
+// wsSendMask sends a masked client frame.
+fn wsSendMask(c: *wsClient, op: int, data: string) {
+    n := str.Len(data)
+    hlen := 2
+    if n >= 126 {
+        hlen = 4
+    }
+    out := libc.malloc(hlen + 4 + n)
+    Skink_mem_write_byte(out, int64(0), 0x80 | op)
+    if n < 126 {
+        Skink_mem_write_byte(out, int64(1), 0x80 | n)
+    } else {
+        Skink_mem_write_byte(out, int64(1), 0x80 | 126)
+        Skink_mem_write_byte(out, int64(2), n >> 8)
+        Skink_mem_write_byte(out, int64(3), n & 255)
+    }
+    // fixed mask 0xAABBCCDD (test client)
+    Skink_mem_write_byte(out, int64(hlen), 0xAA)
+    Skink_mem_write_byte(out, int64(hlen + 1), 0xBB)
+    Skink_mem_write_byte(out, int64(hlen + 2), 0xCC)
+    Skink_mem_write_byte(out, int64(hlen + 3), 0xDD)
+    for i := 0; i < n; i = i + 1 {
+        mk := 0xAA
+        if i % 4 == 1 { mk = 0xBB }
+        if i % 4 == 2 { mk = 0xCC }
+        if i % 4 == 3 { mk = 0xDD }
+        Skink_mem_write_byte(out, int64(hlen + 4 + i), Skink_mem_byte(data, int64(i)) ^ mk)
+    }
+    c.conn.SendAll(out, hlen + 4 + n)
+    libc.free(out)
+}
+
+// readN reads exactly n bytes or reports failure. It uses Read with an
+// explicit byte count rather than Recv's string view: frame headers for
+// zero-length control messages contain a NUL length byte, and strlen-based
+// copying would mistake that valid protocol byte for end-of-data.
+fn readN(conn: *net.Connection, n: int) -> (string, bool) {
+    out := libc.malloc(n + 1)
+    have := 0
+    for have < n {
+        got := conn.Read(string(int64(out) + int64(have)), n - have)
+        if got <= 0 {
+            libc.free(out)
+            return "", false
+        }
+        have = have + got
+    }
+    Skink_mem_write_byte(out, int64(n), 0)
+    return out, true
+}
+
+// wsRecv reads one server frame (unmasked).
+fn wsRecv(c: *wsClient) -> (int, string) {
+    hdr, ok := readN(&c.conn, 2)
+    if !ok {
+        return -1, ""
+    }
+    op := Skink_mem_byte(hdr, int64(0)) & 0x0F
+    plen := Skink_mem_byte(hdr, int64(1)) & 0x7F
+    if plen == 126 {
+        ext, ok2 := readN(&c.conn, 2)
+        if !ok2 {
+            return -1, ""
+        }
+        plen = (Skink_mem_byte(ext, int64(0)) << 8) | Skink_mem_byte(ext, int64(1))
+    }
+    if plen == 0 {
+        return op, ""
+    }
+    data, ok3 := readN(&c.conn, plen)
+    if !ok3 {
+        return -1, ""
+    }
+    return op, str.Substr(data, 0, plen)
+}
+
+
+fn serveStd(s: *server.Server) {
+    s.ListenAndServe()
+}
+
+fn main() -> int {
+    r := router.NewRouter()
+    r.Get("/ws", hWS)
+    s := server.NewServer(PORT, &r)
+    spawn serveStd(&s)
+
+    up := false
+    for i := 0; i < 60; i = i + 1 {
+        conn, err := net.Connect("127.0.0.1", PORT)
+        if str.Len(err.message) == 0 {
+            conn.Close()
+            up = true
+            break
+        }
+        time.SleepMs(50)
+    }
+    if !up {
+        println("FAIL: server never came up")
+        return 1
+    }
+
+    wc, ok := wsDial("/ws")
+    check(ok, "ws handshake: 101 + accept key")
+    if ok {
+        wsSendMask(&wc, 1, "ping-hello")
+        op, data := wsRecv(&wc)
+        check(op == 1, "echo is text")
+        check(str.Equal(data, "ping-hello"), "echo payload")
+
+        bin := libc.malloc(5)
+        Skink_mem_write_byte(bin, int64(0), 1)
+        Skink_mem_write_byte(bin, int64(1), 2)
+        Skink_mem_write_byte(bin, int64(2), 250)
+        Skink_mem_write_byte(bin, int64(3), 255)
+        Skink_mem_write_byte(bin, int64(4), 0)
+        wsSendMask(&wc, 2, bin)
+        libc.free(bin)
+        op, data = wsRecv(&wc)
+        check(op == 2, "echo is binary")
+        check(str.Len(data) == 4, "binary echo length")
+        if str.Len(data) == 4 {
+            check(Skink_mem_byte(data, int64(0)) == 1 &&
+                Skink_mem_byte(data, int64(1)) == 2 &&
+                Skink_mem_byte(data, int64(2)) == 250 &&
+                Skink_mem_byte(data, int64(3)) == 255, "binary echo bytes")
+        }
+
+        wsSendMask(&wc, 9, "heartbeat")
+        op, data = wsRecv(&wc)
+        check(op == 10, "ping receives pong")
+        check(str.Equal(data, "heartbeat"), "pong payload")
+
+        wsSendMask(&wc, 8, "")
+        op, data = wsRecv(&wc)
+        check(op == 8, "clean close frame")
+        wc.conn.Close()
+    }
+
+    if failures > 0 {
+        println("FAIL ws_live_test:", failures)
+        return 1
+    }
+    println("PASS ws_live_test")
+    return 0
+}

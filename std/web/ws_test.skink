@@ -1,0 +1,43 @@
+// File:    std/web/ws_test.skink
+// Purpose: Unit tests for the WebSocket server module moved in from
+//          skink-zilla (item 11): handshake validation failures are
+//          rejected before any hijack happens.
+module ws_test
+
+import "std/web/types"
+import "std/web/ws"
+import "std/testing"
+import "std/str"
+
+// TestUpgradeRejectsNonWebSocket — a plain GET must be refused.
+pub fn TestUpgradeRejectsNonWebSocket() {
+    req := types.NewRequest("GET", "/ws", "", make(map[string]string), "")
+    w := types.NewResponseWriter()
+    err := ws.Upgrade(req, w, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(err.message) > 0, "non-ws upgrade rejected")
+    testing.AssertTrue(!w.Hijacked(), "no hijack on rejection")
+}
+
+// TestUpgradeRejectsMissingKey — an Upgrade header without the key
+// must be refused.
+pub fn TestUpgradeRejectsMissingKey() {
+    hdrs := make(map[string]string)
+    hdrs["upgrade"] = "websocket"
+    req := types.NewRequest("GET", "/ws", "", hdrs, "")
+    w := types.NewResponseWriter()
+    err := ws.Upgrade(req, w, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(err.message) > 0, "keyless upgrade rejected")
+    testing.AssertTrue(!w.Hijacked(), "no hijack on rejection")
+}
+
+// TestUpgradeAccepts — a valid handshake hijacks the writer.
+pub fn TestUpgradeAccepts() {
+    hdrs := make(map[string]string)
+    hdrs["upgrade"] = "websocket"
+    hdrs["sec-websocket-key"] = "dGhlIHNhbXBsZSBub25jZQ=="
+    req := types.NewRequest("GET", "/ws", "", hdrs, "")
+    w := types.NewResponseWriter()
+    err := ws.Upgrade(req, w, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(err.message) == 0, "valid upgrade accepted")
+    testing.AssertTrue(w.Hijacked(), "writer hijacked")
+}
