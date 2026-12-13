@@ -116,10 +116,6 @@ into per-test failures so one crashing test cannot kill a suite binary.
 These are real constraints of the current implementation — documented here
 so neither users nor reviewers rediscover them by accident:
 
-- **Postgres is plaintext-only.** `std/pg` implements the wire protocol
-  without TLS, so it is suitable for localhost or trusted-network use only.
-  TLS support is tracked as future work; do not point it at a remote
-  database over an untrusted network.
 - **The ORM is SQLite-only.** `orm.Open` hard-codes the sqlite3 driver and
   the generated SQL is SQLite dialect. Use `std/db` directly for Postgres.
 - **No deadlock detection.** The runtime does not detect goroutine-style

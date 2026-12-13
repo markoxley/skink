@@ -10,7 +10,9 @@
 //          raw TCP via std/net — no libpq or other C client library is used.
 //
 // Protocol coverage:
-//   - Startup message (protocol 3.0) with user/database parameters.
+//   - Startup message (protocol 3.0) with user/database parameters,
+//     optional application_name, pinned UTF-8 client encoding, and a
+//     configurable TCP connect timeout.
 //   - Authentication: AuthenticationOk, AuthenticationCleartextPassword,
 //     AuthenticationMD5Password, and AuthenticationSASL with SCRAM-SHA-256
 //     (RFC 5802/7677: PBKDF2-style Hi() over HMAC-SHA256, client proof,
@@ -20,9 +22,24 @@
 //     statements per query string are executed by the server; rows from
 //     all result sets are concatenated (use one statement per query for
 //     predictable column metadata).
+//   - TLS: PostgreSQL SSLRequest negotiation with disable/allow/prefer/
+//     require/verify-ca/verify-full modes. An omitted sslmode keeps the
+//     historical plaintext behavior on loopback only; remote hosts default
+//     to verify-full, so plaintext remote access must be explicit.
 //   - Extended query protocol: Parse/Bind/Describe/Execute/Sync with
 //     text-format $1..$n parameters (injection-safe parameterization).
-//     NULL parameters are supported via QueryParamsNulls.
+//     NULL parameters are supported via QueryParamsNulls. Repeated SQL
+//     reuses a bounded per-connection server-side prepared-statement
+//     cache instead of re-parsing every execution.
+//   - Explicit pipelining: Pipeline/PipelineParams write a batch of
+//     extended-protocol statements before one terminating Sync, then
+//     collect each result in order.
+//   - LISTEN/NOTIFY: Listen, Unlisten, parameter-bound Notify, and
+//     WaitNotification, including queuing notifications encountered while
+//     collecting another query.
+//   - COPY: CopyOut and CopyIn handle CopyData/CopyDone framing with
+//     exact byte lengths and report the COPY command row count where the
+//     server supplies one.
 //   - Transactions: Begin/Commit/Rollback helpers plus transaction-status
 //     tracking from ReadyForQuery ('I' idle, 'T' in transaction,
 //     'E' failed transaction).
@@ -36,18 +53,19 @@
 //     its own transaction, recording versions in a schema_migrations table.
 //
 // LIMITATIONS (read before use):
-//   - PLAINTEXT CONNECTIONS ONLY. SSLRequest/TLS negotiation is not
-//     implemented: connections are unencrypted and should only be used on
-//     localhost or trusted private networks. TLS support may be added on
-//     top of std/tls in the future.
-//   - All result values use the text format; binary-format decoding is
-//     not implemented.
-//   - LISTEN/NOTIFY, COPY, prepared-statement caching, and pipelining are
-//     not implemented.
-//   - Password strings are measured with strlen: a password containing an
-//     embedded NUL byte is truncated (same limitation as std/crypto).
+//   - Binary result decoding covers the common scalar types (integers,
+//     floats, booleans, bytea, timestamps, and related wire encodings);
+//     less common types are still exposed through their raw wire bytes.
 //   - NUL bytes cannot appear inside text-format column values or query
 //     strings (a protocol-level restriction as well).
+//
+// PROTOCOL NOTES:
+//   - PostgreSQL PasswordMessage is wire-defined as a NUL-terminated string.
+//     ConnectParamsModePasswordBytes detects embedded NUL bytes explicitly
+//     and rejects them before connecting; strlen-measured password strings
+//     cannot represent such bytes safely.
+//   - Certificate verification for verify-ca/verify-full uses the runtime
+//     OpenSSL verifier and system trust configuration.
 //
 // Author:  Mark Oxley
 // Created: 2026
@@ -62,6 +80,7 @@ import "std/base64"
 import "std/crypto"
 import "std/errors"
 import "std/libc"
+import "std/math"
 import "std/net"
 import "std/str"
 import "std/strconv"
@@ -74,6 +93,15 @@ extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 // contain NULs (strlen-based Md5Hex would truncate silently).
 extern fn MD5(d: string, n: int64, md: string) -> string
 
+// OpenSSL-backed TLS primitives shared with std/api. The TLS object is an
+// opaque pointer-sized handle layered over the already-connected socket;
+// reads and writes must use these entry points once the PostgreSQL
+// SSLRequest negotiation succeeds.
+extern fn Skink_tls_client_connect_ex(fd: int, hostname: string, port: int, verify: int) -> int64
+extern fn Skink_tls_read(ssl: int64, buf: string, len: int) -> int
+extern fn Skink_tls_write(ssl: int64, buf: string, len: int) -> int
+extern fn Skink_tls_close(ssl: int64)
+
 // protocolVersion is the v3.0 protocol identifier (3 << 16).
 const protocolVersion = 196608
 
@@ -81,6 +109,24 @@ const protocolVersion = 196608
 // than this are treated as a protocol violation so a corrupt length
 // prefix cannot trigger a huge allocation.
 const maxMessageSize = 67108864
+
+// sslRequestCode is the typeless SSLRequest payload magic (1234.5679).
+const sslRequestCode = 80877103
+
+// Common PostgreSQL type OIDs used by text and binary result decoding.
+pub const OidBool = 16
+pub const OidBytea = 17
+pub const OidInt8 = 20
+pub const OidInt2 = 21
+pub const OidInt4 = 23
+pub const OidText = 25
+pub const OidFloat4 = 700
+pub const OidFloat8 = 701
+pub const OidVarchar = 1043
+pub const OidDate = 1082
+pub const OidTime = 1083
+pub const OidTimestamp = 1114
+pub const OidTimestampTZ = 1184
 
 // Transaction status codes reported by ReadyForQuery.
 pub const TxIdle = 73      // 'I' — not in a transaction
@@ -208,10 +254,35 @@ fn copyBytes(buf: string, off: int, len: int) -> string {
 
 // readFull reads exactly n bytes into buf, looping over short reads.
 // Returns false on EOF, timeout, or socket error.
-fn readFull(nc: *net.Connection, buf: string, n: int) -> bool {
+fn connRead(c: *Conn, buf: string, n: int) -> int {
+    if c.tls != int64(0) {
+        return Skink_tls_read(c.tls, buf, n)
+    }
+    return c.nc.Read(buf, n)
+}
+
+// connWriteAll writes exactly len bytes through whichever transport is
+// active. TLS writes are allowed to be short, so they are looped; the
+// plain-net SendAll method already loops internally.
+fn connWriteAll(c: *Conn, buf: string, len: int) -> int {
+    if c.tls != int64(0) {
+        sent := 0
+        for sent < len {
+            n := Skink_tls_write(c.tls, string(int64(buf) + int64(sent)), len - sent)
+            if n <= 0 {
+                return sent
+            }
+            sent = sent + n
+        }
+        return sent
+    }
+    return c.nc.SendAll(buf, len)
+}
+
+fn readFull(c: *Conn, buf: string, n: int) -> bool {
     got := 0
     for got < n {
-        r := nc.Read(string(int64(buf) + int64(got)), n - got)
+        r := connRead(c, string(int64(buf) + int64(got)), n - got)
         if r <= 0 {
             return false
         }
@@ -230,9 +301,9 @@ struct inMsg {
 // readMsg reads one backend message: 1 type byte, 4 length bytes
 // (including themselves, excluding the type), then the body.
 // Returns ok=false on EOF/timeout or a corrupt length prefix.
-fn readMsg(nc: *net.Connection) -> (inMsg, bool) {
+fn readMsg(c: *Conn) -> (inMsg, bool) {
     hdr := libc.malloc(6)
-    if !readFull(nc, hdr, 5) {
+    if !readFull(c, hdr, 5) {
         libc.free(hdr)
         return inMsg{mtype: 0, body: "", len: 0}, false
     }
@@ -247,7 +318,7 @@ fn readMsg(nc: *net.Connection) -> (inMsg, bool) {
     body := libc.malloc(bodyLen + 1)
     Skink_mem_write_byte(body, int64(bodyLen), 0)
     if bodyLen > 0 {
-        if !readFull(nc, body, bodyLen) {
+        if !readFull(c, body, bodyLen) {
             libc.free(body)
             return inMsg{mtype: 0, body: "", len: 0}, false
         }
@@ -258,7 +329,7 @@ fn readMsg(nc: *net.Connection) -> (inMsg, bool) {
 // sendFrame writes one complete frontend message: an optional type byte
 // (pass -1 for the typeless startup message), the big-endian length, and
 // the payload. Returns false if the socket write fails or truncates.
-fn sendFrame(nc: *net.Connection, mtype: int, payload: string, payloadLen: int) -> bool {
+fn sendFrame(c: *Conn, mtype: int, payload: string, payloadLen: int) -> bool {
     headLen := 5
     if mtype < 0 {
         headLen = 4
@@ -279,7 +350,7 @@ fn sendFrame(nc: *net.Connection, mtype: int, payload: string, payloadLen: int) 
     if payloadLen > 0 {
         libc.memcpy(string(int64(buf) + int64(pos + 4)), payload, int64(payloadLen))
     }
-    sent := nc.SendAll(buf, total)
+    sent := connWriteAll(c, buf, total)
     libc.free(buf)
     return sent == total
 }
@@ -294,8 +365,10 @@ fn sendFrame(nc: *net.Connection, mtype: int, payload: string, payloadLen: int) 
 pub struct Result {
     columns: []string  // column names
     colTypes: []int  // column type OIDs (parallel to columns)
+    colFormats: []int  // column wire formats: 0=text, 1=binary (parallel to columns)
     values: []string  // row-major flattened values, len == nrows*ncols
     nulls: []bool  // row-major flattened NULL flags
+    valueLens: []int  // row-major flattened byte lengths; strings may contain NULs in binary format
     nrows: int  // number of rows
     ncols: int  // number of columns
     tag: string  // the CommandComplete tag, e.g. "SELECT 2"
@@ -336,7 +409,20 @@ pub struct Result {
         if row < 0 || col < 0 || row >= self.nrows || col >= self.ncols {
             return ""
         }
-        return self.values[row * self.ncols + col]
+        idx := row * self.ncols + col
+        raw := self.values[idx]
+        if self.ValueFormat(row, col) == 1 {
+            oid := self.ColumnType(col)
+            n := self.ValueLen(row, col)
+            // Numeric, boolean, and temporal binary values are exposed in
+            // the same shaped representation as the text path. bytea is the
+            // exception: its binary representation is already the bytes the
+            // application asked for, so use ValueBytes/ValueLen with it.
+            if oid != OidBytea {
+                return DecodeBinaryValue(oid, raw, n)
+            }
+        }
+        return raw
     }
 
     // IsNull reports whether the value at (row, col) is SQL NULL.
@@ -347,9 +433,51 @@ pub struct Result {
         return self.nulls[row * self.ncols + col]
     }
 
+    // ColumnFormat returns the wire format of column idx: 0 for text or
+    // 1 for binary. Returns 0 for out-of-range positions.
+    pub fn ColumnFormat(self: Result, idx: int) -> int {
+        if idx < 0 || idx >= len(self.colFormats) {
+            return 0
+        }
+        return self.colFormats[idx]
+    }
+
+    // ValueFormat returns the wire format of the value at (row, col):
+    // 0 for text or 1 for binary. Out-of-range positions report text.
+    pub fn ValueFormat(self: Result, row: int, col: int) -> int {
+        if row < 0 || col < 0 || row >= self.nrows || col >= self.ncols {
+            return 0
+        }
+        return self.ColumnFormat(col)
+    }
+
+    // ValueLen returns the exact byte length of the value at (row, col).
+    // This is authoritative for binary values, which may contain NUL bytes.
+    pub fn ValueLen(self: Result, row: int, col: int) -> int {
+        if row < 0 || col < 0 || row >= self.nrows || col >= self.ncols {
+            return 0
+        }
+        idx := row * self.ncols + col
+        if idx < 0 || idx >= len(self.valueLens) {
+            return str.Len(self.values[idx])
+        }
+        return self.valueLens[idx]
+    }
+
+    // ValueBytes returns the raw wire bytes at (row, col) plus their exact
+    // length. For binary-format columns the bytes may contain NULs; callers
+    // must use the returned length rather than string length. Text-format
+    // bytea remains hex encoded here and can be decoded with DecodeBytea.
+    pub fn ValueBytes(self: Result, row: int, col: int) -> (string, int) {
+        return self.Value(row, col), self.ValueLen(row, col)
+    }
+
     // ValueInt decodes the value at (row, col) as a 32-bit integer
     // (int2/int4). Returns 0 for NULL, empty, or unparsable values.
     pub fn ValueInt(self: Result, row: int, col: int) -> int {
+        if self.ValueFormat(row, col) == 1 {
+            return decodeBinaryInt(self.values[row * self.ncols + col], self.ValueLen(row, col))
+        }
         v, ok := strconv.ParseInt(self.Value(row, col))
         if !ok {
             return 0
@@ -360,6 +488,9 @@ pub struct Result {
     // ValueInt64 decodes the value at (row, col) as a 64-bit integer
     // (int8). Returns 0 for NULL, empty, or unparsable values.
     pub fn ValueInt64(self: Result, row: int, col: int) -> int64 {
+        if self.ValueFormat(row, col) == 1 {
+            return decodeBinaryInt64(self.values[row * self.ncols + col], self.ValueLen(row, col))
+        }
         v, ok := strconv.ParseInt64(self.Value(row, col))
         if !ok {
             return int64(0)
@@ -370,6 +501,9 @@ pub struct Result {
     // ValueFloat decodes the value at (row, col) as a float (float4/8).
     // Returns 0 for NULL, empty, or unparsable values.
     pub fn ValueFloat(self: Result, row: int, col: int) -> float {
+        if self.ValueFormat(row, col) == 1 {
+            return decodeBinaryFloat(self.values[row * self.ncols + col], self.ValueLen(row, col))
+        }
         v, ok := strconv.ParseFloat(self.Value(row, col))
         if !ok {
             return 0.0
@@ -380,6 +514,9 @@ pub struct Result {
     // ValueBool decodes the value at (row, col) as a boolean. PostgreSQL
     // text format emits 't'/'f' but the verbose forms are accepted too.
     pub fn ValueBool(self: Result, row: int, col: int) -> bool {
+        if self.ValueFormat(row, col) == 1 {
+            return self.ValueLen(row, col) == 1 && Skink_mem_byte(self.values[row * self.ncols + col], int64(0)) != 0
+        }
         s := self.Value(row, col)
         v, ok := strconv.ParseBool(s)
         if ok {
@@ -387,6 +524,210 @@ pub struct Result {
         }
         return str.Equal(s, "t") || str.Equal(s, "true")
     }
+}
+
+// rd64s reads a big-endian signed 64-bit value from buf at offset off.
+fn rd64s(buf: string, off: int) -> int64 {
+    var v int64 = int64(0)
+    for i := 0; i < 8; i = i + 1 {
+        v = (v << 8) | int64(Skink_mem_byte(buf, int64(off + i)))
+    }
+    return v
+}
+
+// decodeBinaryInt decodes a binary int2 or int4 wire value.
+fn decodeBinaryInt(data: string, n: int) -> int {
+    if n == 2 {
+        v := rd16(data, 0)
+        if v >= 32768 {
+            return v - 65536
+        }
+        return v
+    }
+    if n == 4 {
+        return rd32(data, 0)
+    }
+    return 0
+}
+
+// decodeBinaryInt64 decodes a binary int2, int4, or int8 wire value.
+fn decodeBinaryInt64(data: string, n: int) -> int64 {
+    if n == 8 {
+        return rd64s(data, 0)
+    }
+    return int64(decodeBinaryInt(data, n))
+}
+
+// decodeBinaryFloat decodes IEEE-754 binary float4/float8 wire values
+// without depending on host endianness or unsafe type punning.
+fn decodeBinaryFloat(data: string, n: int) -> float {
+    if n == 4 {
+        bits := int64(rd32(data, 0)) & int64(4294967295)
+        sign := 1.0
+        if (bits & int64(2147483648)) != int64(0) {
+            sign = -1.0
+        }
+        exp := int((bits >> 23) & int64(255))
+        frac := bits & int64(8388607)
+        if exp == 0 {
+            return sign * float(frac) * math.Pow(2.0, -149.0)
+        }
+        if exp == 255 {
+            return 0.0 // NaN/infinity have no ordinary float ordering contract here
+        }
+        return sign * (1.0 + float(frac) / 8388608.0) * math.Pow(2.0, float(exp - 127))
+    }
+    if n == 8 {
+        bits := rd64s(data, 0)
+        sign := 1.0
+        if bits < int64(0) {
+            sign = -1.0
+        }
+        exp := int((bits >> 52) & int64(2047))
+        frac := bits & int64(4503599627370495)
+        if exp == 0 {
+            return sign * float(frac) * math.Pow(2.0, -1074.0)
+        }
+        if exp == 2047 {
+            return 0.0
+        }
+        return sign * (1.0 + float(frac) / 4503599627370496.0) * math.Pow(2.0, float(exp - 1023))
+    }
+    return 0.0
+}
+
+// floorDiv64 returns mathematical floor division for signed integers.
+fn floorDiv64(a: int64, b: int64) -> int64 {
+    q := a / b
+    r := a % b
+    if r != int64(0) && ((r > int64(0)) != (b > int64(0))) {
+        q = q - 1
+    }
+    return q
+}
+
+// civilFromDays converts days since 1970-01-01 to a Gregorian y/m/d using
+// Howard Hinnant's civil-calendar algorithm. It is the inverse of
+// daysFromCivil and handles negative dates correctly.
+fn civilFromDays(z0: int64) -> (int, int, int) {
+    z := z0 + int64(719468)
+    era := floorDiv64(z, int64(146097))
+    doe := z - era * int64(146097)
+    yoe := (doe - doe / int64(1460) + doe / int64(36524) - doe / int64(146096)) / int64(365)
+    y := yoe + era * int64(400)
+    doy := doe - (int64(365) * yoe + yoe / int64(4) - yoe / int64(100))
+    mp := (int64(5) * doy + int64(2)) / int64(153)
+    d := doy - (int64(153) * mp + int64(2)) / int64(5) + int64(1)
+    m := mp
+    if mp < int64(10) {
+        m = m + 3
+    } else {
+        m = m - 9
+    }
+    if m <= int64(2) {
+        y = y + 1
+    }
+    return int(y), int(m), int(d)
+}
+
+// daysFromCivil converts a Gregorian y/m/d to days since 1970-01-01.
+fn daysFromCivil(y: int, m: int, d: int) -> int64 {
+    yy := int64(y)
+    if m <= 2 {
+        yy = yy - 1
+    }
+    era := floorDiv64(yy, int64(400))
+    yoe := yy - era * int64(400)
+    mm := m
+    if m > 2 {
+        mm = m - 3
+    } else {
+        mm = m + 9
+    }
+    doy := (int64(153) * int64(mm) + int64(2)) / int64(5) + int64(d) - int64(1)
+    doe := yoe * int64(365) + yoe / int64(4) - yoe / int64(100) + doy
+    return era * int64(146097) + doe - int64(719468)
+}
+
+// padNum left-pads a non-negative integer with zeroes to width digits.
+fn padNum(v: int, width: int) -> string {
+    out := strconv.Itoa(v)
+    for str.Len(out) < width {
+        out = str.Concat("0", out)
+    }
+    return out
+}
+
+// formatTimeMicros formats microseconds since midnight as HH:MM:SS[.ffffff],
+// trimming trailing fractional zeroes like PostgreSQL's text output.
+fn formatTimeMicros(rem: int64) -> string {
+    hh := int(rem / (int64(3600) * int64(1000000)))
+    rem = rem % (int64(3600) * int64(1000000))
+    mi := int(rem / (int64(60) * int64(1000000)))
+    rem = rem % (int64(60) * int64(1000000))
+    ss := int(rem / int64(1000000))
+    frac := int(rem % int64(1000000))
+    out := str.Concat(padNum(hh, 2), str.Concat(":", str.Concat(padNum(mi, 2), str.Concat(":", padNum(ss, 2)))))
+    if frac != 0 {
+        fs := padNum(frac, 6)
+        for str.Len(fs) > 0 && fs[str.Len(fs) - 1] == 48 {
+            fs = str.Substr(fs, 0, str.Len(fs) - 1)
+        }
+        out = str.Concat(out, str.Concat(".", fs))
+    }
+    return out
+}
+
+// decodeBinaryTemporal decodes binary date, time, timestamp, and
+// timestamptz values into the same string-shaped representation callers
+// receive from the text path. PostgreSQL counts timestamps in microseconds
+// and dates in days since 2000-01-01.
+fn decodeBinaryTemporal(oid: int, data: string, n: int) -> string {
+    pgEpoch := daysFromCivil(2000, 1, 1)
+    if oid == OidDate && n == 4 {
+        days := pgEpoch + int64(rd32(data, 0))
+        y, m, d := civilFromDays(days)
+        return str.Concat(padNum(y, 4), str.Concat("-", str.Concat(padNum(m, 2), str.Concat("-", padNum(d, 2)))))
+    }
+    if oid == OidTime && n == 8 {
+        return formatTimeMicros(rd64s(data, 0))
+    }
+    if (oid == OidTimestamp || oid == OidTimestampTZ) && n == 8 {
+        micros := rd64s(data, 0)
+        dayMicros := int64(86400) * int64(1000000)
+        dayDelta := floorDiv64(micros, dayMicros)
+        rem := micros - dayDelta * dayMicros
+        y, m, d := civilFromDays(pgEpoch + dayDelta)
+        date := str.Concat(padNum(y, 4), str.Concat("-", str.Concat(padNum(m, 2), str.Concat("-", padNum(d, 2)))))
+        return str.Concat(date, str.Concat(" ", formatTimeMicros(rem)))
+    }
+    return ""
+}
+
+// DecodeBinaryValue converts one binary-format wire value for a supported
+// type into the driver's ordinary representation. Numeric/bool callers
+// normally use the typed Value* accessors directly; this function is most
+// useful for temporal values, which are strings in both formats.
+pub fn DecodeBinaryValue(oid: int, data: string, n: int) -> string {
+    if oid == OidDate || oid == OidTime || oid == OidTimestamp || oid == OidTimestampTZ {
+        return decodeBinaryTemporal(oid, data, n)
+    }
+    if oid == OidBool && n == 1 {
+        if Skink_mem_byte(data, int64(0)) != 0 {
+            return "t"
+        }
+        return "f"
+    }
+    if oid == OidInt2 || oid == OidInt4 {
+        return strconv.Itoa(decodeBinaryInt(data, n))
+    }
+    if oid == OidInt8 {
+        return strconv.Itoa64(decodeBinaryInt64(data, n))
+    }
+    if oid == OidFloat4 || oid == OidFloat8 {
+        return strconv.FormatFloat(decodeBinaryFloat(data, n), 15)
+    }
+    return data
 }
 
 // DecodeBytea decodes a text-format bytea value in hex format ("\x0011ff")
@@ -434,6 +775,76 @@ fn hexDigit(c: int) -> int {
 // Connection
 // ---------------------------------------------------------------------------
 
+// appendCopyBytes appends n bytes to a growable malloc'd buffer. The
+// returned triple is buffer/length/capacity; on allocation failure length
+// is -1 and the original buffer remains owned by the caller.
+fn appendCopyBytes(buf: string, len: int, cap: int, data: string, n: int) -> (string, int, int) {
+    if n <= 0 {
+        return buf, len, cap
+    }
+    if len + n + 1 > cap {
+        newCap := cap
+        if newCap <= 0 {
+            newCap = 4096
+        }
+        for newCap < len + n + 1 {
+            newCap = newCap * 2
+        }
+        nb := libc.realloc(buf, newCap)
+        if int64(nb) == 0 {
+            return buf, -1, cap
+        }
+        buf = nb
+        cap = newCap
+    }
+    libc.memcpy(string(int64(buf) + int64(len)), data, int64(n))
+    len = len + n
+    Skink_mem_write_byte(buf, int64(len), 0)
+    return buf, len, cap
+}
+
+// ---------------------------------------------------------------------------
+// LISTEN/NOTIFY types
+// ---------------------------------------------------------------------------
+
+// Notification is one asynchronous PostgreSQL notification message.
+pub struct Notification {
+    pid: int  // backend process ID that sent the notification
+    channel: string  // channel name
+    payload: string  // payload string (may be empty)
+
+    // Pid returns the backend process ID that sent the notification.
+    pub fn Pid(self: Notification) -> int {
+        return self.pid
+    }
+
+    // Channel returns the notification channel name.
+    pub fn Channel(self: Notification) -> string {
+        return self.channel
+    }
+
+    // Payload returns the notification payload (empty when none was sent).
+    pub fn Payload(self: Notification) -> string {
+        return self.payload
+    }
+}
+
+// quoteIdentifier quotes a PostgreSQL identifier such as a LISTEN channel
+// name by doubling embedded double quotes. Empty identifiers are rejected
+// by the callers before use.
+fn quoteIdentifier(s: string) -> string {
+    out := "\""
+    for i := 0; i < str.Len(s); i = i + 1 {
+        ch := str.Substr(s, i, 1)
+        if str.Equal(ch, "\"") {
+            out = str.Concat(out, "\"\"")
+        } else {
+            out = str.Concat(out, ch)
+        }
+    }
+    return str.Concat(out, "\"")
+}
+
 // Conn is a PostgreSQL connection speaking wire protocol v3 over TCP.
 // Obtain one with Connect or ConnectParams. Not safe for concurrent use
 // from multiple threads — the protocol is a strict request/response
@@ -447,14 +858,24 @@ pub struct Conn {
     port: int  // the connected port
     user: string  // the authenticated user
     dbname: string  // the connected database
+    tls: int64  // opaque TLS handle, or zero for a plaintext connection
+    sslmode: string  // negotiated sslmode: disable, allow, prefer, require, verify-ca, or verify-full
+    preparedSQL: []string  // cached prepared-statement SQL strings
+    preparedName: []string  // server statement names parallel to preparedSQL
+    preparedNext: int  // next cache statement number
+    pendingNotes: []Notification  // notifications that arrived during another query
 
     // Close sends the Terminate message and closes the socket. Safe to
     // call on an already-closed connection.
     pub fn Close(self: *Conn) {
         if self.connected {
             // Best-effort Terminate ('X' with empty body).
-            sendFrame(&self.nc, 88, "", 0)
+            sendFrame(self, 88, "", 0)
             self.connected = false
+        }
+        if self.tls != int64(0) {
+            Skink_tls_close(self.tls)
+            self.tls = int64(0)
         }
         self.nc.Close()
     }
@@ -481,6 +902,75 @@ pub struct Conn {
     // underlying socket.
     pub fn SetTimeout(self: *Conn, ms: int) {
         self.nc.SetTimeout(ms)
+    }
+
+    // Listen subscribes the connection to a notification channel. Channel
+    // names are identifiers and are safely quoted before sending LISTEN.
+    pub fn Listen(self: *Conn, channel: string) -> errors.Error {
+        if str.Len(channel) == 0 {
+            return errors.New("pg: LISTEN channel is empty")
+        }
+        _, err := self.simpleQuery(str.Concat("LISTEN ", quoteIdentifier(channel)))
+        return err
+    }
+
+    // Unlisten removes a subscription previously registered with Listen.
+    pub fn Unlisten(self: *Conn, channel: string) -> errors.Error {
+        if str.Len(channel) == 0 {
+            return errors.New("pg: UNLISTEN channel is empty")
+        }
+        _, err := self.simpleQuery(str.Concat("UNLISTEN ", quoteIdentifier(channel)))
+        return err
+    }
+
+    // Notify sends a notification with a payload using pg_notify bound
+    // parameters, so channel and payload text are never interpolated into
+    // SQL. The notification is delivered to sessions listening on channel.
+    pub fn Notify(self: *Conn, channel: string, payload: string) -> errors.Error {
+        params := []string{channel, payload}
+        _, err := self.QueryParams("SELECT pg_notify($1, $2)", params)
+        return err
+    }
+
+    // WaitNotification waits for the next asynchronous notification. The
+    // connection's ordinary socket timeout applies (SetTimeout); a timeout
+    // or socket close is reported as a transport error. Notifications that
+    // arrive while another query is being collected are queued internally,
+    // so they are not lost.
+    pub fn WaitNotification(self: *Conn) -> (Notification, errors.Error) {
+        var out Notification
+        if !self.connected {
+            return out, errors.New("pg: not connected")
+        }
+        if len(self.pendingNotes) > 0 {
+            out = self.pendingNotes[0]
+            var rest []Notification
+            for i := 1; i < len(self.pendingNotes); i = i + 1 {
+                rest = append(rest, self.pendingNotes[i])
+            }
+            self.pendingNotes = rest
+            return out, errors.New("")
+        }
+        for {
+            msg, ok := readMsg(self)
+            if !ok {
+                self.lastErr = "pg: connection lost while waiting for notification"
+                return out, errors.New(self.lastErr)
+            }
+            if msg.mtype == 65 { // 'A' NotificationResponse
+                out = parseNotification(msg.body, msg.len)
+                libc.free(msg.body)
+                return out, errors.New("")
+            }
+            if msg.mtype == 90 && msg.len >= 1 { // 'Z' transaction status noise
+                self.txStatus = Skink_mem_byte(msg.body, int64(0))
+            }
+            // Notices and unexpected asynchronous protocol messages are
+            // skipped with framing intact; synchronous misuse still cannot
+            // be corrupted because whole-message bodies are consumed here.
+            libc.free(msg.body)
+        }
+        return out, errors.New("pg: unreachable")
     }
 
     // Query executes sql with the simple query protocol and returns the
@@ -520,6 +1010,193 @@ pub struct Conn {
         return self.extendedQuery(sql, params, nulls)
     }
 
+    // QueryParamsBinary is QueryParams with binary-format results requested
+    // for every column. Parameters remain text encoded (the driver encodes
+    // values textually); result metadata records format 1 and the typed
+    // ValueInt/ValueInt64/ValueFloat/ValueBool accessors decode the binary
+    // representations automatically. Use ValueBytes/ValueLen for bytea.
+    pub fn QueryParamsBinary(self: *Conn, sql: string, params: []string) -> (Result, errors.Error) {
+        var nulls []bool
+        for i := 0; i < len(params); i = i + 1 {
+            nulls = append(nulls, false)
+        }
+        return extendedQueryMode(self, sql, params, nulls, true)
+    }
+
+    // Pipeline executes several parameterless statements in one extended-
+    // protocol pipeline. All Parse/Bind/Describe/Execute message groups are
+    // written before the single trailing Sync, and the server responses are
+    // then collected as one Result per statement. Unlike calling QueryParams
+    // in a loop, the client does not wait for ReadyForQuery between
+    // statements; ReadyForQuery arrives once at the end of the batch.
+    pub fn Pipeline(self: *Conn, sqls: []string) -> ([]Result, errors.Error) {
+        var params [][]string
+        var nulls [][]bool
+        return pipelineQueryBatch(self, sqls, params, nulls)
+    }
+
+    // PipelineParams is Pipeline with per-statement text parameters and NULL
+    // flags. params[i] and nulls[i] apply to sqls[i]; when either outer slice
+    // is empty all statements are parameterless. Otherwise the outer lengths
+    // must match sqls exactly so no statement can silently receive the wrong
+    // bindings.
+    pub fn PipelineParams(self: *Conn, sqls: []string, params: [][]string, nulls: [][]bool) -> ([]Result, errors.Error) {
+        return pipelineQueryBatch(self, sqls, params, nulls)
+    }
+
+    // CopyOut executes a COPY ... TO STDOUT query and returns the raw
+    // COPY data stream plus its exact byte length. The returned buffer is
+    // malloc-owned and may contain NUL bytes; use the length, not strlen.
+    pub fn CopyOut(self: *Conn, sql: string) -> (string, int, errors.Error) {
+        if !self.connected {
+            return "", 0, errors.New("pg: not connected")
+        }
+        n := str.Len(sql)
+        w := bwNew(n + 8)
+        bwCStr(&w, sql)
+        ok := sendFrame(self, 81, w.buf, w.pos) // 'Q'
+        libc.free(w.buf)
+        if !ok {
+            return "", 0, errors.New("pg: COPY write failed")
+        }
+
+        out := libc.malloc(4096)
+        if int64(out) == 0 {
+            return "", 0, errors.New("pg: COPY output allocation failed")
+        }
+        outLen := 0
+        outCap := 4096
+        active := false
+        sawRows := false
+        errMsg := ""
+        for {
+            msg, mok := readMsg(self)
+            if !mok {
+                libc.free(out)
+                self.lastErr = "pg: connection lost during COPY"
+                return "", 0, errors.New(self.lastErr)
+            }
+            t := msg.mtype
+            if t == 72 { // 'H' CopyOutResponse
+                active = true
+                libc.free(msg.body)
+            } else if t == 100 && active { // 'd' CopyData
+                out, outLen, outCap = appendCopyBytes(out, outLen, outCap, msg.body, msg.len)
+                libc.free(msg.body)
+                if outLen < 0 {
+                    libc.free(out)
+                    return "", 0, errors.New("pg: COPY output allocation failed")
+                }
+            } else if t == 99 { // 'c' CopyDone
+                libc.free(msg.body)
+            } else if t == 67 { // 'C' CommandComplete
+                libc.free(msg.body)
+            } else if t == 69 { // 'E' ErrorResponse
+                errMsg = parseErrorMessage(msg.body, msg.len)
+                libc.free(msg.body)
+            } else if t == 65 { // 'A' asynchronous notification
+                self.pendingNotes = append(self.pendingNotes, parseNotification(msg.body, msg.len))
+                libc.free(msg.body)
+            } else if t == 90 { // 'Z' ReadyForQuery
+                if msg.len >= 1 {
+                    self.txStatus = Skink_mem_byte(msg.body, int64(0))
+                }
+                libc.free(msg.body)
+                if str.Len(errMsg) > 0 {
+                    libc.free(out)
+                    self.lastErr = errMsg
+                    return "", 0, errors.New(errMsg)
+                }
+                if !active || sawRows {
+                    libc.free(out)
+                    return "", 0, errors.New("pg: query did not produce COPY output")
+                }
+                return out, outLen, errors.New("")
+            } else if t == 84 || t == 68 { // ordinary row response: wrong direction/query
+                sawRows = true
+                libc.free(msg.body)
+            } else {
+                libc.free(msg.body)
+            }
+        }
+        return "", 0, errors.New("pg: unreachable")
+    }
+
+    // CopyIn executes a COPY ... FROM STDIN query and streams data to the
+    // server as CopyData frames followed by CopyDone. dataLen is explicit,
+    // so the stream may contain NUL bytes. The return value is the row
+    // count reported by the COPY command tag when the server supplies one.
+    pub fn CopyIn(self: *Conn, sql: string, data: string, dataLen: int) -> (int64, errors.Error) {
+        if !self.connected {
+            return int64(0), errors.New("pg: not connected")
+        }
+        n := str.Len(sql)
+        w := bwNew(n + 8)
+        bwCStr(&w, sql)
+        ok := sendFrame(self, 81, w.buf, w.pos) // 'Q'
+        libc.free(w.buf)
+        if !ok {
+            return int64(0), errors.New("pg: COPY write failed")
+        }
+
+        for {
+            msg, mok := readMsg(self)
+            if !mok {
+                self.lastErr = "pg: connection lost during COPY"
+                return int64(0), errors.New(self.lastErr)
+            }
+            t := msg.mtype
+            if t == 71 { // 'G' CopyInResponse: stream data now
+                libc.free(msg.body)
+                pos := 0
+                failed := false
+                for pos < dataLen {
+                    chunk := dataLen - pos
+                    if chunk > 65536 {
+                        chunk = 65536
+                    }
+                    if !sendFrame(self, 100, string(int64(data) + int64(pos)), chunk) { // 'd'
+                        failed = true
+                        break
+                    }
+                    pos = pos + chunk
+                }
+                if failed || !sendFrame(self, 99, "", 0) { // 'c' CopyDone
+                    return int64(0), errors.New("pg: COPY data write failed")
+                }
+                var res Result
+                res, qerr := collectResults(self, res)
+                if qerr.message != "" {
+                    return int64(0), qerr
+                }
+                return res.affected, errors.New("")
+            }
+            if t == 69 { // 'E' ErrorResponse before CopyInResponse
+                errMsg := parseErrorMessage(msg.body, msg.len)
+                libc.free(msg.body)
+                // Drain through ReadyForQuery so the connection remains framed.
+                for {
+                    dmsg, dok := readMsg(self)
+                    if !dok {
+                        break
+                    }
+                    isReady := dmsg.mtype == 90
+                    libc.free(dmsg.body)
+                    if isReady {
+                        break
+                    }
+                }
+                self.lastErr = errMsg
+                return int64(0), errors.New(errMsg)
+            }
+            if t == 65 {
+                self.pendingNotes = append(self.pendingNotes, parseNotification(msg.body, msg.len))
+            }
+            libc.free(msg.body)
+        }
+        return int64(0), errors.New("pg: unreachable")
+    }
+
     // Begin starts a transaction block.
     pub fn Begin(self: *Conn) -> errors.Error {
         _, err := self.simpleQuery("BEGIN")
@@ -552,6 +1229,9 @@ pub struct PgParams {
     user: string  // the user name
     password: string  // the password
     dbname: string  // the database name
+    sslmode: string  // TLS negotiation mode (disable, allow, prefer, require, verify-ca, verify-full)
+    applicationName: string  // optional application_name startup parameter
+    connectTimeoutMs: int  // TCP connect timeout in milliseconds
 
     // Host returns the configured host.
     pub fn Host(self: PgParams) -> string {
@@ -577,6 +1257,21 @@ pub struct PgParams {
     pub fn Dbname(self: PgParams) -> string {
         return self.dbname
     }
+
+    // SSLMode returns the configured TLS negotiation mode.
+    pub fn SSLMode(self: PgParams) -> string {
+        return self.sslmode
+    }
+
+    // ApplicationName returns the optional application_name startup parameter.
+    pub fn ApplicationName(self: PgParams) -> string {
+        return self.applicationName
+    }
+
+    // ConnectTimeoutMs returns the TCP connect timeout in milliseconds.
+    pub fn ConnectTimeoutMs(self: PgParams) -> int {
+        return self.connectTimeoutMs
+    }
 }
 
 // ParseDSN parses a PostgreSQL connection string. Two forms are supported:
@@ -587,13 +1282,18 @@ pub struct PgParams {
 //   key=value form: host=h port=5432 user=u password=p dbname=d
 //                  (space separated; values may not contain spaces)
 //
-// Defaults: host 127.0.0.1, port 5432, dbname same as user.
+// Defaults: host 127.0.0.1, port 5432, dbname same as user. An omitted
+// sslmode is resolved securely at connect time: plaintext only for loopback
+// hosts, certificate-verifying TLS for remote hosts.
 pub fn ParseDSN(dsn: string) -> (PgParams, errors.Error) {
     host := "127.0.0.1"
     port := 5432
     user := ""
     password := ""
     dbname := ""
+    sslmode := ""
+    applicationName := ""
+    connectTimeoutMs := 5000
 
     if str.StartsWith(dsn, "postgres://") || str.StartsWith(dsn, "postgresql://") {
         rest := dsn
@@ -605,7 +1305,26 @@ pub fn ParseDSN(dsn: string) -> (PgParams, errors.Error) {
         // Strip any query string or trailing slash path elements beyond dbname.
         qm := str.IndexOf(rest, "?")
         if qm >= 0 {
+            query := str.Substr(rest, qm + 1, str.Len(rest) - qm - 1)
             rest = str.Substr(rest, 0, qm)
+            qp := str.Split(query, "&")
+            for qi := 0; qi < len(qp); qi = qi + 1 {
+                qeq := str.IndexOf(qp[qi], "=")
+                if qeq > 0 {
+                    qkey := str.Substr(qp[qi], 0, qeq)
+                    qval := str.Substr(qp[qi], qeq + 1, str.Len(qp[qi]) - qeq - 1)
+                    if str.Equal(qkey, "sslmode") {
+                        sslmode = qval
+                    } else if str.Equal(qkey, "application_name") {
+                        applicationName = qval
+                    } else if str.Equal(qkey, "connect_timeout") {
+                        tv, tok := strconv.ParseInt(qval)
+                        if tok && tv > 0 {
+                            connectTimeoutMs = tv * 1000
+                        }
+                    }
+                }
+            }
         }
         // Split authority from path at the first '/'.
         authority := rest
@@ -668,33 +1387,109 @@ pub fn ParseDSN(dsn: string) -> (PgParams, errors.Error) {
                 password = val
             } else if str.Equal(key, "dbname") || str.Equal(key, "database") {
                 dbname = val
+            } else if str.Equal(key, "sslmode") {
+                sslmode = val
+            } else if str.Equal(key, "application_name") {
+                applicationName = val
+            } else if str.Equal(key, "connect_timeout") {
+                tv, tok := strconv.ParseInt(val)
+                if tok && tv > 0 {
+                    connectTimeoutMs = tv * 1000
+                }
             }
         }
     }
     if str.Len(user) == 0 {
-        return PgParams{host: host, port: port, user: user, password: password, dbname: dbname}, errors.New("pg: DSN requires a user")
+        return PgParams{host: host, port: port, user: user, password: password, dbname: dbname, sslmode: sslmode, applicationName: applicationName, connectTimeoutMs: connectTimeoutMs}, errors.New("pg: DSN requires a user")
     }
     if str.Len(dbname) == 0 {
         dbname = user
     }
-    return PgParams{host: host, port: port, user: user, password: password, dbname: dbname}, errors.New("")
+    return PgParams{host: host, port: port, user: user, password: password, dbname: dbname, sslmode: sslmode, applicationName: applicationName, connectTimeoutMs: connectTimeoutMs}, errors.New("")
 }
 
 // Connect opens a PostgreSQL connection using a DSN — see ParseDSN for
-// the accepted formats. A 5-second connect timeout and a 10-second
-// socket timeout are applied; adjust the latter with SetTimeout.
+// the accepted formats. connect_timeout is expressed in seconds like
+// libpq (default 5); a 10-second socket timeout is applied after the
+// connection succeeds and can be adjusted with SetTimeout. The optional
+// application_name parameter is sent in the startup packet.
 pub fn Connect(dsn: string) -> (Conn, errors.Error) {
     p, err := ParseDSN(dsn)
     if err.message != "" {
-        return Conn{connected: false, txStatus: TxIdle, lastErr: "", host: "", port: 0, user: "", dbname: ""}, err
+        return Conn{connected: false, txStatus: TxIdle, lastErr: "", host: "", port: 0, user: "", dbname: "", tls: int64(0), sslmode: "disable"}, err
     }
-    return ConnectParams(p.host, p.port, p.user, p.password, p.dbname)
+    return connectParamsModeLenOptions(p.host, p.port, p.user, p.password, str.Len(p.password), p.dbname, p.sslmode, p.connectTimeoutMs, p.applicationName)
 }
 
-// ConnectParams opens a PostgreSQL connection with explicit parameters.
+// ConnectParams opens a plaintext PostgreSQL connection with explicit
+// parameters. Use ConnectParamsMode or a DSN sslmode for TLS.
 pub fn ConnectParams(host: string, port: int, user: string, password: string, dbname: string) -> (Conn, errors.Error) {
-    c := Conn{connected: false, txStatus: TxIdle, lastErr: "", host: host, port: port, user: user, dbname: dbname}
-    nc, cerr := net.ConnectWithTimeout(host, port, 5000)
+    return ConnectParamsMode(host, port, user, password, dbname, "disable")
+}
+
+// containsNulByte reports whether the first n bytes of s contain NUL.
+// It exists because Skink strings are otherwise strlen-measured and cannot
+// communicate an embedded-NUL password length safely by themselves.
+fn containsNulByte(s: string, n: int) -> bool {
+    for i := 0; i < n; i = i + 1 {
+        if Skink_mem_byte(s, int64(i)) == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// ConnectParamsMode opens a PostgreSQL connection with explicit parameters
+// and sslmode. The modes mirror libpq at the negotiation level:
+//   - empty: loopback uses disable; remote hosts use verify-full
+//   - disable: never attempt TLS (explicit plaintext opt-in)
+//   - allow: use plaintext without a TLS retry
+//   - prefer: attempt TLS but continue plaintext when the server answers 'N'
+//   - require: require TLS without certificate verification
+//   - verify-ca / verify-full: require TLS and certificate verification
+//     (the runtime verifier also checks the hostname against the certificate)
+pub fn ConnectParamsMode(host: string, port: int, user: string, password: string, dbname: string, sslmode: string) -> (Conn, errors.Error) {
+    return connectParamsModeLen(host, port, user, password, str.Len(password), dbname, sslmode)
+}
+
+// ConnectParamsModePasswordBytes is ConnectParamsMode with an explicit
+// password byte length. PostgreSQL PasswordMessage uses a NUL-terminated
+// string, so an embedded NUL cannot be represented safely; this API detects
+// it and returns an explicit error before opening a socket instead of
+// silently truncating at the first NUL as strlen-based measurement would.
+pub fn ConnectParamsModePasswordBytes(host: string, port: int, user: string, password: string, passwordLen: int, dbname: string, sslmode: string) -> (Conn, errors.Error) {
+    c := Conn{connected: false, txStatus: TxIdle, lastErr: "", host: host, port: port, user: user, dbname: dbname, tls: int64(0), sslmode: sslmode}
+    if passwordLen < 0 {
+        c.lastErr = "pg: negative password length"
+        return c, errors.New(c.lastErr)
+    }
+    if containsNulByte(password, passwordLen) {
+        c.lastErr = "pg: password contains an embedded NUL byte"
+        return c, errors.New(c.lastErr)
+    }
+    return connectParamsModeLen(host, port, user, password, passwordLen, dbname, sslmode)
+}
+
+// connectParamsModeLen is the shared explicit-length implementation used
+// by the public explicit-parameter constructors.
+fn connectParamsModeLen(host: string, port: int, user: string, password: string, passwordLen: int, dbname: string, sslmode: string) -> (Conn, errors.Error) {
+    return connectParamsModeLenOptions(host, port, user, password, passwordLen, dbname, sslmode, 5000, "")
+}
+
+// connectParamsModeLenOptions adds the two startup options carried by DSNs:
+// connect timeout in milliseconds and application_name. A timeout <= 0
+// means the historical five-second default.
+fn connectParamsModeLenOptions(host: string, port: int, user: string, password: string, passwordLen: int, dbname: string, sslmode: string, connectTimeoutMs: int, applicationName: string) -> (Conn, errors.Error) {
+    mode := resolveSSLMode(host, sslmode)
+    c := Conn{connected: false, txStatus: TxIdle, lastErr: "", host: host, port: port, user: user, dbname: dbname, tls: int64(0), sslmode: mode}
+    if !validSSLMode(mode) {
+        c.lastErr = str.Concat("pg: unknown sslmode ", sslmode)
+        return c, errors.New(c.lastErr)
+    }
+    if connectTimeoutMs <= 0 {
+        connectTimeoutMs = 5000
+    }
+    nc, cerr := net.ConnectWithTimeout(host, port, connectTimeoutMs)
     if cerr.message != "" {
         c.lastErr = "pg: connect failed"
         return c, errors.New(c.lastErr)
@@ -703,8 +1498,18 @@ pub fn ConnectParams(host: string, port: int, user: string, password: string, db
     // A 10s default socket timeout keeps malformed-server and dropped-
     // connection cases from hanging the caller forever.
     c.nc.SetTimeout(10000)
-    err := startup(&c, password)
+    terr := negotiateTLS(&c)
+    if terr.message != "" {
+        c.nc.Close()
+        c.lastErr = terr.message
+        return c, terr
+    }
+    err := startup(&c, password, passwordLen, applicationName)
     if err.message != "" {
+        if c.tls != int64(0) {
+            Skink_tls_close(c.tls)
+            c.tls = int64(0)
+        }
         c.nc.Close()
         c.lastErr = err.message
         return c, err
@@ -713,32 +1518,110 @@ pub fn ConnectParams(host: string, port: int, user: string, password: string, db
     return c, errors.New("")
 }
 
+// isLocalHost reports whether host names the loopback host, where the
+// historical plaintext default remains appropriate for local development.
+fn isLocalHost(host: string) -> bool {
+    return str.Equal(host, "localhost") || str.Equal(host, "127.0.0.1") || str.Equal(host, "::1")
+}
+
+// resolveSSLMode applies the secure-by-default policy. An explicit mode is
+// used unchanged; an empty mode preserves plaintext only for loopback hosts
+// and otherwise selects certificate-verifying TLS. Callers that truly want
+// plaintext to a remote host must say sslmode=disable or sslmode=allow.
+fn resolveSSLMode(host: string, mode: string) -> string {
+    if str.Len(mode) > 0 {
+        return mode
+    }
+    if isLocalHost(host) {
+        return "disable"
+    }
+    return "verify-full"
+}
+
+// validSSLMode reports whether mode is a recognized PostgreSQL sslmode.
+fn validSSLMode(mode: string) -> bool {
+    return str.Equal(mode, "disable") || str.Equal(mode, "allow") ||
+        str.Equal(mode, "prefer") || str.Equal(mode, "require") ||
+        str.Equal(mode, "verify-ca") || str.Equal(mode, "verify-full")
+}
+
+// negotiateTLS performs the PostgreSQL SSLRequest round trip before the
+// startup packet. On server approval ('S') the existing socket is upgraded
+// in place; on refusal ('N') sslmode=prefer intentionally continues in
+// plaintext while the stricter modes fail the connection.
+fn negotiateTLS(c: *Conn) -> errors.Error {
+    if str.Equal(c.sslmode, "disable") || str.Equal(c.sslmode, "allow") {
+        return errors.New("")
+    }
+    w := bwNew(8)
+    bw32(&w, sslRequestCode)
+    ok := sendFrame(c, -1, w.buf, w.pos)
+    libc.free(w.buf)
+    if !ok {
+        return errors.New("pg: SSLRequest write failed")
+    }
+    one := libc.malloc(2)
+    if !readFull(c, one, 1) {
+        libc.free(one)
+        return errors.New("pg: SSLRequest response read failed")
+    }
+    response := Skink_mem_byte(one, int64(0))
+    libc.free(one)
+    if response == 83 { // 'S' — server accepts TLS
+        verify := 0
+        if str.Equal(c.sslmode, "verify-ca") || str.Equal(c.sslmode, "verify-full") {
+            verify = 1
+        }
+        ssl := Skink_tls_client_connect_ex(c.nc.fd, c.host, c.port, verify)
+        if ssl == int64(0) {
+            return errors.New("pg: TLS handshake failed")
+        }
+        c.tls = ssl
+        return errors.New("")
+    }
+    if response == 78 { // 'N' — server refuses TLS
+        if str.Equal(c.sslmode, "prefer") {
+            return errors.New("")
+        }
+        return errors.New("pg: server does not support SSL")
+    }
+    return errors.New("pg: invalid SSLRequest response")
+}
+
 // ---------------------------------------------------------------------------
 // Startup and authentication
 // ---------------------------------------------------------------------------
 
 // startup performs the startup-message exchange and the authentication
 // conversation, returning once the first ReadyForQuery arrives.
-fn startup(c: *Conn, password: string) -> errors.Error {
+fn startup(c: *Conn, password: string, passwordLen: int, applicationName: string) -> errors.Error {
     // Build the startup payload: protocol version followed by
     // NUL-terminated parameter key/value pairs and a final NUL.
-    w := bwNew(1024)
+    w := bwNew(128 + str.Len(c.user) + str.Len(c.dbname) + str.Len(applicationName))
     bw32(&w, protocolVersion)
     bwCStr(&w, "user")
     bwCStr(&w, c.user)
     bwCStr(&w, "database")
     bwCStr(&w, c.dbname)
+    if str.Len(applicationName) > 0 {
+        bwCStr(&w, "application_name")
+        bwCStr(&w, applicationName)
+    }
+    // The driver decodes text as UTF-8 bytes without transcoding, so pin
+    // the server encoding instead of inheriting a database-dependent one.
+    bwCStr(&w, "client_encoding")
+    bwCStr(&w, "UTF8")
     bwByte(&w, 0)
-    ok := sendFrame(&c.nc, -1, w.buf, w.pos)
+    ok := sendFrame(c, -1, w.buf, w.pos)
     libc.free(w.buf)
     if !ok {
         return errors.New("pg: startup write failed")
     }
 
     // Authentication / parameter negotiation loop.
-    scram := ScramState{stage: 0, clientFirstBare: "", serverFirst: "", nonce: "", password: ""}
+    scram := ScramState{stage: 0, clientFirstBare: "", serverFirst: "", nonce: "", password: "", passwordLen: 0}
     for {
-        msg, mok := readMsg(&c.nc)
+        msg, mok := readMsg(c)
         if !mok {
             return errors.New("pg: connection lost during startup")
         }
@@ -751,15 +1634,15 @@ fn startup(c: *Conn, password: string) -> errors.Error {
             } else if sub == 3 {
                 // Cleartext password request.
                 libc.free(msg.body)
-                aerr := sendPassword(&c.nc, password)
+                aerr := sendPassword(c, password, passwordLen)
                 if aerr.message != "" {
                     return aerr
                 }
             } else if sub == 5 {
                 // MD5 password request: 4-byte salt at body offset 4.
-                resp := md5Response(password, c.user, msg.body, 4)
+                resp := md5Response(password, passwordLen, c.user, msg.body, 4)
                 libc.free(msg.body)
-                aerr := sendPassword(&c.nc, resp)
+                aerr := sendPassword(c, resp, str.Len(resp))
                 if aerr.message != "" {
                     return aerr
                 }
@@ -770,7 +1653,7 @@ fn startup(c: *Conn, password: string) -> errors.Error {
                     return errors.New("pg: server requires SASL but SCRAM-SHA-256 is not offered")
                 }
                 libc.free(msg.body)
-                serr := scramStart(&c.nc, &scram, password)
+                serr := scramStart(c, &scram, password, passwordLen)
                 if serr.message != "" {
                     return serr
                 }
@@ -778,7 +1661,7 @@ fn startup(c: *Conn, password: string) -> errors.Error {
                 // SASLContinue carrying the server-first-message.
                 body := copyBytes(msg.body, 4, msg.len - 4)
                 libc.free(msg.body)
-                serr := scramContinue(&c.nc, &scram, body)
+                serr := scramContinue(c, &scram, body)
                 if serr.message != "" {
                     return serr
                 }
@@ -813,12 +1696,14 @@ fn startup(c: *Conn, password: string) -> errors.Error {
     return errors.New("pg: unreachable")
 }
 
-// sendPassword transmits one password message ('p').
-fn sendPassword(nc: *net.Connection, response: string) -> errors.Error {
-    n := str.Len(response)
-    w := bwNew(n + 8)
-    bwCStr(&w, response)
-    ok := sendFrame(nc, 112, w.buf, w.pos) // 'p'
+// sendPassword transmits one password message ('p'). PasswordMessage is
+// wire-defined as a NUL-terminated string, so responseLen is explicit and
+// the terminator is appended after the measured bytes.
+fn sendPassword(c: *Conn, response: string, responseLen: int) -> errors.Error {
+    w := bwNew(responseLen + 8)
+    bwRaw(&w, response, responseLen)
+    bwByte(&w, 0)
+    ok := sendFrame(c, 112, w.buf, w.pos) // 'p'
     libc.free(w.buf)
     if !ok {
         return errors.New("pg: password write failed")
@@ -826,12 +1711,28 @@ fn sendPassword(nc: *net.Connection, response: string) -> errors.Error {
     return errors.New("")
 }
 
+// md5HexBytes computes the lowercase hexadecimal MD5 digest of an
+// explicit-length byte string. PostgreSQL's MD5 authentication requires
+// MD5 even though modern callers should prefer SCRAM.
+fn md5HexBytes(data: string, dataLen: int) -> string {
+    digest := libc.malloc(16)
+    MD5(data, int64(dataLen), digest)
+    hexStr := crypto.HexEncode(digest, 16)
+    libc.free(digest)
+    return hexStr
+}
+
 // md5Response computes the MD5 password response:
 // "md5" + hex(md5(hex(md5(password + user)) + salt4)). The inner hash is
 // pure ASCII; the outer input mixes ASCII hex with 4 raw salt bytes, so
 // it uses the explicit-length MD5 extern.
-fn md5Response(password: string, user: string, saltBuf: string, saltOff: int) -> string {
-    inner := crypto.Md5Hex(str.Concat(password, user))
+fn md5Response(password: string, passwordLen: int, user: string, saltBuf: string, saltOff: int) -> string {
+    userLen := str.Len(user)
+    pwUser := libc.malloc(passwordLen + userLen + 1)
+    libc.memcpy(pwUser, password, int64(passwordLen))
+    libc.memcpy(string(int64(pwUser) + int64(passwordLen)), user, int64(userLen))
+    inner := md5HexBytes(pwUser, passwordLen + userLen)
+    libc.free(pwUser)
     // 32 hex chars + 4 salt bytes.
     buf := libc.calloc(37, 1)
     libc.memcpy(buf, inner, int64(32))
@@ -856,6 +1757,7 @@ struct ScramState {
     serverFirst: string  // the server-first-message (for authMessage)
     nonce: string  // the combined client+server nonce
     password: string  // the password (needed across steps)
+    passwordLen: int  // explicit password byte length
 }
 
 // saslHasScram scans the NUL-separated mechanism list in an
@@ -890,12 +1792,13 @@ fn saslHasScram(body: string, off: int, len: int) -> bool {
 // scramStart sends the SASLInitialResponse carrying the
 // client-first-message: "n,," + "n=,r=<nonce>". The user field is empty
 // because PostgreSQL takes the user name from the startup message.
-fn scramStart(nc: *net.Connection, s: *ScramState, password: string) -> errors.Error {
+fn scramStart(c: *Conn, s: *ScramState, password: string, passwordLen: int) -> errors.Error {
     raw := crypto.RandomBytes(18)
     nonce := base64.Encode(raw, 18)
     libc.free(raw)
     s.clientFirstBare = str.Concat("n=,r=", nonce)
     s.password = password
+    s.passwordLen = passwordLen
     clientFirst := str.Concat("n,,", s.clientFirstBare)
     cfLen := str.Len(clientFirst)
     // Payload: mechanism cstring + int32 length + client-first bytes.
@@ -903,7 +1806,7 @@ fn scramStart(nc: *net.Connection, s: *ScramState, password: string) -> errors.E
     bwCStr(&w, "SCRAM-SHA-256")
     bw32(&w, cfLen)
     bwStr(&w, clientFirst)
-    ok := sendFrame(nc, 112, w.buf, w.pos) // 'p'
+    ok := sendFrame(c, 112, w.buf, w.pos) // 'p'
     libc.free(w.buf)
     if !ok {
         return errors.New("pg: SCRAM initial write failed")
@@ -915,7 +1818,7 @@ fn scramStart(nc: *net.Connection, s: *ScramState, password: string) -> errors.E
 // scramContinue processes the server-first-message
 // ("r=<nonce>,s=<b64salt>,i=<iterations>"), computes the client proof,
 // and sends the client-final-message.
-fn scramContinue(nc: *net.Connection, s: *ScramState, serverFirst: string) -> errors.Error {
+fn scramContinue(c: *Conn, s: *ScramState, serverFirst: string) -> errors.Error {
     s.serverFirst = serverFirst
     nonce := scramAttr(serverFirst, "r")
     saltB64 := scramAttr(serverFirst, "s")
@@ -944,7 +1847,7 @@ fn scramContinue(nc: *net.Connection, s: *ScramState, serverFirst: string) -> er
 
     // SaltedPassword := Hi(password, salt, iterations) — PBKDF2-HMAC-SHA256
     // reduced to a single 32-byte block.
-    pwLen := str.Len(s.password)
+    pwLen := s.passwordLen
     blk := libc.calloc(saltLen + 5, 1)
     libc.memcpy(blk, salt, int64(saltLen))
     // INT(1) big-endian block counter per PBKDF2.
@@ -1015,7 +1918,7 @@ fn scramContinue(nc: *net.Connection, s: *ScramState, serverFirst: string) -> er
     cfLen := str.Len(clientFinal)
     w := bwNew(cfLen + 8)
     bwStr(&w, clientFinal)
-    ok := sendFrame(nc, 112, w.buf, w.pos) // 'p' — SASLResponse
+    ok := sendFrame(c, 112, w.buf, w.pos) // 'p' — SASLResponse
     libc.free(w.buf)
     if !ok {
         return errors.New("pg: SCRAM final write failed")
@@ -1125,13 +2028,34 @@ fn simpleQuery(c: *Conn, sql: string) -> (Result, errors.Error) {
     n := str.Len(sql)
     w := bwNew(n + 8)
     bwCStr(&w, sql)
-    ok := sendFrame(&c.nc, 81, w.buf, w.pos) // 'Q'
+    ok := sendFrame(c, 81, w.buf, w.pos) // 'Q'
     libc.free(w.buf)
     if !ok {
         c.lastErr = "pg: query write failed"
         return empty, errors.New(c.lastErr)
     }
     return collectResults(c, empty)
+}
+
+// parseNotification decodes one NotificationResponse body: int32 pid,
+// cstring channel, cstring payload. Malformed bodies yield empty strings
+// rather than reads beyond the message boundary.
+fn parseNotification(body: string, len: int) -> Notification {
+    var n Notification
+    if len < 4 {
+        return n
+    }
+    n.pid = rd32(body, 0)
+    off := 4
+    chanLen := cstrlen(string(int64(body) + int64(off)), len - off)
+    n.channel = copyBytes(body, off, chanLen)
+    off = off + chanLen + 1
+    if off > len {
+        return n
+    }
+    payLen := cstrlen(string(int64(body) + int64(off)), len - off)
+    n.payload = copyBytes(body, off, payLen)
+    return n
 }
 
 // collectResults reads backend messages until ReadyForQuery, filling res
@@ -1141,7 +2065,7 @@ fn simpleQuery(c: *Conn, sql: string) -> (Result, errors.Error) {
 fn collectResults(c: *Conn, res: Result) -> (Result, errors.Error) {
     errMsg := ""
     for {
-        msg, mok := readMsg(&c.nc)
+        msg, mok := readMsg(c)
         if !mok {
             c.lastErr = "pg: connection lost during query"
             return res, errors.New(c.lastErr)
@@ -1170,6 +2094,9 @@ fn collectResults(c: *Conn, res: Result) -> (Result, errors.Error) {
                 return res, errors.New(errMsg)
             }
             return res, errors.New("")
+        } else if t == 65 { // 'A' — NotificationResponse: queue for WaitNotification
+            c.pendingNotes = append(c.pendingNotes, parseNotification(msg.body, msg.len))
+            libc.free(msg.body)
         } else if t == 78 { // 'N' — NoticeResponse: ignore
             libc.free(msg.body)
         } else if t == 110 { // 'n' — NoData (extended Describe of non-row statement)
@@ -1204,6 +2131,7 @@ fn parseRowDescription(res: *Result, body: string, len: int) {
     // simple query only the last result set's columns are meaningful.
     var cols []string
     var types []int
+    var formats []int
     off := 2
     i := 0
     for i < count {
@@ -1222,11 +2150,18 @@ fn parseRowDescription(res: *Result, body: string, len: int) {
         } else {
             types = append(types, 0)
         }
+        formatOff := end + 1 + 4 + 2 + 4 + 2 + 4
+        if formatOff + 2 <= len {
+            formats = append(formats, rd16(body, formatOff))
+        } else {
+            formats = append(formats, 0)
+        }
         off = end + 1 + 4 + 2 + 4 + 2 + 4 + 2
         i = i + 1
     }
     res.columns = cols
     res.colTypes = types
+    res.colFormats = formats
     res.ncols = len(cols)
 }
 
@@ -1248,6 +2183,7 @@ fn parseDataRow(res: *Result, body: string, len: int) {
         if isMinusOneLen(body, off) {
             res.values = append(res.values, "")
             res.nulls = append(res.nulls, true)
+            res.valueLens = append(res.valueLens, 0)
             off = off + 4
         } else {
             vlen := rd32(body, off)
@@ -1257,6 +2193,7 @@ fn parseDataRow(res: *Result, body: string, len: int) {
             }
             res.values = append(res.values, copyBytes(body, off, vlen))
             res.nulls = append(res.nulls, false)
+            res.valueLens = append(res.valueLens, vlen)
             off = off + vlen
         }
         i = i + 1
@@ -1292,6 +2229,31 @@ fn tagAffected(tag: string) -> int64 {
     return v
 }
 
+// maxPreparedStatements bounds the per-connection prepared-statement
+// cache. Once full, queries fall back to the unnamed uncached path rather
+// than growing memory without bound.
+const maxPreparedStatements = 64
+
+// preparedIndex returns the cache index for sql, or -1 when absent.
+fn preparedIndex(c: *Conn, sql: string) -> int {
+    for i := 0; i < len(c.preparedSQL); i = i + 1 {
+        if str.Equal(c.preparedSQL[i], sql) {
+            return i
+        }
+    }
+    return -1
+}
+
+// clearPrepared drops client-side prepared-cache metadata. Server-side
+// statements disappear with the session; after any protocol error the
+// safest recovery is to prepare again on the next use.
+fn clearPrepared(c: *Conn) {
+    var emptySQL []string
+    var emptyName []string
+    c.preparedSQL = emptySQL
+    c.preparedName = emptyName
+}
+
 // ---------------------------------------------------------------------------
 // Extended query protocol
 // ---------------------------------------------------------------------------
@@ -1300,11 +2262,26 @@ fn tagAffected(tag: string) -> int64 {
 // text-format parameters bound to the query's $1..$n placeholders.
 // All five messages are written in one pipelined burst, then results are
 // collected until ReadyForQuery.
-fn extendedQuery(c: *Conn, sql: string, params: []string, nulls: []bool) -> (Result, errors.Error) {
+fn extendedQueryMode(c: *Conn, sql: string, params: []string, nulls: []bool, binaryResults: bool) -> (Result, errors.Error) {
     var empty Result
     if !c.connected {
         return empty, errors.New("pg: not connected")
     }
+    // Reuse a named prepared statement when this exact SQL has been seen
+    // before. The cache is deliberately small and connection-local; when
+    // full, the query uses the traditional unnamed parse-each-time path.
+    stmtName := ""
+    cacheIdx := preparedIndex(c, sql)
+    useCached := cacheIdx >= 0
+    if useCached {
+        stmtName = c.preparedName[cacheIdx]
+    } else if len(c.preparedSQL) < maxPreparedStatements {
+        stmtName = str.Concat("pg_stmt_", strconv.Itoa(c.preparedNext))
+        c.preparedNext = c.preparedNext + 1
+        c.preparedSQL = append(c.preparedSQL, sql)
+        c.preparedName = append(c.preparedName, stmtName)
+    }
+    sendParse := !useCached
     sqlLen := str.Len(sql)
     // Compute the total payload size exactly: Parse + Bind + Describe +
     // Execute + Sync.
@@ -1314,19 +2291,23 @@ fn extendedQuery(c: *Conn, sql: string, params: []string, nulls: []bool) -> (Res
     }
     w := bwNew(cap)
 
-    // Parse (unnamed statement): cstring "" + cstring query + int16 0.
-    bwByte(&w, 0)
-    bwCStr(&w, sql)
-    bw16(&w, 0)
-    if !flushFrame(c, &w, 80) { // 'P'
-        return empty, errors.New("pg: parse write failed")
+    // Parse: cstring statement + cstring query + int16 0. Cached
+    // statements skip this message entirely — the proof of caching is
+    // that repeated executions send only Bind/Describe/Execute/Sync.
+    if sendParse {
+        bwCStr(&w, stmtName)
+        bwCStr(&w, sql)
+        bw16(&w, 0)
+        if !flushFrame(c, &w, 80) { // 'P'
+            return empty, errors.New("pg: parse write failed")
+        }
     }
 
-    // Bind (unnamed portal to unnamed statement): cstring + cstring +
-    // int16 0 param formats (all text) + int16 nparams + values +
-    // int16 0 result formats (all text).
+    // Bind (unnamed portal to the selected statement): cstring portal +
+    // cstring statement + int16 0 param formats (all text) + int16
+    // nparams + values + result formats.
     bwByte(&w, 0)
-    bwByte(&w, 0)
+    bwCStr(&w, stmtName)
     bw16(&w, 0)
     bw16(&w, len(params))
     for i := 0; i < len(params); i = i + 1 {
@@ -1342,7 +2323,13 @@ fn extendedQuery(c: *Conn, sql: string, params: []string, nulls: []bool) -> (Res
             bwStr(&w, params[i])
         }
     }
-    bw16(&w, 0)
+    if binaryResults {
+        // One result-format entry applies to every column: binary.
+        bw16(&w, 1)
+        bw16(&w, 1)
+    } else {
+        bw16(&w, 0)
+    }
     if !flushFrame(c, &w, 66) { // 'B'
         return empty, errors.New("pg: bind write failed")
     }
@@ -1367,14 +2354,209 @@ fn extendedQuery(c: *Conn, sql: string, params: []string, nulls: []bool) -> (Res
     }
 
     libc.free(w.buf)
-    return collectResults(c, empty)
+    res, qerr := collectResults(c, empty)
+    if qerr.message != "" {
+        // A failed Parse/Bind can leave cache metadata optimistic. Clearing
+        // the small cache is conservative, correct, and cheap; successful
+        // statements are simply prepared again on next use.
+        clearPrepared(c)
+    }
+    return res, qerr
+}
+
+// pipelineQueryBatch executes a batch of extended-protocol statements as a
+// single pipeline: every statement's Parse (when not cached), Bind, Describe,
+// and Execute messages are written first, followed by exactly one Sync. This
+// is PostgreSQL's real pipelining mode, not merely several simple-query
+// frames sent close together.
+fn pipelineQueryBatch(c: *Conn, sqls: []string, params: [][]string, nulls: [][]bool) -> ([]Result, errors.Error) {
+    var results []Result
+    if !c.connected {
+        return results, errors.New("pg: not connected")
+    }
+    if len(sqls) == 0 {
+        return results, errors.New("")
+    }
+    if len(params) > 0 && len(params) != len(sqls) {
+        return results, errors.New("pg: pipeline params length mismatch")
+    }
+    if len(nulls) > 0 && len(nulls) != len(sqls) {
+        return results, errors.New("pg: pipeline nulls length mismatch")
+    }
+
+    cap := 512
+    for qi := 0; qi < len(sqls); qi = qi + 1 {
+        cap = cap + str.Len(sqls[qi]) * 2 + 96
+        if len(params) > 0 {
+            for pi := 0; pi < len(params[qi]); pi = pi + 1 {
+                cap = cap + str.Len(params[qi][pi]) + 16
+            }
+        }
+    }
+    w := bwNew(cap)
+
+    for qi := 0; qi < len(sqls); qi = qi + 1 {
+        sql := sqls[qi]
+        var qp []string
+        var qn []bool
+        if len(params) > 0 {
+            qp = params[qi]
+        }
+        if len(nulls) > 0 {
+            qn = nulls[qi]
+        }
+
+        // Use the same connection-local prepared-statement cache as a
+        // singleton extended query. In-order frontend messages make it valid
+        // for a later batch entry to bind a statement parsed earlier in the
+        // same pipeline.
+        stmtName := ""
+        cacheIdx := preparedIndex(c, sql)
+        useCached := cacheIdx >= 0
+        if useCached {
+            stmtName = c.preparedName[cacheIdx]
+        } else if len(c.preparedSQL) < maxPreparedStatements {
+            stmtName = str.Concat("pg_stmt_", strconv.Itoa(c.preparedNext))
+            c.preparedNext = c.preparedNext + 1
+            c.preparedSQL = append(c.preparedSQL, sql)
+            c.preparedName = append(c.preparedName, stmtName)
+        }
+        if !useCached {
+            bwCStr(&w, stmtName)
+            bwCStr(&w, sql)
+            bw16(&w, 0)
+            if !flushFrame(c, &w, 80) { // 'P' Parse
+                libc.free(w.buf)
+                return results, errors.New("pg: pipeline parse write failed")
+            }
+        }
+
+        // Bind the unnamed portal. All parameters use text format and all
+        // results use text format in this batch API.
+        bwByte(&w, 0)
+        bwCStr(&w, stmtName)
+        bw16(&w, 0)
+        bw16(&w, len(qp))
+        for pi := 0; pi < len(qp); pi = pi + 1 {
+            isNull := false
+            if pi < len(qn) {
+                isNull = qn[pi]
+            }
+            if isNull {
+                bw32(&w, -1)
+            } else {
+                plen := str.Len(qp[pi])
+                bw32(&w, plen)
+                bwStr(&w, qp[pi])
+            }
+        }
+        bw16(&w, 0)
+        if !flushFrame(c, &w, 66) { // 'B' Bind
+            libc.free(w.buf)
+            return results, errors.New("pg: pipeline bind write failed")
+        }
+
+        // Describe portal, then Execute it with no row limit.
+        bwByte(&w, 80) // 'P' portal variant
+        bwByte(&w, 0)
+        if !flushFrame(c, &w, 68) { // 'D' Describe
+            libc.free(w.buf)
+            return results, errors.New("pg: pipeline describe write failed")
+        }
+        bwByte(&w, 0)
+        bw32(&w, 0)
+        if !flushFrame(c, &w, 69) { // 'E' Execute
+            libc.free(w.buf)
+            return results, errors.New("pg: pipeline execute write failed")
+        }
+    }
+
+    // Exactly one Sync terminates the whole pipeline.
+    if !flushFrame(c, &w, 83) { // 'S' Sync
+        libc.free(w.buf)
+        return results, errors.New("pg: pipeline sync write failed")
+    }
+    libc.free(w.buf)
+
+    results, qerr := collectPipelineResults(c, len(sqls))
+    if qerr.message != "" {
+        clearPrepared(c)
+    }
+    return results, qerr
+}
+
+// collectPipelineResults reads responses for one extended-protocol pipeline.
+// A CommandComplete (or EmptyQueryResponse) closes the current result and
+// starts the next; ReadyForQuery appears only once after the trailing Sync.
+fn collectPipelineResults(c: *Conn, expected: int) -> ([]Result, errors.Error) {
+    var results []Result
+    cur := Result{}
+    errMsg := ""
+    for {
+        msg, mok := readMsg(c)
+        if !mok {
+            c.lastErr = "pg: connection lost during pipeline"
+            return results, errors.New(c.lastErr)
+        }
+        t := msg.mtype
+        if t == 84 { // 'T' RowDescription
+            parseRowDescription(&cur, msg.body, msg.len)
+            libc.free(msg.body)
+        } else if t == 68 { // 'D' DataRow
+            parseDataRow(&cur, msg.body, msg.len)
+            libc.free(msg.body)
+        } else if t == 67 { // 'C' CommandComplete
+            cur.tag = copyBytes(msg.body, 0, cstrlen(msg.body, msg.len))
+            cur.affected = tagAffected(cur.tag)
+            libc.free(msg.body)
+            results = append(results, cur)
+            cur = Result{}
+        } else if t == 73 { // 'I' EmptyQueryResponse
+            libc.free(msg.body)
+            results = append(results, cur)
+            cur = Result{}
+        } else if t == 69 { // 'E' ErrorResponse
+            errMsg = parseErrorMessage(msg.body, msg.len)
+            libc.free(msg.body)
+        } else if t == 90 { // 'Z' ReadyForQuery: end of pipeline
+            if msg.len >= 1 {
+                c.txStatus = Skink_mem_byte(msg.body, int64(0))
+            }
+            libc.free(msg.body)
+            if str.Len(errMsg) > 0 {
+                c.lastErr = errMsg
+                return results, errors.New(errMsg)
+            }
+            if len(results) != expected {
+                c.lastErr = "pg: pipeline result count mismatch"
+                return results, errors.New(c.lastErr)
+            }
+            return results, errors.New("")
+        } else if t == 65 { // 'A' NotificationResponse
+            c.pendingNotes = append(c.pendingNotes, parseNotification(msg.body, msg.len))
+            libc.free(msg.body)
+        } else if t == 78 || t == 110 || t == 49 || t == 50 || t == 51 || t == 115 {
+            // NoticeResponse, NoData, ParseComplete, BindComplete,
+            // CloseComplete, PortalSuspended: protocol progress markers.
+            libc.free(msg.body)
+        } else {
+            // Unknown messages are length-framed and can be skipped safely.
+            libc.free(msg.body)
+        }
+    }
+    return results, errors.New("pg: unreachable")
+}
+
+// extendedQuery is the text-result form of the extended protocol.
+fn extendedQuery(c: *Conn, sql: string, params: []string, nulls: []bool) -> (Result, errors.Error) {
+    return extendedQueryMode(c, sql, params, nulls, false)
 }
 
 // flushFrame wraps the payload accumulated so far in w into one framed
 // message and resets the writer cursor for the next message. The same
 // backing buffer is reused across the pipelined batch.
 fn flushFrame(c: *Conn, w: *bufWriter, mtype: int) -> bool {
-    ok := sendFrame(&c.nc, mtype, w.buf, w.pos)
+    ok := sendFrame(c, mtype, w.buf, w.pos)
     w.pos = 0
     return ok
 }

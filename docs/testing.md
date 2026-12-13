@@ -385,9 +385,12 @@ also creates ceilings. A green run does **not** establish the following:
   `SKINK_LLAMA_CPP_LIB` points at the optional pinned llama.cpp shared
   library when it is not installed system-wide), so a default green run does
   not establish generation quality or validate a large production model.
-- **External database servers.** SQLite/in-memory paths can be tested locally.
-  They do not validate behavior against PostgreSQL, MySQL, or other external
-  database deployments unless such a test is explicitly added.
+- **External database servers beyond the optional PostgreSQL fixture.**
+  SQLite/in-memory paths can be tested locally. `std/pg` has in-process
+  wire-protocol mock coverage plus `tests/pg_live_test.sh`, which runs a real
+  TLS PostgreSQL check when `SKINK_PG_LIVE_DSN` is supplied or when podman and
+  a local `postgres:16` image are available; otherwise it skips explicitly.
+  MySQL and other external database deployments are not validated.
 - **Attached hardware.** GPIO, I2C, and SPI tests use validation logic, stubs,
   simulated filesystems/file descriptors, and negative strict-open checks. They
   do not verify electrical signaling or a real peripheral attached to a
