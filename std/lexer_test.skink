@@ -1,0 +1,37 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/lexer_test.skink
+// Purpose: Regression tests for lexer keyword recognition through the
+//          compiler-global keyword map.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module lexer_test
+
+import "testing"
+import "std/lexer"
+
+// TestKeywordMapTokenizesReservedWords guards the lexer keyword-table
+// cleanup: representative short, long, aliased, and non-keyword words must
+// retain exactly the same token kinds after keyword lookup moved from byte
+// comparison chains to the global map initialized before program start.
+pub fn TestKeywordMapTokenizesReservedWords() {
+    tokens := lexer.Tokenize("as byte uint8 fn descending ascending notakeyword")
+    testing.AssertTrue(len(tokens) == 8, "keyword token count")
+    testing.AssertEqualInt(lexer.T_AS, tokens[0].kind, "as keyword kind")
+    testing.AssertEqualInt(lexer.T_UINT8, tokens[1].kind, "byte alias keyword kind")
+    testing.AssertEqualInt(lexer.T_UINT8, tokens[2].kind, "uint8 keyword kind")
+    testing.AssertEqualInt(lexer.T_FN, tokens[3].kind, "fn keyword kind")
+    testing.AssertEqualInt(lexer.T_DESCENDING, tokens[4].kind, "descending keyword kind")
+    testing.AssertEqualInt(lexer.T_ASCENDING, tokens[5].kind, "ascending keyword kind")
+    testing.AssertEqualInt(lexer.T_IDENT, tokens[6].kind, "non-keyword remains identifier")
+    testing.AssertEqualInt(lexer.T_EOF, tokens[7].kind, "keyword input ends at EOF")
+}

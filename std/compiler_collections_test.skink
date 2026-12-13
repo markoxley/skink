@@ -425,6 +425,36 @@ pub fn TestSliceOfStructsWithHeapFields() {
     testing.AssertEqualString("cell", cells[0].name, "first element intact")
 }
 
+
+// === Compiler-global map initialization ===
+
+// ccPopulateGlobalMap is invoked from a global initializer so the test
+// covers function-call initialization of a module-level map.
+fn ccPopulateGlobalMap() -> map[string]int {
+    m := make(map[string]int)
+    m["nested"] = 7
+    return m
+}
+
+// ccGlobalMapFromFn is initialized through a function call at global scope.
+var ccGlobalMapFromFn = ccPopulateGlobalMap()
+
+// ccGlobalMap is initialized directly with make() at global scope.
+var ccGlobalMap = make(map[string]int)
+
+// TestGlobalMapInitialization verifies that global map variables may be
+// initialized with make() or a function returning a map before ordinary
+// code runs, and that they remain normal mutable maps afterwards.
+pub fn TestGlobalMapInitialization() {
+    ccGlobalMap["alpha"] = 11
+    v, ok := ccGlobalMap["alpha"]
+    testing.AssertTrue(ok, "global make(map) entry present")
+    testing.AssertEqualInt(11, v, "global make(map) entry value")
+    fv, fok := ccGlobalMapFromFn["nested"]
+    testing.AssertTrue(fok, "function-initialized global map entry present")
+    testing.AssertEqualInt(7, fv, "function-initialized global map entry value")
+}
+
 // === Array destructor scan count (comp_error.md #99) ===
 
 // Skink_rc_live_objects returns the number of RC-managed blocks currently
