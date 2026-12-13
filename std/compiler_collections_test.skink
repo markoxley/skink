@@ -17,6 +17,7 @@ module compiler_collections_test
 
 import "testing"
 import "std/str"
+import "std/strconv"
 
 // === Slice Basics ===
 
@@ -453,6 +454,37 @@ pub fn TestGlobalMapInitialization() {
     fv, fok := ccGlobalMapFromFn["nested"]
     testing.AssertTrue(fok, "function-initialized global map entry present")
     testing.AssertEqualInt(7, fv, "function-initialized global map entry value")
+}
+
+
+// TestMapConcatKeyLifetime stress-tests RC-managed strings produced by
+// str.Concat as builtin-map keys and values. Each temporary key/value is
+// dropped by its insertion frame immediately; the map must have retained
+// its own references. The allocation churn between insertion and lookup
+// makes the old dangling-key failure mode much more likely to reuse the
+// freed memory, while the content lookups prove keys still compare by
+// their original text.
+pub fn TestMapConcatKeyLifetime() {
+    m := make(map[string]string)
+    for i := 0; i < 128; i = i + 1 {
+        key := str.Concat("concat-key-", strconv.Itoa(i))
+        val := str.Concat("concat-value-", strconv.Itoa(i))
+        m[key] = val
+    }
+    for j := 0; j < 256; j = j + 1 {
+        churn := str.Concat("overwrite-memory-", strconv.Itoa(j))
+        testing.AssertTrue(str.Len(churn) > 0, "allocation churn allocated")
+    }
+    for i := 0; i < 128; i = i + 1 {
+        probe := str.Concat("concat-key-", strconv.Itoa(i))
+        want := str.Concat("concat-value-", strconv.Itoa(i))
+        got, ok := m[probe]
+        testing.AssertTrue(ok, "concat-produced key survived insertion-frame teardown")
+        testing.AssertEqualString(want, got, "concat-produced value survived insertion-frame teardown")
+    }
+    delete(m, str.Concat("concat-key-", strconv.Itoa(5)))
+    _, gone := m[str.Concat("concat-key-", strconv.Itoa(5))]
+    testing.AssertTrue(!gone, "deleted concat-produced key removed")
 }
 
 // === Array destructor scan count (comp_error.md #99) ===

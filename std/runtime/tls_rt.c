@@ -141,6 +141,11 @@ int Skink_tls_ctx_add_cert(void *ctx, const char *hostname,
   }
   e->parent = (SSL_CTX *)ctx;
   e->host = strdup(hostname);
+  if (!e->host) {
+    SSL_CTX_free(child);
+    free(e);
+    return -1;
+  }
   e->child = child;
   SKINK_MUTEX_LOCK(sni_mu);
   e->next = sni_entries;
@@ -301,6 +306,14 @@ static void sess_store(const char *key, SSL_SESSION *sess) {
       SSL_SESSION_free(sess);
     return;
   }
+  // Duplicate before taking the cache lock. If the copy cannot be
+  // allocated, drop the session reference rather than dereferencing NULL
+  // or installing a corrupt cache entry.
+  char *key_copy = strdup(key);
+  if (!key_copy) {
+    SSL_SESSION_free(sess);
+    return;
+  }
   SKINK_MUTEX_LOCK(client_mu);
   int slot = -1;
   for (int i = 0; i < sess_cache_count; i++) {
@@ -320,7 +333,7 @@ static void sess_store(const char *key, SSL_SESSION *sess) {
   if (sess_cache[slot].sess)
     SSL_SESSION_free(sess_cache[slot].sess);
   free(sess_cache[slot].key);
-  sess_cache[slot].key = strdup(key);
+  sess_cache[slot].key = key_copy;
   sess_cache[slot].sess = sess;
   SKINK_MUTEX_UNLOCK(client_mu);
 }
@@ -387,7 +400,12 @@ void *Skink_tls_client_connect_ex(int fd, const char *hostname, int port,
     SSL_set_session(ssl, cached);
     SSL_SESSION_free(cached);
   }
-  SSL_set_app_data(ssl, strdup(keybuf));
+  char *cache_key = strdup(keybuf);
+  if (!cache_key) {
+    SSL_free(ssl);
+    return NULL;
+  }
+  SSL_set_app_data(ssl, cache_key);
 
   if (SSL_connect(ssl) <= 0) {
     free(SSL_get_app_data(ssl));
