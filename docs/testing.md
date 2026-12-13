@@ -379,8 +379,12 @@ also creates ceilings. A green run does **not** establish the following:
   returns cleanly, not that a remote Internet service is reachable or compatible.
 - **A live MQTT broker.** MQTT tests cover construction and invalid-context
   errors; they do not prove interoperability with a broker.
-- **A real LLM model.** LLM tests exercise missing-model and invalid-context
-  behavior rather than generation quality or a successful large-model load.
+- **A real LLM model by default.** LLM tests always exercise missing-model,
+  invalid-context, and HTTP protocol behavior. Native generation/embeddings
+  run only when `SKINK_TEST_LLAMA_GGUF` points at a GGUF fixture (and
+  `SKINK_LLAMA_CPP_LIB` points at the optional pinned llama.cpp shared
+  library when it is not installed system-wide), so a default green run does
+  not establish generation quality or validate a large production model.
 - **External database servers.** SQLite/in-memory paths can be tested locally.
   They do not validate behavior against PostgreSQL, MySQL, or other external
   database deployments unless such a test is explicitly added.

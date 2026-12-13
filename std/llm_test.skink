@@ -5,14 +5,16 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/llm_test.skink
-// Purpose: Regression tests for std/llm. Covers the original native-stub
-//          behavior (LoadModel failure paths) plus the HTTP backend: a
-//          loopback mock server validates the exact request JSON the client
-//          POSTs and answers with crafted OpenAI-compatible responses —
-//          happy-path chat, multi-turn serialization, embeddings, unicode,
-//          chunked transfer encoding, auth headers, 401/500 error statuses,
-//          malformed JSON, truncated bodies, slow servers (timeout), and
-//          connection-refused handling.
+// Purpose: Regression tests for std/llm. Covers graceful native-backend
+//          failure paths, optional real in-process llama.cpp inference when
+//          SKINK_TEST_LLAMA_GGUF points at a GGUF fixture (with
+//          SKINK_LLAMA_CPP_LIB selecting the shared library when needed), and
+//          the HTTP backend: a loopback mock server validates the exact
+//          request JSON the client POSTs and answers with crafted
+//          OpenAI-compatible responses — happy-path chat, multi-turn
+//          serialization, embeddings, unicode, chunked transfer encoding,
+//          auth headers, 401/500 error statuses, malformed JSON, truncated
+//          bodies, slow servers (timeout), and connection-refused handling.
 // Author:  Mark Oxley
 // Created: 2026
 //
@@ -23,6 +25,7 @@
 module llm_test
 import "std/llm"
 import "std/net"
+import "std/os"
 import "std/str"
 import "std/time"
 import "std/fmt"
@@ -145,7 +148,7 @@ fn httpResponseString(body: string) -> string {
     return resp
 }
 
-// --- Original native-stub regression tests ---------------------------------
+// --- Native-backend failure-path regression tests ---------------------------
 
 // TestLoadModelFail verifies that loading a non-existent model fails gracefully.
 pub fn TestLoadModelFail() {
@@ -154,6 +157,10 @@ pub fn TestLoadModelFail() {
     if err.message == "" {
         Errorf("LoadModel with bad path should return error")
     }
+    if err.message == "load model failed" {
+        Errorf("LoadModel should expose the backend diagnostic, not a generic placeholder")
+    }
+    testing.AssertContains(err.message, "llama.cpp", "bad-path diagnostic identifies the native backend")
     if ctx.handle != 0 {
         Errorf("LoadModel with bad path should return handle 0")
     }
@@ -218,6 +225,70 @@ pub fn TestEmbeddingsInvalid() {
         Errorf("Embeddings with no backend server should return empty slice")
     }
     resetConfig()
+}
+
+// TestNativeLlamaCppGenerationEmbeddingsAndLifetime exercises the optional
+// in-process backend end to end when SKINK_TEST_LLAMA_GGUF names a real GGUF
+// model. The test is intentionally conditional so the standard suite remains
+// hermetic and passes on machines without the optional native library or a
+// model fixture; setting the model variable is an explicit opt-in and load
+// failures then fail the test rather than silently skipping it.
+pub fn TestNativeLlamaCppGenerationEmbeddingsAndLifetime() {
+    resetConfig()
+    modelPath := os.Getenv("SKINK_TEST_LLAMA_GGUF")
+    if modelPath == "" {
+        return
+    }
+    ctx, err := llm.LoadModel(modelPath, 128)
+    testing.AssertEqualString("", err.message, "native GGUF model should load")
+    if err.message != "" {
+        return
+    }
+    if ctx.handle == 0 {
+        Errorf("successful native load should return a non-zero handle")
+    }
+
+    one, oneErr := ctx.Generate("Once upon a", 1)
+    testing.AssertEqualString("", oneErr.message, "one-token native generation")
+    eight, eightErr := ctx.Generate("Once upon a", 8)
+    testing.AssertEqualString("", eightErr.message, "eight-token native generation")
+    testing.AssertTrue(str.Len(one) <= str.Len(eight), "maxTokens must cap generated output")
+
+    // A prompt far larger than the 128-token context must fail with the
+    // runtime's explicit context-size diagnostic rather than overflowing the
+    // llama.cpp KV context or crashing.
+    longPrompt := ""
+    for i := 0; i < 80; i = i + 1 {
+        longPrompt = str.Concat(longPrompt, "once upon a time ")
+    }
+    _, longErr := ctx.Generate(longPrompt, 8)
+    testing.AssertTrue(longErr.message != "", "oversized native prompt should return an error")
+    testing.AssertContains(longErr.message, "context size", "oversized prompt diagnostic")
+
+    // The compatibility ChatCompletion API concatenates roles into a prompt
+    // when a native handle is active; one token keeps this fast while still
+    // covering that adapter path.
+    var nativeMsgs []llm.ChatMessage
+    nativeMsgs = append(nativeMsgs, llm.ChatMessage{role: "user", content: "hello"})
+    _, chatErr := llm.ChatCompletion(&ctx, nativeMsgs, 1)
+    testing.AssertEqualString("", chatErr.message, "native ChatCompletion adapter")
+
+    embs := ctx.Embeddings("embedding smoke test")
+    testing.AssertTrue(len(embs) > 0, "native embeddings should return a non-empty vector")
+    nonZero := false
+    for i := 0; i < len(embs); i = i + 1 {
+        if embs[i] != 0.0 {
+            nonZero = true
+        }
+    }
+    testing.AssertTrue(nonZero, "native embedding vector should contain non-zero data")
+
+    ctx.Close()
+    if ctx.handle != 0 {
+        Errorf("native Close should zero the handle")
+    }
+    // Close is intentionally idempotent; a second call must be a no-op.
+    ctx.Close()
 }
 
 // --- HTTP backend configuration tests --------------------------------------
@@ -451,6 +522,42 @@ fn hexHelper(n: int) -> string {
     return str.BuilderValue(b)
 }
 
+// --- Error-injection helpers -------------------------------------------------
+
+// chatErrorFor drives one chat request against a one-shot mock and returns
+// the client error message. It keeps the shape-error tests compact while
+// still exercising the full network/request/response path.
+fn chatErrorFor(port: int, response: string) -> string {
+    startMock(port, response)
+    llm.SetBackend(mockURL(port))
+    var msgs []llm.ChatMessage
+    msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
+    _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
+    <-mockDone
+    resetConfig()
+    return err.message
+}
+
+// generateErrorFor is the completions-endpoint analogue of chatErrorFor.
+fn generateErrorFor(port: int, response: string) -> string {
+    startMock(port, response)
+    llm.SetBackend(mockURL(port))
+    _, err := llm.GenerateText("hello", 5)
+    <-mockDone
+    resetConfig()
+    return err.message
+}
+
+// embedErrorFor is the embeddings-endpoint analogue of chatErrorFor.
+fn embedErrorFor(port: int, response: string) -> string {
+    startMock(port, response)
+    llm.SetBackend(mockURL(port))
+    _, err := llm.Embed("hello")
+    <-mockDone
+    resetConfig()
+    return err.message
+}
+
 // --- Error-path tests -------------------------------------------------------
 
 // TestHTTP401 verifies a 401 response surfaces a clean error including the
@@ -613,6 +720,68 @@ pub fn TestMissingChoices() {
     }
     testing.AssertContains(err.message, "choices", "error mentions choices")
     resetConfig()
+}
+
+// TestAPIErrorAndShapeBranches covers the endpoint-specific error and
+// response-shape branches that happy-path tests cannot reach.
+pub fn TestAPIErrorAndShapeBranches() {
+    resetConfig()
+    msg := chatErrorFor(18120, httpResponseString("{\"error\":{\"message\":\"backend says no\"}}"))
+    testing.AssertEqualString("backend says no", msg, "OpenAI error object returned")
+    msg = chatErrorFor(18121, httpResponseString("{\"choices\":[{}]}"))
+    testing.AssertContains(msg, "choices[0].message", "missing message object rejected")
+
+    msg = generateErrorFor(18122, "HTTP/1.1 503 unavailable\r\nContent-Length: 4\r\n\r\nbusy")
+    testing.AssertContains(msg, "503", "completion status error")
+    msg = generateErrorFor(18123, httpResponseString("not-json"))
+    testing.AssertContains(msg, "malformed JSON", "completion malformed json")
+    msg = generateErrorFor(18124, httpResponseString("{}"))
+    testing.AssertContains(msg, "choices", "completion missing choices")
+
+    msg = embedErrorFor(18125, "HTTP/1.1 502 bad gateway\r\nContent-Length: 3\r\n\r\nbad")
+    testing.AssertContains(msg, "502", "embedding status error")
+    msg = embedErrorFor(18126, httpResponseString("not-json"))
+    testing.AssertContains(msg, "malformed JSON", "embedding malformed json")
+    msg = embedErrorFor(18127, httpResponseString("{}"))
+    testing.AssertContains(msg, "data", "embedding missing data")
+    msg = embedErrorFor(18128, httpResponseString("{\"data\":[{}]}"))
+    testing.AssertContains(msg, "embedding", "embedding missing vector")
+}
+
+// TestHTTPFramingErrorBranches covers malformed HTTP status/header/chunk
+// framing and verifies these protocol errors are surfaced distinctly from
+// JSON shape errors.
+pub fn TestHTTPFramingErrorBranches() {
+    resetConfig()
+    msg := chatErrorFor(18129, "garbage\r\n\r\n")
+    testing.AssertContains(msg, "bad status line", "bad status line rejected")
+    msg = chatErrorFor(18130, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{}")
+    testing.AssertContains(msg, "no header terminator", "missing header terminator rejected")
+    msg = chatErrorFor(18131, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")
+    testing.AssertContains(msg, "bad chunked framing", "bad chunk length rejected")
+    // Uppercase hex digits are valid chunk-length input; the decoded body is
+    // deliberately not JSON, proving decoding reached the JSON layer.
+    msg = chatErrorFor(18132, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n")
+    testing.AssertContains(msg, "missing choices", "uppercase chunk hex decoded")
+}
+
+// TestLongErrorBodySnippetAndTLSConfig covers error-body truncation plus
+// the mutable TLS verification and native diagnostic accessors.
+pub fn TestLongErrorBodySnippetAndTLSConfig() {
+    resetConfig()
+    llm.SetInsecureSkipVerify(true)
+    llm.SetInsecureSkipVerify(false)
+    longBody := ""
+    for i := 0; i < 24; i = i + 1 {
+        longBody = str.Concat(longBody, "0123456789")
+    }
+    msg := generateErrorFor(18133, str.Concat("HTTP/1.1 500 err\r\nContent-Length: 240\r\n\r\n", longBody))
+    testing.AssertContains(msg, "500", "long body status error")
+    testing.AssertTrue(str.Len(msg) < 220, "error body snippet is truncated")
+
+    ctx, loadErr := llm.LoadModel("nonexistent.gguf", 32)
+    testing.AssertTrue(loadErr.message != "", "failed load has diagnostic")
+    testing.AssertTrue(str.Len(ctx.LastError()) >= 0, "LastError callable")
 }
 
 // TestSpecialCharactersEscaping verifies quotes, backslashes, newlines, and

@@ -9,14 +9,17 @@
 //
 //          HONEST BACKEND STATEMENT
 //          ------------------------
-//          In-process GGUF inference requires the optional native llama.cpp
-//          backend (a C++ library), which is NOT shipped with Skink: the
-//          compiled-in runtime hooks (Skink_llm_*) are a stub whose
-//          Skink_llm_load_model always fails. The native path is kept so
-//          that a future optional llama.cpp shim can be linked in without
-//          any API change.
+//          In-process GGUF inference is available through the optional native
+//          llama.cpp backend (a C++ shared library), which is NOT vendored into
+//          or required by Skink. std/runtime/llm_rt.c dynamically loads the
+//          pinned llama.cpp b10472 library at first use. Set
+//          SKINK_LLAMA_CPP_LIB to the full path of libllama when it is not in
+//          the operating system's shared-library search path. If the optional
+//          library is absent or incompatible, LoadModel fails cleanly with a
+//          diagnostic from LastError; programs still link and the HTTP backend
+//          remains fully usable.
 //
-//          The working backend is an HTTP client implemented in pure Skink
+//          The always-available backend is an HTTP client implemented in pure Skink
 //          against the industry-standard OpenAI-compatible HTTP API exposed
 //          by llama.cpp's `llama-server` (default http://localhost:8080),
 //          Ollama, vLLM, LM Studio, and OpenAI itself:
@@ -70,10 +73,9 @@ extern fn Skink_tls_read(ssl: int64, buf: string, len: int) -> int
 extern fn Skink_tls_write(ssl: int64, buf: string, len: int) -> int
 extern fn Skink_tls_close(ssl: int64)
 
-// llama.cpp C runtime wrappers (compiler/runtime/llm_rt.c).
-// NOTE: these are a stub in the shipped runtime — Skink_llm_load_model
-// always returns 0. They exist so the optional native llama.cpp backend
-// can be linked in later without breaking this API.
+// llama.cpp C runtime wrappers (std/runtime/llm_rt.c). The shim dynamically
+// loads the optional pinned llama.cpp library; when it is unavailable these
+// entry points remain linkable and report failure through LastError.
 extern fn Skink_llm_load_model(path: string, n_ctx: int) -> int64
 extern fn Skink_llm_generate(handle: int64, prompt: string, max_tokens: int) -> string
 extern fn Skink_llm_embeddings(handle: int64, text: string, outLen: *int) -> *float
@@ -611,7 +613,14 @@ pub struct Context {
     // Uses the native backend when loaded, otherwise the HTTP backend.
     pub fn Generate(self: *Context, prompt: string, maxTokens: int) -> (string, errors.Error) {
         if self.handle != int64(0) {
-            return Skink_llm_generate(self.handle, prompt, maxTokens), errors.New("")
+            out := Skink_llm_generate(self.handle, prompt, maxTokens)
+            if out == "" {
+                msg := Skink_llm_last_error()
+                if msg != "" {
+                    return "", errors.New(msg)
+                }
+            }
+            return out, errors.New("")
         }
         return GenerateText(prompt, maxTokens)
     }
@@ -655,13 +664,18 @@ pub struct Context {
 }
 
 // LoadModel loads a GGUF model from disk via the optional native llama.cpp
-// backend. The shipped runtime is a stub, so this always returns an error
-// unless the native backend has been linked in; use the HTTP backend
-// (SetBackend/ChatCompletionEx/GenerateText/Embed) for working inference.
+// backend. If the pinned shared library is not installed or the model cannot
+// be loaded, the returned error contains the runtime diagnostic; use the
+// always-available HTTP backend (SetBackend/ChatCompletionEx/GenerateText/
+// Embed) when no in-process library is desired.
 pub fn LoadModel(path: string, nCtx: int) -> (Context, errors.Error) {
     handle := Skink_llm_load_model(path, nCtx)
     if handle == int64(0) {
-        return Context{modelPath: path, nCtx: nCtx, handle: handle}, errors.New("load model failed")
+        msg := Skink_llm_last_error()
+        if msg == "" {
+            msg = "load model failed"
+        }
+        return Context{modelPath: path, nCtx: nCtx, handle: handle}, errors.New(msg)
     }
     return Context{modelPath: path, nCtx: nCtx, handle: handle}, errors.New("")
 }

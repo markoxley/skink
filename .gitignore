@@ -33,3 +33,6 @@ artifacts/
 AGENTS.md
 .devin/config.local.json
 MEGAPLAN.md
+
+# Optional locally built llama.cpp backend (build_llama_cpp.sh)
+/vendor/llama.cpp/

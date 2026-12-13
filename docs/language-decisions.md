@@ -125,11 +125,13 @@ so neither users nor reviewers rediscover them by accident:
 - **No deadlock detection.** The runtime does not detect goroutine-style
   deadlocks (all senders/receivers blocked); a deadlocked program hangs
   rather than panicking. Go-style detection is possible future work.
-- **Native in-process LLM inference is a stub.** `std/llm` ships a working
-  pure-Skink HTTP backend (OpenAI-compatible: llama-server, Ollama, vLLM,
-  LM Studio, OpenAI); the llama.cpp in-process path is a deliberate stub
-  pending an optional native shim. See the HONEST BACKEND STATEMENT in
-  `std/llm.skink`.
+- **Native in-process LLM inference is optional.** `std/llm` always ships a
+  working pure-Skink HTTP backend (OpenAI-compatible: llama-server, Ollama,
+  vLLM, LM Studio, OpenAI). In-process GGUF inference dynamically loads the
+  pinned llama.cpp b10472 shared library when available; the library is not
+  vendored or required, so `LoadModel` returns a normal error when it is
+  absent. See the HONEST BACKEND STATEMENT in `std/llm.skink` and
+  `docs/bootstrap.md` for `build_llama_cpp.sh`.
 - **No prebuilt macOS (darwin) assets.** Published releases ship Linux and
   Windows archives only; macOS builds require a cross-built stage-0 and
   `make STAGE0=/path/to/skink` (see the README macOS note).

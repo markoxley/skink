@@ -98,6 +98,12 @@ skip = {'.git', '.pi-build', 'dist', 'artifacts', 'bootstrap-home-arm64'}
 exts = {'.skink', '.c', '.h', '.sh', '.py', '.ll'}
 count = 0
 for p in repo.rglob('*'):
+    # The optional llama.cpp checkout is a local third-party dependency
+    # documented by build_llama_cpp.sh, not Skink source requiring an MIT
+    # header. Other vendored runtime headers still live under std/ and are
+    # scanned when they carry project-owned source extensions.
+    if len(p.parts) > 1 and p.parts[0] == 'vendor':
+        continue
     if not p.is_file() or p.suffix not in exts or any(part in skip for part in p.parts):
         continue
     try:
