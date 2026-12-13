@@ -32,22 +32,26 @@ fn check(ok: bool, what: string) {
 
 const PORT = 18212
 
-fn wsEcho(ws: *ws.Conn) {
+// wsEcho is the echo handler. The connection parameter is named c —
+// naming it ws would shadow the ws module inside the function body and
+// every ws.Read/ws.Close module call below would misresolve as field
+// access on the connection.
+fn wsEcho(c: *ws.Conn) {
     for {
-        f, err := ws.Read(ws)
+        f, err := ws.Read(c)
         if str.Len(err.message) > 0 {
-            ws.Close(ws)
+            ws.Close(c)
             return
         }
         if f.Op == ws.OP_CLOSE {
-            ws.Close(ws)
+            ws.Close(c)
             return
         }
         if f.Op == ws.OP_PING {
-            ws.Pong(ws, f.Data, f.Len)
+            ws.Pong(c, f.Data, f.Len)
             continue
         }
-        ws.Write(ws, f.Op, f.Data, f.Len)
+        ws.Write(c, f.Op, f.Data, f.Len)
     }
 }
 
