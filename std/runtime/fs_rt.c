@@ -858,11 +858,75 @@ int Skink_signal_handle(int sig, void *fn) {
 
 #else
 
-// Skink_signal_handle is a stub that always fails on Windows (signal handling not yet supported).
+#include <windows.h>
+#include <signal.h>
+
+// skink_signal_handlers stores the registered Skink closure handle per
+// signal number, mirroring the POSIX registry. A Skink fn() value is a
+// pointer to a block whose first field is the code pointer, invoked as
+// code(handle) — never the handle itself (VULN-05).
+static void *skink_signal_handlers[64];
+
+// skink_ctrl_registered is a one-shot guard: the process-wide console
+// control handler is installed on the first successful registration.
+static volatile LONG skink_ctrl_registered = 0;
+
+// skink_ctrl_to_sig maps a console control event to the signal number it
+// stands in for. CTRL_CLOSE/LOGOFF/SHUTDOWN all map to SIGTERM — the
+// system terminates the process after the handler returns for those
+// events regardless, which matches SIGTERM's default fatal semantics
+// closely enough for the registry contract.
+static int skink_ctrl_to_sig(DWORD ev) {
+  switch (ev) {
+  case CTRL_C_EVENT:
+    return SIGINT;   /* 2 */
+  case CTRL_BREAK_EVENT:
+    return SIGBREAK; /* 21 */
+  case CTRL_CLOSE_EVENT:
+  case CTRL_LOGOFF_EVENT:
+  case CTRL_SHUTDOWN_EVENT:
+    return SIGTERM;  /* 15 */
+  }
+  return -1;
+}
+
+// skink_ctrl_tramp is the console-control trampoline dispatching to the
+// registered Skink callback. NOTE: the handler runs on a system-created
+// thread — a Skink handler that allocates (RC ops, slice growth, string
+// concat) is not safe here, exactly as with async-signal-safety on
+// POSIX — handlers should only set flags or do trivial work. Documented
+// in std/os.
+static BOOL WINAPI skink_ctrl_tramp(DWORD ev) {
+  int sig = skink_ctrl_to_sig(ev);
+  if (sig >= 0 && sig < 64 && skink_signal_handlers[sig]) {
+    void *handle = skink_signal_handlers[sig];
+    void (*code)(void *) = *(void (**)(void *))handle;
+    code(handle);
+    return TRUE; // handled — suppress the default Ctrl-C termination
+  }
+  return FALSE;
+}
+
+// Skink_signal_handle registers a Skink function (closure handle) as the
+// handler for the given signal number using the Windows console-control
+// mechanism. Only SIGINT, SIGBREAK and SIGTERM have console-control
+// counterparts; any other signal number fails with -1.
 int Skink_signal_handle(int sig, void *fn) {
-  (void)sig;
-  (void)fn;
-  return -1; // not supported on Windows yet
+  if (sig < 0 || sig >= 64 || !fn) {
+    return -1;
+  }
+  if (sig != SIGINT && sig != SIGBREAK && sig != SIGTERM) {
+    return -1;
+  }
+  skink_signal_handlers[sig] = fn;
+  if (InterlockedCompareExchange(&skink_ctrl_registered, 1, 0) == 0) {
+    if (!SetConsoleCtrlHandler(skink_ctrl_tramp, TRUE)) {
+      skink_signal_handlers[sig] = NULL;
+      skink_ctrl_registered = 0;
+      return -1;
+    }
+  }
+  return 0;
 }
 
 #endif

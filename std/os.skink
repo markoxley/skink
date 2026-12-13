@@ -196,9 +196,22 @@ pub fn ExecWithOutput(args: []string) -> (string, int) {
 
 
 // OnSignal registers handler to be invoked when the process receives the
-// given POSIX signal number (e.g. 2 for SIGINT). Returns false if the
-// handler could not be installed. Handlers run on the interrupted thread;
-// keep them minimal (set a flag) to stay async-signal-safe.
+// given signal number (e.g. 2 for SIGINT). Returns false if the handler
+// could not be installed.
+//
+// On POSIX the handler runs on the interrupted thread; keep it minimal
+// (set a flag) to stay async-signal-safe.
+//
+// On Windows the console-control mechanism backs this function: SIGINT
+// (Ctrl-C), SIGBREAK (Ctrl-Break) and SIGTERM (console close/logoff/
+// shutdown) are the only signals with counterparts — registering any
+// other signal number fails. The handler runs on a system-created
+// thread inside the console control dispatcher; the same safety rule
+// applies — a handler that allocates (RC ops, slice growth, string
+// concat) is not safe here, so keep handlers to setting flags or
+// trivial work. Note also that after CTRL_CLOSE/LOGOFF/SHUTDOWN the
+// system terminates the process once the handler returns, matching
+// SIGTERM's fatal default regardless of what the handler does.
 pub fn OnSignal(sig: int, handler: fn()) -> bool {
     return Skink_signal_handle(sig, handler) == 0
 }
