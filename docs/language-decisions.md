@@ -135,6 +135,3 @@ so neither users nor reviewers rediscover them by accident:
   `reflect_equals`/`reflect_hash` treat two distinct but byte-identical
   mapped structures as equal; inherent to type erasure and documented in
   `std/reflect.skink`.
-- **Spawn-thunk receiver leak** — the bounded `SpawnThunk` field-release
-  leak for value-receiver struct spawns (comp_error.md #169) remains open
-  by design; workarounds are documented there.

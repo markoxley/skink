@@ -599,11 +599,11 @@ pub fn Embed(text: string) -> ([]float, errors.Error) {
     return out, errors.New("")
 }
 
-// --- Native-stub context API (original interface, now HTTP-routed) ----------
+// --- Native/HTTP context API ------------------------------------------------
 
 // Context wraps a model context. When handle is non-zero the optional
-// native llama.cpp backend is used; a zero handle (always the case with the
-// shipped stub runtime) routes inference calls to the HTTP backend.
+// native llama.cpp backend is used; a zero handle (a failed or unavailable
+// native load) routes inference calls to the HTTP backend.
 pub struct Context {
     modelPath: string  // the model path
     nCtx: int  // the number of context

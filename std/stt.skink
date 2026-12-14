@@ -2,7 +2,7 @@
 // Purpose: Root module for skink-stt. Re-exports the provider
 //          interface plus the REST (OpenAI-compatible) and subprocess
 //          (whisper.cpp / command-template) providers so
-//          `import "stt"` is the common entry point.
+//          `import "std/stt"` is the common entry point.
 //
 //          Layers:
 //            stt_iface — Provider vtable + Opts (backend-agnostic)

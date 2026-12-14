@@ -1,6 +1,6 @@
 // File:    audio.skink
 // Purpose: Root module for skink-audio. Re-exports the package's
-//          sub-modules so `import "audio"` brings the whole API.
+//          sub-modules so `import "std/audio"` brings the whole API.
 //
 //          Layers:
 //            au_pcm   — interleaved float Buffer model + S16 codecs

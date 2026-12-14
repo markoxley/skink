@@ -1,7 +1,7 @@
 // File:    cv.skink
 // Purpose: Root module for skink-cv. Re-exports the image core so
-//          `import "cv"` covers the common API. The OpenCV backend is
-//          the separate `cv/ocv` subpackage (requires OpenCV + [link]).
+//          `import "std/cv"` covers the common API. The OpenCV backend
+//          remains the external skink-cv `ocv` subpackage.
 //
 //          Layers:
 //            cv_img    — Image model (float channels, 1 or 3)
