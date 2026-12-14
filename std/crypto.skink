@@ -384,6 +384,30 @@ pub fn RandomBytes(n: int) -> string {
     return buf
 }
 
+// RandomHex returns n bytes of OS-cryptographic randomness encoded as a
+// lowercase hexadecimal string of length 2*n. Unlike RandomBytes, the
+// output is textual, so the empty-string failure sentinel is unambiguous:
+// callers never have to compare a raw binary buffer (which may validly
+// begin with a NUL byte) with "" using Skink's strcmp-based string
+// equality. Returns "" if n <= 0 or if the CSPRNG fails.
+pub fn RandomHex(n: int) -> string {
+    if n <= 0 {
+        return ""
+    }
+    raw := libc.malloc(n + 1)
+    if RAND_bytes(raw, n) != 1 {
+        libc.free(raw)
+        return ""
+    }
+    // Keep the temporary binary buffer NUL-terminated even though
+    // bytesToHex reads it with an explicit length.
+    Skink_mem_write_byte(raw, int64(n), 0)
+    out := bytesToHex(raw, n)
+    OPENSSL_cleanse(raw, int64(n))
+    libc.free(raw)
+    return out
+}
+
 // SecureCompare compares two byte strings in constant time and returns
 // true iff they are equal. Uses OpenSSL CRYPTO_memcmp.
 //

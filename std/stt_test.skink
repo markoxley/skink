@@ -2,8 +2,8 @@
 // Purpose: Unit tests for skink-stt — provider vtable dispatch,
 //          multipart body construction (binary-safe boundaries),
 //          the REST provider end-to-end against a scripted fake HTTP
-//          server, the template provider via a stub shell command,
-//          and uninitialized-provider errors.
+//          server on an ephemeral loopback port, the template provider
+//          via a stub shell command, and uninitialized-provider errors.
 module stt_test
 
 import "std/stt_iface"
@@ -12,19 +12,21 @@ import "std/stt_proc"
 import "std/stt_http"
 import "std/stt"
 import "std/str"
+import "std/strconv"
 import "std/net"
 import "std/libc"
 import "std/os"
 import "std/fs"
 import "std/waitgroup"
-import "std/time"
 import "std/testing"
 import "std/errors"
 
-// Raw byte write for the malloc'd WAV fixture — string indexing is
+// Raw byte accessors for malloc'd fixture buffers — string indexing is
 // bounds-checked against strlen, which truncates at the first NUL byte
-// inside a binary buffer.
+// inside a binary buffer. getsockname supports ephemeral-port tests.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+extern fn getsockname(fd: int, addr: string, len: *int) -> int
 
 // fakeTranscribe is a test vtable entry returning fixed text.
 fn fakeTranscribe(p: *stt_iface.Provider, audio: string, audioLen: int, o: stt_iface.Opts) -> (string, errors.Error) {
@@ -83,13 +85,28 @@ fn fakeWav() -> (string, int) {
     return b, 60
 }
 
-// fakeServer replies to one POST with a JSON transcription.
-fn fakeServer(wg: *waitgroup.WaitGroup) {
-    ln, lerr := net.Listen("127.0.0.1", 18346)
-    if str.Len(lerr.message) > 0 {
-        waitgroup.Done(wg)
-        return
+// listenerPort reads back the kernel-assigned port of a listener bound
+// to port zero. The sockaddr_in port bytes are network-order at offsets
+// two and three.
+fn listenerPort(fd: int) -> int {
+    buf := libc.calloc(16, 1)
+    alen := 16
+    if getsockname(fd, buf, &alen) != 0 {
+        libc.free(buf)
+        return 0
     }
+    port := (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3))
+    libc.free(buf)
+    return port
+}
+
+// fakeServer replies to one POST on the already-bound listener with a
+// JSON transcription. Binding in the caller removes both the fixed-port
+// collision and the race-prone startup sleep. The worker receives the
+// primitive fd (the established spawn pattern in pg_test) and rebuilds
+// the small Connection wrapper locally.
+fn fakeServer(listenerFd: int, wg: *waitgroup.WaitGroup) {
+    ln := net.Connection{fd: listenerFd}
     conn, _ := net.Accept(ln)
     req, _ := conn.Recv(131072)
     _ = req
@@ -103,19 +120,81 @@ fn fakeServer(wg: *waitgroup.WaitGroup) {
     waitgroup.Done(wg)
 }
 
+// startFakeServer binds 127.0.0.1:0, spawns the one-shot fake server,
+// and returns the kernel-assigned port plus its completion waitgroup.
+// Port zero makes concurrent or repeated test runs hermetic.
+fn startFakeServer() -> (int, *waitgroup.WaitGroup) {
+    wg := waitgroup.New()
+    ln, lerr := net.Listen("127.0.0.1", 0)
+    if str.Len(lerr.message) > 0 {
+        return 0, wg
+    }
+    port := listenerPort(ln.fd)
+    waitgroup.Add(wg, 1)
+    spawn fakeServer(ln.fd, wg)
+    return port, wg
+}
+
+// closeOneConnection accepts and closes one connection on listenerFd.
+// It is used by the fixed-port collision regression to keep the blocker
+// socket live without hanging the test after the ephemeral server is
+// used instead.
+fn closeOneConnection(listenerFd: int, wg: *waitgroup.WaitGroup) {
+    ln := net.Connection{fd: listenerFd}
+    conn, _ := net.Accept(ln)
+    if conn.fd != 0 {
+        conn.Close()
+    }
+    ln.Close()
+    waitgroup.Done(wg)
+}
+
 // TestRestProvider exercises the multipart POST path end-to-end.
 pub fn TestRestProvider() {
-    wg := waitgroup.New()
-    waitgroup.Add(wg, 1)
-    spawn fakeServer(wg)
-    time.SleepMs(50)
-    p := stt_rest.WithBase("http://127.0.0.1:18346", "k", "whisper-1")
+    port, wg := startFakeServer()
+    testing.AssertTrue(port != 0, "fake server bound an ephemeral port")
+    p := stt_rest.WithBase(str.Concat("http://127.0.0.1:", strconv.Itoa(port)), "k", "whisper-1")
     wav, wn := fakeWav()
     text, err := p.Transcribe(wav, wn, stt_iface.DefaultOpts())
     libc.free(wav)
     waitgroup.Wait(wg)
     testing.AssertTrue(str.Len(err.message) == 0, str.Concat("rest transcribe: ", err.message))
     testing.AssertEqualString("hello world", text, "transcript")
+}
+
+// TestRestProviderFixedPortCollisionRegression reproduces the former
+// flake in which any process already listening on hard-coded port 18346
+// made the fake server silently exit and the REST client received an
+// empty response. Holding that old port busy must not affect the test
+// now that the fake server uses a kernel-assigned ephemeral port.
+pub fn TestRestProviderFixedPortCollisionRegression() {
+    blocker, berr := net.Listen("127.0.0.1", 18346)
+    haveBlocker := str.Len(berr.message) == 0
+    bwg := waitgroup.New()
+    if haveBlocker {
+        waitgroup.Add(bwg, 1)
+        spawn closeOneConnection(blocker.fd, bwg)
+    }
+
+    port, wg := startFakeServer()
+    testing.AssertTrue(port != 0, "fake server bound an ephemeral port despite old-port collision")
+    p := stt_rest.WithBase(str.Concat("http://127.0.0.1:", strconv.Itoa(port)), "k", "whisper-1")
+    wav, wn := fakeWav()
+    text, err := p.Transcribe(wav, wn, stt_iface.DefaultOpts())
+    libc.free(wav)
+    waitgroup.Wait(wg)
+
+    if haveBlocker {
+        // Wake the blocker acceptor so no server thread outlives the test.
+        c, cerr := net.Connect("127.0.0.1", 18346)
+        if str.Len(cerr.message) == 0 {
+            c.Close()
+        }
+        waitgroup.Wait(bwg)
+    }
+
+    testing.AssertTrue(str.Len(err.message) == 0, str.Concat("collision regression transcribe: ", err.message))
+    testing.AssertEqualString("hello world", text, "collision regression transcript")
 }
 
 // TestTemplateProvider drives the generic provider with a stub
@@ -146,11 +225,10 @@ pub fn TestTemplateMissingOut() {
 
 // TestHttpPost checks stt_http.Post directly.
 pub fn TestHttpPost() {
-    wg := waitgroup.New()
-    waitgroup.Add(wg, 1)
-    spawn fakeServer(wg)
-    time.SleepMs(50)
-    resp, err := stt_http.Post("http://127.0.0.1:18346/v1/audio/transcriptions",
+    port, wg := startFakeServer()
+    testing.AssertTrue(port != 0, "fake server bound an ephemeral port")
+    url := str.Concat(str.Concat("http://127.0.0.1:", strconv.Itoa(port)), "/v1/audio/transcriptions")
+    resp, err := stt_http.Post(url,
         "multipart/form-data; boundary=x", "", "test", 4)
     waitgroup.Wait(wg)
     testing.AssertTrue(str.Len(err.message) == 0, str.Concat("post: ", err.message))

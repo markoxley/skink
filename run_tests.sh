@@ -208,6 +208,15 @@ for test_file in $test_files; do
         total_failures=$((total_failures + 1))
         echo "FAIL $label (runtime failures)"
         echo "$test_output" | head -10 | sed 's/^/  /'
+        # Assertion diagnostics are emitted while tests run, but the
+        # generated harness prints the per-test PASS/FAIL summary only at
+        # the end (so stdout-capture tests do not observe harness output).
+        # A bare head -10 can therefore hide the failing function names;
+        # surface them explicitly while retaining the diagnostic prefix.
+        failed_tests=$(printf '%s\n' "$test_output" | grep '^FAIL Test' | head -20 || true)
+        if [ -n "$failed_tests" ]; then
+            printf '%s\n' "$failed_tests" | sed 's/^/  /'
+        fi
     fi
 done
 

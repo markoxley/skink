@@ -372,6 +372,22 @@ pub fn TestSessionCreateGet() {
     testing.AssertEqualString("admin", got["role"], "role round-trips")
 }
 
+// TestSessionCreateLeadingZeroRegression exercises enough random session
+// IDs that the pre-fix binary-string failure is overwhelmingly likely to
+// appear: RandomBytes output beginning with a NUL byte compared equal to
+// the empty-string CSPRNG sentinel, so Create intermittently returned "".
+// 2048 iterations expect about eight leading-zero buffers; the fixed
+// hexadecimal generator treats them as valid randomness.
+pub fn TestSessionCreateLeadingZeroRegression() {
+    store := auth.NewSessionStore(3600, 86400)
+    data := make(map[string]string)
+    for i := 0; i < 2048; i = i + 1 {
+        id := store.Create(data)
+        testing.AssertEqualInt(64, str.Len(id), "session creation must not reject leading-zero random bytes")
+        store.Destroy(id)
+    }
+}
+
 // TestSessionIDsUnique mints several sessions and expects distinct IDs.
 pub fn TestSessionIDsUnique() {
     store := auth.NewSessionStore(3600, 86400)

@@ -378,6 +378,26 @@ pub fn TestRandomBytes() {
     libc.free(r2)
 }
 
+// TestRandomHex verifies the textual randomness API: exact output length,
+// lowercase hexadecimal alphabet, per-call uniqueness, and rejection of
+// non-positive sizes. This guards the API used by web session/CSRF token
+// generation, where a binary RandomBytes buffer cannot safely be compared
+// with the empty-string failure sentinel.
+pub fn TestRandomHex() {
+    h := crypto.RandomHex(32)
+    testing.AssertEqualInt(64, str.Len(h), "RandomHex(32) must produce 64 hex characters")
+    for i := 0; i < 64; i = i + 1 {
+        c := Skink_mem_byte(h, int64(i))
+        digit := c >= 48 && c <= 57
+        lower := c >= 97 && c <= 102
+        testing.AssertTrue(digit || lower, "RandomHex output must be lowercase hexadecimal")
+    }
+    h2 := crypto.RandomHex(32)
+    testing.AssertFalse(str.Equal(h, h2), "two RandomHex calls must differ (overwhelmingly probable)")
+    testing.AssertEqualString("", crypto.RandomHex(0), "RandomHex(0) must be empty")
+    testing.AssertEqualString("", crypto.RandomHex(-5), "RandomHex(-5) must be empty")
+}
+
 // TestSecureCompare verifies constant-time equality semantics: equal
 // strings compare true, differing content or length compares false.
 pub fn TestSecureCompare() {
