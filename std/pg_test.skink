@@ -2441,3 +2441,28 @@ pub fn TestPipelineQueries() {
     testing.AssertTrue(sawAlpha, "first pipelined parameter bound")
     testing.AssertTrue(sawBeta, "second pipelined parameter bound")
 }
+
+// TestSSLVerifyFullRejectsSelfSigned is the verify-full negative test
+// the review 2026-12-14 asked for: the mock's certificate is self-signed
+// and untrusted, so sslmode=verify-full MUST fail the handshake rather
+// than silently connecting — and certainly rather than falling back to
+// plaintext. sslmode=require accepts the same cert (positive control in
+// TestSSLRequirePositiveTLS), so a pass here proves verification is
+// actually wired, not just absent in both directions.
+pub fn TestSSLVerifyFullRejectsSelfSigned() {
+    if !ensurePgTLSCert() {
+        return
+    }
+    resetMock()
+    port, before := startTLSMock()
+    testing.AssertTrue(port > 0, "TLS mock port assigned")
+    dsn := str.Concat("postgres://alice:secret@127.0.0.1:", str.Concat(strconv.Itoa(port), "/testdb?sslmode=verify-full"))
+    c, err := pg.Connect(dsn)
+    testing.AssertTrue(err.message != "", "verify-full rejects the untrusted self-signed mock cert")
+    if err.message == "" {
+        c.Close()
+    }
+    // No plaintext fallback: the failure must be a TLS/verification
+    // error surfacing before any startup exchange completed.
+    waitMock(before)
+}

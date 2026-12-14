@@ -295,6 +295,10 @@ static int llama_ensure_loaded(void) {
     pthread_mutex_unlock(&llama_loader_mu);
     return ok;
   }
+  /* Failure is cached for the process lifetime: retrying dlopen of a
+     missing/broken library every call is pure cost, and the failure
+     reasons (missing file, missing symbols) do not heal in-process. The
+     first failure's error message is the sticky one. */
   llama_load_attempted = 1;
   const char *env = getenv("SKINK_LLAMA_CPP_LIB");
 #ifdef _WIN32
@@ -304,6 +308,7 @@ static int llama_ensure_loaded(void) {
 #else
   const char *candidates[] = {env, "libllama.so.0", "libllama.so", NULL, NULL};
 #endif
+  const int env_set = (env && *env);
   for (int i = 0; i < 3; i++) {
     const char *path = candidates[i];
     if (!path || !*path) continue;
@@ -312,9 +317,14 @@ static int llama_ensure_loaded(void) {
     if (i == 0) {
       llm_set_error2("unable to load llama.cpp library: ", llm_dyn_error());
     }
+    /* An explicit SKINK_LLAMA_CPP_LIB is a directive, not a hint: when it
+       fails, falling through to the default library names would either
+       load a DIFFERENT build than the operator configured or mask the
+       real error (review 2026-12-14 llama follow-up). Fail fast instead. */
+    if (env_set) break;
   }
   if (!llama_lib) {
-    if (!env || !*env) {
+    if (!env_set) {
       llm_set_error("llama.cpp library not found; install the optional b10472 shared library or set SKINK_LLAMA_CPP_LIB");
     }
     pthread_mutex_unlock(&llama_loader_mu);
