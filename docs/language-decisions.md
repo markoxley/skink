@@ -179,3 +179,12 @@ recorded here so they stop being open questions:
   external skink-uuid's additional v1/v3/v5 generators were never used
   by any consumer. If v1/v3/v5 are ever needed they should be added to
   `std/uuid` in-tree; the external repo is superseded.
+- **Real llama.cpp GGUF loading: VERIFIED 2026-12-14.** With
+  `SKINK_LLAMA_CPP_LIB=vendor/llama.cpp/build-skink/bin/libllama.so`
+  (b10472, commit-pinned by `build_llama_cpp.sh`) and
+  `SKINK_TEST_LLAMA_GGUF=SmolLM2-135M-Instruct-Q4_K_M.gguf` (105 MB),
+  `TestNativeLlamaCppGenerationEmbeddingsAndLifetime` passes: the real
+  model loads in-process, generation respects the maxTokens cap,
+  oversized prompts fail with the explicit context-size diagnostic, and
+  embeddings/lifetime management work. The test stays opt-in so CI and
+  machines without the native library remain hermetic.
