@@ -1,0 +1,131 @@
+// File:    std/web/ratelimit.skink
+// Purpose: Fixed-window rate limiting middleware for std/web — moved
+//          in from skink-zilla (zilla_ratelimit) per item 11. A
+//          Limiter counts requests per key (default: client IP) inside
+//          a sliding window; beyond `max` in `windowSecs` the wrapped
+//          handler is short-circuited with 429 + Retry-After. The map
+//          of counters is mutex-guarded (handlers run per-connection).
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module ratelimit
+
+import "std/str"
+import "std/sync"
+import "std/time"
+import "std/strconv"
+import "std/web/types"
+
+// Raw byte accessors for binary buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+
+// bucket is one key's window state.
+struct bucket {
+    windowStart: int64
+    count:       int
+}
+
+// Limiter is a per-key fixed-window rate limiter.
+pub struct Limiter {
+    Max:        int    // requests allowed per window
+    WindowSecs: int64  // window length
+    mu:         *sync.Mutex
+    buckets:    map[string]int64 // key → packed windowStart*1e6+count…
+    // kept simple: two parallel maps
+    starts:     map[string]int64
+    counts:     map[string]int
+}
+
+// NewLimiter creates a limiter: max requests per windowSecs per key.
+pub fn NewLimiter(max: int, windowSecs: int64) -> Limiter {
+    return Limiter{
+        Max: max, WindowSecs: windowSecs, mu: sync.NewMutex(),
+        buckets: make(map[string]int64),
+        starts:  make(map[string]int64),
+        counts:  make(map[string]int),
+    }
+}
+
+// allow reports whether key may proceed; resets the window when stale.
+// Returns (allowed, retryAfterSecs).
+fn allow(l: *Limiter, key: string) -> (bool, int) {
+    now := time.Now().Unix()
+    l.mu.Lock()
+    // The maps grow one entry per distinct key — without eviction an
+    // attacker spraying unique IPs/headers could exhaust memory. Sweep
+    // dead windows once the table is large.
+    if len(l.starts) > 65536 {
+        for k, ws in l.starts {
+            if now - ws >= l.WindowSecs {
+                delete(l.starts, k)
+                delete(l.counts, k)
+            }
+        }
+    }
+    start, ok := l.starts[key]
+    cnt := 0
+    if ok {
+        cnt = l.counts[key]
+        if now - start >= l.WindowSecs {
+            // window rolled
+            start = now
+            cnt = 0
+        }
+    } else {
+        start = now
+    }
+    if cnt >= l.Max {
+        retry := int(l.WindowSecs - (now - start))
+        if retry < 1 {
+            retry = 1
+        }
+        l.mu.Unlock()
+        return false, retry
+    }
+    l.starts[key] = start
+    l.counts[key] = cnt + 1
+    l.mu.Unlock()
+    return true, 0
+}
+
+// Middleware returns a std/web types.Middleware wrapping `next`:
+//     router.Use(ratelimit.Middleware(&limiter, ""))
+// keyHeader, when non-empty, is a request header used as the key
+// instead of the client IP (e.g. "x-api-key").
+pub fn Middleware(l: *Limiter, keyHeader: string) -> types.Middleware {
+    return fn(next: types.Handler) -> types.Handler {
+        return fn(req: types.Request, res: *types.ResponseWriter) {
+            key := clientKey(req)
+            if str.Len(keyHeader) > 0 {
+                key = req.Header(keyHeader)
+            }
+            if str.Len(key) == 0 {
+                key = "unknown"
+            }
+            ok, retry := allow(l, key)
+            if !ok {
+                res.Header("Retry-After", strconv.Itoa64(int64(retry)))
+                res.WriteHeader(429)
+                return
+            }
+            next(req, res)
+        }
+    }
+}
+
+// clientKey extracts the rate-limit key from a request — the socket
+// peer (server-populated, unforgeable) wins outright.
+fn clientKey(req: types.Request) -> string {
+    pa := req.PeerAddr()
+    if str.Len(pa) > 0 {
+        return pa
+    }
+    return req.Header("remote_addr")
+}

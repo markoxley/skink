@@ -5,8 +5,9 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/crypto.skink
-// Purpose: Cryptographic hash functions (MD5, SHA1, SHA256, HMAC-SHA256),
-//          password hashing (PBKDF2-HMAC-SHA256), OS-entropy random bytes,
+// Purpose: Cryptographic hash functions (MD5, SHA1, SHA256, SHA512,
+//          HMAC-SHA256, HMAC-SHA512), password hashing (PBKDF2-HMAC-SHA256
+//          and a PBKDF2-HMAC-SHA512 primitive), OS-entropy random bytes,
 //          constant-time comparison, and hex encoding utilities backed by
 //          OpenSSL.
 //
@@ -57,6 +58,7 @@ extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 // SHA-256 EVP_MD method table; pointers are passed as Skink strings
 // (i8*) following the pattern in std/encrypt.skink.
 extern fn EVP_sha256() -> string
+extern fn EVP_sha512() -> string
 extern fn PKCS5_PBKDF2_HMAC(pass: string, passlen: int, salt: string, saltlen: int, iter: int, digest: string, keylen: int, out: string) -> int
 extern fn RAND_bytes(buf: string, num: int) -> int
 extern fn CRYPTO_memcmp(a: string, b: string, len: int64) -> int
@@ -65,6 +67,7 @@ extern fn CRYPTO_memcmp(a: string, b: string, len: int64) -> int
 extern fn MD5(d: string, n: int64, md: string) -> string
 extern fn SHA1(d: string, n: int64, md: string) -> string
 extern fn SHA256(d: string, n: int64, md: string) -> string
+extern fn SHA512(d: string, n: int64, md: string) -> string
 // OPENSSL_cleanse scrubs memory so the compiler cannot optimize the
 // wipe away — used to destroy key material before freeing (VULN-22).
 extern fn OPENSSL_cleanse(ptr: string, n: int64)
@@ -111,6 +114,9 @@ pub fn Sha1Hex(data: string) -> string {
 // the 32-byte raw digest. data may contain NUL bytes — Sha256 uses
 // strlen and silently hashes only the prefix (VULN-22).
 pub fn Sha256Bytes(data: string, dataLen: int) -> string {
+    if dataLen < 0 {
+        panic("Sha256Bytes: negative length")
+    }
     out := libc.malloc(32)
     SHA256(data, dataLen, out)
     return out
@@ -132,20 +138,61 @@ pub fn Sha256Hex(data: string) -> string {
     return bytesToHex(raw, 32)
 }
 
+
+// Sha512Bytes computes the SHA-512 hash of data[0..dataLen) and returns
+// the 64-byte raw digest. data may contain NUL bytes — unlike the legacy
+// strlen-based Sha512 wrapper, this explicit-length form is byte-exact.
+pub fn Sha512Bytes(data: string, dataLen: int) -> string {
+    if dataLen < 0 {
+        panic("Sha512Bytes: negative length")
+    }
+    out := libc.malloc(64)
+    SHA512(data, dataLen, out)
+    return out
+}
+
+// Sha512 computes the SHA-512 hash of data and returns the 64-byte raw digest.
+//
+// Deprecated: unsafe for binary data — the length is taken from
+// strlen(data), so input containing NUL bytes hashes only the prefix.
+// Use Sha512Bytes for byte-exact input.
+pub fn Sha512(data: string) -> string {
+    return Sha512Bytes(data, str.Len(data))
+}
+
+// Sha512Hex computes the SHA-512 hash of data and returns it as a
+// 128-character lowercase hex string.
+pub fn Sha512Hex(data: string) -> string {
+    raw := Sha512(data)
+    return bytesToHex(raw, 64)
+}
+
 // HmacSha256Bytes computes HMAC-SHA256 over explicit-length key and
 // message buffers — both may contain NUL bytes (VULN-22). Key-derived
 // intermediate buffers are wiped with OPENSSL_cleanse before freeing.
 pub fn HmacSha256Bytes(key: string, keyLen: int, message: string, msgLen: int) -> string {
+    if keyLen < 0 || msgLen < 0 {
+        panic("HmacSha256Bytes: negative length")
+    }
     blockSize := 64
+    keyOwned := false
     // If key is longer than block size, hash it down to 32 bytes
     if keyLen > blockSize {
         key = Sha256Bytes(key, keyLen)
         keyLen = 32
+        keyOwned = true
     }
 
     // Pad key to block size with zeros
     paddedKey := libc.calloc(blockSize, 1)
     libc.memcpy(paddedKey, key, keyLen)
+    if keyOwned {
+        // The shortened key is key-derived secret material. It has been
+        // copied into paddedKey, so wipe and release the temporary now —
+        // the same discipline HmacSha512Bytes already followed.
+        OPENSSL_cleanse(key, int64(32))
+        libc.free(key)
+    }
 
     // Create inner and outer padding keys (ipad=0x36, opad=0x5c)
     ipad := libc.calloc(blockSize, 1)
@@ -198,6 +245,86 @@ pub fn HmacSha256(key: string, message: string) -> string {
     return HmacSha256Bytes(key, str.Len(key), message, str.Len(message))
 }
 
+
+// HmacSha512Bytes computes HMAC-SHA512 over explicit-length key and
+// message buffers — both may contain NUL bytes. The SHA-512 HMAC block
+// size is 128 bytes and the digest size is 64 bytes. A key longer than
+// the block size is first hashed down to 64 bytes per RFC 2104. Every
+// key-derived intermediate buffer is wiped with OPENSSL_cleanse before
+// freeing.
+pub fn HmacSha512Bytes(key: string, keyLen: int, message: string, msgLen: int) -> string {
+    if keyLen < 0 || msgLen < 0 {
+        panic("HmacSha512Bytes: negative length")
+    }
+    blockSize := 128
+    digestLen := 64
+    keyOwned := false
+    if keyLen > blockSize {
+        key = Sha512Bytes(key, keyLen)
+        keyLen = digestLen
+        keyOwned = true
+    }
+
+    // Pad key to block size with zeros.
+    paddedKey := libc.calloc(blockSize, 1)
+    libc.memcpy(paddedKey, key, keyLen)
+    if keyOwned {
+        // The shortened key is key-derived secret material. It has been
+        // copied into paddedKey, so wipe and release the temporary now.
+        OPENSSL_cleanse(key, int64(digestLen))
+        libc.free(key)
+    }
+
+    // Create inner and outer padding keys (ipad=0x36, opad=0x5c).
+    ipad := libc.calloc(blockSize, 1)
+    opad := libc.calloc(blockSize, 1)
+    for i := 0; i < blockSize; i = i + 1 {
+        Skink_mem_write_byte(ipad, int64(i), Skink_mem_byte(paddedKey, int64(i)) ^ 54)  // 0x36
+        Skink_mem_write_byte(opad, int64(i), Skink_mem_byte(paddedKey, int64(i)) ^ 92)  // 0x5c
+    }
+
+    // Inner hash: H(ipad || message)
+    innerData := libc.calloc(blockSize + msgLen, 1)
+    libc.memcpy(innerData, ipad, blockSize)
+    libc.memcpy(string(int64(innerData) + int64(blockSize)), message, msgLen)
+
+    inner := libc.malloc(digestLen)
+    SHA512(innerData, blockSize + msgLen, inner)
+    OPENSSL_cleanse(innerData, int64(blockSize + msgLen))
+    libc.free(innerData)
+
+    // Outer hash: H(opad || innerHash)
+    resultData := libc.calloc(blockSize + digestLen, 1)
+    libc.memcpy(resultData, opad, blockSize)
+    libc.memcpy(string(int64(resultData) + int64(blockSize)), inner, digestLen)
+
+    result := libc.malloc(digestLen)
+    SHA512(resultData, blockSize + digestLen, result)
+    // Scrub all key-derived intermediates before freeing.
+    OPENSSL_cleanse(resultData, int64(blockSize + digestLen))
+    OPENSSL_cleanse(opad, int64(blockSize))
+    OPENSSL_cleanse(ipad, int64(blockSize))
+    OPENSSL_cleanse(paddedKey, int64(blockSize))
+    OPENSSL_cleanse(inner, int64(digestLen))
+    libc.free(resultData)
+    libc.free(opad)
+    libc.free(ipad)
+    libc.free(paddedKey)
+    libc.free(inner)
+
+    return result
+}
+
+// HmacSha512 computes HMAC-SHA512 per RFC 2104 and returns the 64-byte
+// raw HMAC digest.
+//
+// Deprecated: unsafe for binary key/message — both lengths come from
+// strlen, so NUL bytes silently truncate the inputs. Use
+// HmacSha512Bytes for byte-exact inputs.
+pub fn HmacSha512(key: string, message: string) -> string {
+    return HmacSha512Bytes(key, str.Len(key), message, str.Len(message))
+}
+
 // HexEncode encodes raw bytes to a lowercase hex string.
 pub fn HexEncode(data: string, length: int) -> string {
     return bytesToHex(data, length)
@@ -222,6 +349,36 @@ const pbkdf2SaltLen = 32
 // pbkdf2KeyLen is the derived key length in bytes for HashPassword.
 const pbkdf2KeyLen = 32
 
+
+// Pbkdf2Sha512Bytes derives keyLen bytes from explicit-length password
+// and salt buffers using PBKDF2-HMAC-SHA512 (PKCS #5 / RFC 2898) and
+// returns the raw derived key. Both inputs may contain NUL bytes.
+// iterations must be positive and keyLen must be positive. Returns ""
+// if the parameters are invalid or OpenSSL rejects the derivation.
+pub fn Pbkdf2Sha512Bytes(password: string, passLen: int, salt: string, saltLen: int, iterations: int, keyLen: int) -> string {
+    if passLen < 0 || saltLen < 0 || iterations <= 0 || keyLen <= 0 {
+        return ""
+    }
+    derived := libc.malloc(keyLen)
+    rc := PKCS5_PBKDF2_HMAC(password, passLen, salt, saltLen, iterations, EVP_sha512(), keyLen, derived)
+    if rc != 1 {
+        OPENSSL_cleanse(derived, int64(keyLen))
+        libc.free(derived)
+        return ""
+    }
+    return derived
+}
+
+// Pbkdf2Sha512 derives keyLen bytes using PBKDF2-HMAC-SHA512 and returns
+// the raw derived key.
+//
+// Deprecated: unsafe for binary password/salt — both lengths come from
+// strlen, so NUL bytes silently truncate the inputs. Use
+// Pbkdf2Sha512Bytes for byte-exact inputs.
+pub fn Pbkdf2Sha512(password: string, salt: string, iterations: int, keyLen: int) -> string {
+    return Pbkdf2Sha512Bytes(password, str.Len(password), salt, str.Len(salt), iterations, keyLen)
+}
+
 // RandomBytes returns n bytes of OS-cryptographic randomness from OpenSSL
 // RAND_bytes (which seeds itself from the OS entropy source, e.g.
 // getrandom(2)//dev/urandom on Linux). Returns "" if n <= 0 or if the
@@ -233,6 +390,15 @@ const pbkdf2KeyLen = 32
 // terminated at index n (one extra byte allocated) so accidental strlen
 // use can never read out of bounds, but the terminator is NOT part of
 // the random output.
+//
+// EMPTY-SENTINEL TRAP: do NOT test for CSPRNG failure with `raw == ""` —
+// Skink string equality is strcmp-based, so a perfectly valid buffer
+// whose first byte is NUL (probability ~1/256 per call) compares equal
+// to "" and looks like a failure. This exact bug broke session creation
+// in web/auth (fixed 4283453). If you need textual output with an
+// unambiguous empty sentinel, use RandomHex; if you need the binary
+// form, there is no in-band failure signal — RAND_bytes failure is
+// vanishingly rare and the empty return exists only for n <= 0.
 pub fn RandomBytes(n: int) -> string {
     if n <= 0 {
         return ""
@@ -246,6 +412,30 @@ pub fn RandomBytes(n: int) -> string {
     // Skink string without risking unterminated-string overreads.
     Skink_mem_write_byte(buf, int64(n), 0)
     return buf
+}
+
+// RandomHex returns n bytes of OS-cryptographic randomness encoded as a
+// lowercase hexadecimal string of length 2*n. Unlike RandomBytes, the
+// output is textual, so the empty-string failure sentinel is unambiguous:
+// callers never have to compare a raw binary buffer (which may validly
+// begin with a NUL byte) with "" using Skink's strcmp-based string
+// equality. Returns "" if n <= 0 or if the CSPRNG fails.
+pub fn RandomHex(n: int) -> string {
+    if n <= 0 {
+        return ""
+    }
+    raw := libc.malloc(n + 1)
+    if RAND_bytes(raw, n) != 1 {
+        libc.free(raw)
+        return ""
+    }
+    // Keep the temporary binary buffer NUL-terminated even though
+    // bytesToHex reads it with an explicit length.
+    Skink_mem_write_byte(raw, int64(n), 0)
+    out := bytesToHex(raw, n)
+    OPENSSL_cleanse(raw, int64(n))
+    libc.free(raw)
+    return out
 }
 
 // SecureCompare compares two byte strings in constant time and returns

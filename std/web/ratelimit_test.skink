@@ -1,0 +1,74 @@
+// File:    std/web/ratelimit_test.skink
+// Purpose: Tests for the fixed-window rate limiter moved in from
+//          skink-zilla (item 11): per-key caps through the middleware,
+//          independent budgets, and peer-IP key extraction.
+module ratelimit_test
+
+import "std/web/types"
+import "std/web/router"
+import "std/web/ratelimit"
+import "std/web/server"
+import "std/testing"
+import "std/str"
+
+fn echoH(req: types.Request, res: *types.ResponseWriter) {
+    res.WriteHeader(200)
+}
+
+fn mkreq(path: string, hdrs: map[string]string) -> types.Request {
+    return types.NewRequest("GET", path, "", hdrs, "")
+}
+
+fn itoa10(n: int) -> string {
+    s := ""
+    m := n
+    if m == 0 {
+        return "0"
+    }
+    for m > 0 {
+        s = str.Concat(str.Substr("0123456789", m % 10, 1), s)
+        m = m / 10
+    }
+    return s
+}
+
+// TestRateLimit blocks beyond the cap.
+pub fn TestRateLimit() {
+    lim := ratelimit.NewLimiter(2, int64(60))
+    r := router.NewRouter()
+    r.Use(ratelimit.Middleware(&lim, "x-api-key"))
+    r.Get("/hit", echoH)
+
+    hdrs := make(map[string]string)
+    hdrs["x-api-key"] = "client1"
+    codes := ""
+    for i := 0; i < 4; i = i + 1 {
+        w := types.NewResponseWriter()
+        r.ServeHTTP(mkreq("/hit", hdrs), w)
+        codes = str.Concat(codes, str.Concat(itoa10(w.Status()), ","))
+    }
+    testing.AssertEqualString("200,200,429,429,", codes, "limiter caps")
+
+    // different key → independent budget
+    hdrs["x-api-key"] = "client2"
+    w := types.NewResponseWriter()
+    r.ServeHTTP(mkreq("/hit", hdrs), w)
+    testing.AssertEqualInt(200, w.Status(), "separate key allowed")
+}
+
+// TestRetryAfterHeader covers the 429 response metadata.
+pub fn TestRetryAfterHeader() {
+    lim := ratelimit.NewLimiter(1, int64(60))
+    r := router.NewRouter()
+    r.Use(ratelimit.Middleware(&lim, "x-api-key"))
+    r.Get("/hit", echoH)
+    hdrs := make(map[string]string)
+    hdrs["x-api-key"] = "c"
+    w1 := types.NewResponseWriter()
+    r.ServeHTTP(mkreq("/hit", hdrs), w1)
+    w2 := types.NewResponseWriter()
+    r.ServeHTTP(mkreq("/hit", hdrs), w2)
+    testing.AssertEqualInt(429, w2.Status(), "second request capped")
+    resp := server.SerializeResponse(w2)
+    testing.AssertTrue(str.Contains(resp, "Retry-After:"), "retry-after set")
+}

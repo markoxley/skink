@@ -1,0 +1,76 @@
+// File:    std/web/cors_test.skink
+// Purpose: Tests for the CORS middleware moved in from skink-zilla
+//          (item 11): simple-request header injection, preflight 204,
+//          credential echo rules, and the explicit preflight handler.
+module cors_test
+
+import "std/web/types"
+import "std/web/router"
+import "std/web/server"
+import "std/web/cors"
+import "std/testing"
+import "std/str"
+
+fn echoH(req: types.Request, res: *types.ResponseWriter) {
+    res.WriteHeader(200)
+}
+
+// TestCorsSimple covers header injection on a normal request.
+pub fn TestCorsSimple() {
+    r := router.NewRouter()
+    r.Use(cors.Middleware(cors.DefaultConfig()))
+    r.Get("/data", echoH)
+
+    hdrs := make(map[string]string)
+    hdrs["origin"] = "https://example.com"
+    w := types.NewResponseWriter()
+    r.ServeHTTP(types.NewRequest("GET", "/data", "", hdrs, ""), w)
+    testing.AssertEqualInt(200, w.Status(), "simple request status")
+    resp := server.SerializeResponse(w)
+    testing.AssertTrue(str.Contains(resp, "Access-Control-Allow-Origin: *"), "wildcard origin emitted")
+}
+
+// TestCorsPreflight covers the OPTIONS short-circuit.
+pub fn TestCorsPreflight() {
+    r := router.NewRouter()
+    r.Use(cors.Middleware(cors.DefaultConfig()))
+    r.Get("/data", echoH)
+    r.Handle("OPTIONS", "/data", echoH)
+
+    ph := make(map[string]string)
+    ph["origin"] = "https://a.com"
+    ph["access-control-request-method"] = "POST"
+    w := types.NewResponseWriter()
+    r.ServeHTTP(types.NewRequest("OPTIONS", "/data", "", ph, ""), w)
+    testing.AssertEqualInt(204, w.Status(), "preflight 204")
+    resp := server.SerializeResponse(w)
+    testing.AssertTrue(str.Contains(resp, "Access-Control-Allow-Methods:"), "allow-methods emitted")
+    testing.AssertTrue(str.Contains(resp, "Access-Control-Max-Age: 86400"), "max-age emitted")
+}
+
+// TestCorsCredentials — with credentials the literal "*" is invalid;
+// the origin must be echoed instead.
+pub fn TestCorsCredentials() {
+    cfg := cors.DefaultConfig()
+    cfg.Credentials = true
+    r := router.NewRouter()
+    r.Use(cors.Middleware(cfg))
+    r.Get("/data", echoH)
+    hdrs := make(map[string]string)
+    hdrs["origin"] = "https://a.com"
+    w := types.NewResponseWriter()
+    r.ServeHTTP(types.NewRequest("GET", "/data", "", hdrs, ""), w)
+    resp := server.SerializeResponse(w)
+    testing.AssertTrue(str.Contains(resp, "Access-Control-Allow-Origin: https://a.com"), "origin echoed")
+    testing.AssertTrue(str.Contains(resp, "Access-Control-Allow-Credentials: true"), "credentials flag")
+}
+
+// TestCorsPreflightHandler covers the explicit preflight handler form.
+pub fn TestCorsPreflightHandler() {
+    h := cors.PreflightHandler(cors.DefaultConfig())
+    ph := make(map[string]string)
+    ph["origin"] = "https://a.com"
+    w := types.NewResponseWriter()
+    h(types.NewRequest("OPTIONS", "/anything", "", ph, ""), w)
+    testing.AssertEqualInt(204, w.Status(), "handler 204")
+}

@@ -87,6 +87,20 @@ fn tlsClose(c: *tlsClient) {
     c.conn.Close()
 }
 
+// tlsBoundPort polls the server's kernel-assigned ephemeral port — TLS
+// live tests bind port 0 now, so concurrent suites cannot collide
+// (review 2026-12-14 hard-coded-port follow-up).
+fn tlsBoundPort(s: *server.Server) -> int {
+    for i := 0; i < 500; i = i + 1 {
+        p := s.BoundPort()
+        if p > 0 {
+            return p
+        }
+        time.SleepMs(10)
+    }
+    return 0
+}
+
 // tlsHello serves a fixed body over TLS.
 fn tlsHello(req: types.Request, w: *types.ResponseWriter) {
     w.Text(200, "tls-hello")
@@ -120,14 +134,14 @@ pub fn TestLiveTLSBasic() {
     }
     r := router.NewRouter()
     r.Get("/hello", tlsHello)
-    s := server.NewServer(18130, &r)
+    s := server.NewServer(0, &r)
     spawn tlsServe(&s, "/tmp/skink_tls_default.pem", "/tmp/skink_tls_default.key")
 
     // Retry until the listener is up.
     c := tlsClient{conn: net.Connection{fd: -1}, ssl: 0}
     i := 0
     for i < 50 {
-        c = tlsDial(18130, "localhost")
+        c = tlsDial(tlsBoundPort(&s), "localhost")
         if c.ssl != 0 {
             break
         }
@@ -151,13 +165,13 @@ pub fn TestLiveTLSALPN() {
     }
     r := router.NewRouter()
     r.Get("/hello", tlsHello)
-    s := server.NewServer(18131, &r)
+    s := server.NewServer(0, &r)
     spawn tlsServe(&s, "/tmp/skink_tls_default.pem", "/tmp/skink_tls_default.key")
 
     c := tlsClient{conn: net.Connection{fd: -1}, ssl: 0}
     i := 0
     for i < 50 {
-        c = tlsDial(18131, "localhost")
+        c = tlsDial(tlsBoundPort(&s), "localhost")
         if c.ssl != 0 {
             break
         }
@@ -181,14 +195,14 @@ pub fn TestLiveTLSSNI() {
     }
     r := router.NewRouter()
     r.Get("/hello", tlsHello)
-    s := server.NewServer(18132, &r)
+    s := server.NewServer(0, &r)
     s.AddTLSCertificate("sni.local", "/tmp/skink_tls_sni.pem", "/tmp/skink_tls_sni.key")
     spawn tlsServe(&s, "/tmp/skink_tls_default.pem", "/tmp/skink_tls_default.key")
 
     c := tlsClient{conn: net.Connection{fd: -1}, ssl: 0}
     i := 0
     for i < 50 {
-        c = tlsDial(18132, "sni.local")
+        c = tlsDial(tlsBoundPort(&s), "sni.local")
         if c.ssl != 0 {
             break
         }
@@ -203,7 +217,7 @@ pub fn TestLiveTLSSNI() {
     tlsClose(&c)
 
     // An unmatched SNI name falls through to the default certificate.
-    c2 := tlsDial(18132, "other.local")
+    c2 := tlsDial(tlsBoundPort(&s), "other.local")
     if c2.ssl == 0 {
         testing.FailNow()
     }
@@ -220,13 +234,13 @@ pub fn TestLiveTLSSessionResume() {
     }
     r := router.NewRouter()
     r.Get("/hello", tlsHello)
-    s := server.NewServer(18133, &r)
+    s := server.NewServer(0, &r)
     spawn tlsServe(&s, "/tmp/skink_tls_default.pem", "/tmp/skink_tls_default.key")
 
     c := tlsClient{conn: net.Connection{fd: -1}, ssl: 0}
     i := 0
     for i < 50 {
-        c = tlsDial(18133, "localhost")
+        c = tlsDial(tlsBoundPort(&s), "localhost")
         if c.ssl != 0 {
             break
         }
@@ -242,7 +256,7 @@ pub fn TestLiveTLSSessionResume() {
     tlsClose(&c)
     testing.AssertContains(resp, "tls-hello", "first TLS response")
 
-    c2 := tlsDial(18133, "localhost")
+    c2 := tlsDial(tlsBoundPort(&s), "localhost")
     if c2.ssl == 0 {
         testing.FailNow()
     }

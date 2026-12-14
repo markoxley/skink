@@ -312,6 +312,197 @@ pub fn TestLSTMCellTrain() {
     }
 }
 
+
+// eigenCloseEnough reports whether two eigenvalues agree within the loose
+// tolerance appropriate for iterative QR on floating-point matrices.
+fn eigenCloseEnough(a: float, b: float) -> bool {
+    return math.Abs(a - b) < 1.0e-7
+}
+
+// TestEigenvalues2x2 preserves the original 2x2 behaviour through the new
+// error-returning API.
+pub fn TestEigenvalues2x2() {
+    m := tensor.Zeros([2, 2])
+    m.Set([0, 0], 2.0)
+    m.Set([0, 1], 1.0)
+    m.Set([1, 0], 1.0)
+    m.Set([1, 1], 2.0)
+    vals, err := tensor.Eigenvalues(m)
+    testing.AssertEqualString("", err.message, "2x2 real eigenvalues should succeed")
+    testing.AssertEqualInt(2, len(vals.data), "2x2 eigenvalue count")
+    testing.AssertTrue(eigenCloseEnough(vals.Get([0]), 1.0), "2x2 smaller eigenvalue")
+    testing.AssertTrue(eigenCloseEnough(vals.Get([1]), 3.0), "2x2 larger eigenvalue")
+}
+
+// TestEigenvalues3x3 covers a dense non-symmetric matrix whose eigenvalues
+// are the known real values 1, 2, and 3 (it is a similarity transform of
+// diag(1,2,3), not a triangular shortcut).
+pub fn TestEigenvalues3x3() {
+    m := tensor.Zeros([3, 3])
+    m.Set([0, 0], 2.0)
+    m.Set([0, 1], -0.5)
+    m.Set([0, 2], 0.5)
+    m.Set([1, 0], -1.0)
+    m.Set([1, 1], 1.5)
+    m.Set([1, 2], -0.5)
+    m.Set([2, 0], 1.0)
+    m.Set([2, 1], 0.5)
+    m.Set([2, 2], 2.5)
+    vals, err := tensor.Eigenvalues(m)
+    testing.AssertEqualString("", err.message, "3x3 dense real eigenvalues should succeed")
+    testing.AssertTrue(eigenCloseEnough(vals.Get([0]), 1.0), "3x3 eigenvalue 1")
+    testing.AssertTrue(eigenCloseEnough(vals.Get([1]), 2.0), "3x3 eigenvalue 2")
+    testing.AssertTrue(eigenCloseEnough(vals.Get([2]), 3.0), "3x3 eigenvalue 3")
+}
+
+// TestEigenvalues4x4 covers a symmetric 4x4 matrix. Its eigenvalues were
+// independently computed with a numerically validated implementation.
+pub fn TestEigenvalues4x4() {
+    m := tensor.Zeros([4, 4])
+    m.Set([0, 0], 4.0)
+    m.Set([0, 1], 1.0)
+    m.Set([1, 0], 1.0)
+    m.Set([1, 1], 3.0)
+    m.Set([1, 2], 1.0)
+    m.Set([2, 1], 1.0)
+    m.Set([2, 2], 2.0)
+    m.Set([2, 3], 1.0)
+    m.Set([3, 2], 1.0)
+    m.Set([3, 3], 1.0)
+    vals, err := tensor.Eigenvalues(m)
+    testing.AssertEqualString("", err.message, "4x4 symmetric eigenvalues should succeed")
+    expected := []float{0.2547187598258609, 1.8227170808871087, 3.1772829191128906, 4.7452812401741316}
+    for i := 0; i < 4; i = i + 1 {
+        testing.AssertTrue(eigenCloseEnough(vals.Get([i]), expected[i]), "4x4 eigenvalue mismatch")
+    }
+}
+
+// TestEigenvaluesComplexReturnsError verifies a rotation matrix (eigenvalues
+// +/- i) returns an error value instead of panicking.
+pub fn TestEigenvaluesComplexReturnsError() {
+    rot := tensor.Zeros([2, 2])
+    rot.Set([0, 1], -1.0)
+    rot.Set([1, 0], 1.0)
+    _, err := tensor.Eigenvalues(rot)
+    testing.AssertTrue(str.Len(err.message) > 0, "complex eigenvalues must return an error")
+}
+
+
+// TestEigenvaluesComplex3x3ReturnsError exercises the iterative QR
+// non-convergence path: the xy rotation block has a complex-conjugate pair
+// even though the matrix also has the real eigenvalue 2.
+pub fn TestEigenvaluesComplex3x3ReturnsError() {
+    m := tensor.Zeros([3, 3])
+    m.Set([0, 1], -1.0)
+    m.Set([1, 0], 1.0)
+    m.Set([2, 2], 2.0)
+    _, err := tensor.Eigenvalues(m)
+    testing.AssertTrue(str.Len(err.message) > 0, "3x3 complex-pair matrix must return an error")
+}
+
+// TestEigenvalues1x1 covers the smallest square-matrix boundary.
+pub fn TestEigenvalues1x1() {
+    m := tensor.Zeros([1, 1])
+    m.Set([0, 0], -7.5)
+    vals, err := tensor.Eigenvalues(m)
+    testing.AssertEqualString("", err.message, "1x1 eigenvalue should succeed")
+    testing.AssertEqualInt(1, len(vals.data), "1x1 eigenvalue count")
+    testing.AssertTrue(eigenCloseEnough(vals.Get([0]), -7.5), "1x1 eigenvalue")
+}
+
+// TestEigenvaluesNonSquareReturnsError verifies invalid matrix shapes are
+// clean errors rather than panics.
+pub fn TestEigenvaluesNonSquareReturnsError() {
+    _, err := tensor.Eigenvalues(tensor.Zeros([2, 3]))
+    testing.AssertTrue(str.Len(err.message) > 0, "non-square matrix must return an error")
+}
+
+// TestMatrixOperations covers the small matrix/vector helpers whose
+// normal paths were previously untested: determinant sizes 1/2/3, inverse,
+// Euclidean norm, dot product, and cross product.
+pub fn TestMatrixOperations() {
+    one := tensor.Zeros([1, 1])
+    one.Set([0, 0], 7.0)
+    testing.AssertEqualFloat(7.0, tensor.Det(one), "1x1 determinant")
+
+    two := tensor.Zeros([2, 2])
+    two.Set([0, 0], 1.0)
+    two.Set([0, 1], 2.0)
+    two.Set([1, 0], 3.0)
+    two.Set([1, 1], 4.0)
+    testing.AssertEqualFloat(-2.0, tensor.Det(two), "2x2 determinant")
+
+    inv := tensor.Inv(two)
+    testing.AssertEqualFloat(-2.0, inv.Get([0, 0]), "inverse [0,0]")
+    testing.AssertEqualFloat(1.0, inv.Get([0, 1]), "inverse [0,1]")
+    testing.AssertEqualFloat(1.5, inv.Get([1, 0]), "inverse [1,0]")
+    testing.AssertEqualFloat(-0.5, inv.Get([1, 1]), "inverse [1,1]")
+
+    three := tensor.Zeros([3, 3])
+    three.Set([0, 0], 1.0)
+    three.Set([0, 1], 2.0)
+    three.Set([0, 2], 3.0)
+    three.Set([1, 1], 1.0)
+    three.Set([1, 2], 4.0)
+    three.Set([2, 0], 5.0)
+    three.Set([2, 1], 6.0)
+    testing.AssertEqualFloat(1.0, tensor.Det(three), "3x3 determinant")
+
+    v := tensor.Zeros([2])
+    v.Set([0], 3.0)
+    v.Set([1], 4.0)
+    testing.AssertEqualFloat(5.0, tensor.Norm(v), "L2 norm")
+    testing.AssertEqualFloat(25.0, tensor.Dot(v, v), "dot product")
+
+    x := tensor.Zeros([3])
+    y := tensor.Zeros([3])
+    x.Set([0], 1.0)
+    y.Set([1], 1.0)
+    z := tensor.Cross(x, y)
+    testing.AssertEqualFloat(0.0, z.Get([0]), "cross x")
+    testing.AssertEqualFloat(0.0, z.Get([1]), "cross y")
+    testing.AssertEqualFloat(1.0, z.Get([2]), "cross z")
+}
+
+// TestFlattenAndLosses covers the flattening helper and both scalar loss
+// functions, including the probability floor in cross-entropy.
+pub fn TestFlattenAndLosses() {
+    t := tensor.Zeros([2, 3, 4])
+    t.Set([1, 2, 3], 9.0)
+    flat := tensor.Flatten(t)
+    testing.AssertEqualInt(2, flat.Shape()[0], "flatten batch")
+    testing.AssertEqualInt(12, flat.Shape()[1], "flatten features")
+    testing.AssertEqualFloat(9.0, flat.Get([1, 11]), "flatten row-major order")
+
+    pred := tensor.Zeros([2, 2])
+    pred.Set([0, 0], 0.5)
+    pred.Set([0, 1], 0.5)
+    pred.Set([1, 0], 0.0)
+    pred.Set([1, 1], 1.0)
+    loss := tensor.CrossEntropyLoss(pred, []int{0, 0})
+    testing.AssertTrue(loss > 7.0 && loss < 7.6, "cross entropy with floor")
+
+    target := tensor.Zeros([2])
+    target.Set([0], 1.0)
+    target.Set([1], 3.0)
+    got := tensor.Zeros([2])
+    got.Set([0], 2.0)
+    got.Set([1], 1.0)
+    testing.AssertEqualFloat(2.5, tensor.MSELoss(got, target), "mean squared error")
+}
+
+// TestLSTMConstructionAndForward covers construction of the multi-layer
+// LSTM wrapper and one forward pass through the runtime implementation.
+pub fn TestLSTMConstructionAndForward() {
+    lstm := tensor.NewLSTM([]int{2, 3, 1})
+    input := tensor.Zeros([1, 2])
+    input.Set([0, 0], 0.25)
+    input.Set([0, 1], -0.5)
+    out := lstm.Forward(input)
+    testing.AssertEqualInt(1, out.Shape()[0], "lstm output batch")
+    testing.AssertEqualInt(1, out.Shape()[1], "lstm output width")
+}
+
 // --- VULN-21 security regressions ---
 
 var ttPanicMsg: string
@@ -400,4 +591,56 @@ pub fn TestTensorStrideSafety() {
     ttExpectPanic(ttConvZeroStride, "Conv2D stride 0")
     ttExpectPanic(ttPoolZeroStride, "MaxPool2D stride 0")
     ttExpectPanic(ttConvBigKernel, "Conv2D kernel > input")
+}
+
+// TestEigenvaluesRepeatedDefective guards the review finding that
+// repeated-eigenvalue matrices spuriously errored as "complex": a dense
+// matrix similar to a Jordan block (repeated eigenvalue 2, plus 5) must
+// converge to real eigenvalues under exceptional shifting. Constructed
+// as M * J * inv(M) with J = diag-blocks [[2,1,0],[0,2,0],[0,0,5]] and a
+// well-conditioned invertible M.
+pub fn TestEigenvaluesRepeatedDefective() {
+    // Dense similarity: M = [[1,2,3],[0,1,4],[5,6,0]] (det 1),
+    // J = Jordan-ish diag-blocks [[2,1,0],[0,2,0],[0,0,5]] — defective
+    // repeated eigenvalue 2 plus simple eigenvalue 5. A = M J M^-1 is
+    // fully dense (integer-valued, computed offline):
+    //   [[-23, 21, 5], [-60, 50, 12], [100, -75, -18]]
+    a := tensor.Zeros([3, 3])
+    a.Set([0, 0], -23.0)
+    a.Set([0, 1], 21.0)
+    a.Set([0, 2], 5.0)
+    a.Set([1, 0], -60.0)
+    a.Set([1, 1], 50.0)
+    a.Set([1, 2], 12.0)
+    a.Set([2, 0], 100.0)
+    a.Set([2, 1], -75.0)
+    a.Set([2, 2], -18.0)
+    vals, err := tensor.Eigenvalues(a)
+    testing.AssertEqualString("", err.message, "repeated eigenvalues must not error")
+    if err.message == "" {
+        // Defective eigenvalues are ill-conditioned by nature — the
+        // similarity condition number amplifies rounding — so the
+        // tolerance is looser than for simple spectra.
+        testing.AssertTrue(math.Abs(vals.data[0] - 2.0) < 1.0e-3, "smallest eigenvalue 2")
+        testing.AssertTrue(math.Abs(vals.data[1] - 2.0) < 1.0e-3, "repeated eigenvalue 2")
+        testing.AssertTrue(math.Abs(vals.data[2] - 5.0) < 1.0e-3, "largest eigenvalue 5")
+    }
+}
+
+// TestEigenvaluesErrorReturnsEmptyTensor guards the review finding that
+// error paths returned the INPUT tensor — plausible wrong data for a
+// caller ignoring the error. Error results must be rank-0 empty.
+pub fn TestEigenvaluesErrorReturnsEmptyTensor() {
+    // Non-square input errors.
+    bad := tensor.Zeros([2, 3])
+    r, err := tensor.Eigenvalues(bad)
+    testing.AssertTrue(str.Len(err.message) > 0, "non-square errors")
+    testing.AssertEqualInt(0, r.rank, "error tensor is rank-0 empty")
+    // Genuinely complex eigenvalues (rotation matrix) also return empty.
+    rot := tensor.Zeros([2, 2])
+    rot.Set([0, 1], -1.0)
+    rot.Set([1, 0], 1.0)
+    r2, err2 := tensor.Eigenvalues(rot)
+    testing.AssertTrue(str.Len(err2.message) > 0, "rotation errors (complex pair)")
+    testing.AssertEqualInt(0, r2.rank, "complex-error tensor is rank-0 empty")
 }

@@ -8,7 +8,9 @@
 # File:    tests/test_runner_parity_test.sh
 # Purpose: Regression tests for skink -t/run_tests.sh parity: generated
 #          harness tests, standalone module-main tests, and nested std
-#          package tests must all run through the compiler's test runner.
+#          package tests must all run through the compiler's test runner;
+#          run_tests.sh failure excerpts must name failing Test*
+#          functions rather than truncating them away.
 # Author:  Mark Oxley
 # Created: 2026
 #
@@ -55,5 +57,11 @@ grep -q "name '\*_test\*\.skink'" skink_test.sh \
     || fail "skink_test.sh does not use the broad test-file pattern"
 grep -q 'run_tree "$TARGET"' skink_test.sh \
     || fail "skink_test.sh directory targets are not recursive"
+
+# Runtime failure reporting must surface the generated harness's FAIL
+# Test* lines: those lines print after all tests finish, so the old
+# head-only excerpt often hid which function failed.
+grep -Fq "grep '^FAIL Test'" run_tests.sh \
+    || fail "run_tests.sh does not surface failing test-function names"
 
 echo "PASS test_runner_parity"

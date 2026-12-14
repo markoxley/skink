@@ -279,222 +279,104 @@ pub fn KindName(kind: int) -> string {
     return "TOK"
 }
 
-// keywordKind returns the token kind for a keyword string, or T_IDENT if not a keyword.
-// Uses a series of string comparisons instead of a hash map because global
-// map initialization with make() is not yet supported by the codegen.
-// lookupKeyword classifies identifier strings as keyword token kinds.
-// Uses byte-level comparisons to avoid relying on string ==.
-// lookupKeyword classifies identifier strings as keyword token kinds.
-// Uses byte-level comparisons to avoid relying on string ==.
-fn lookupKeyword(ident: string) -> int {
-    n := str.Len(ident)
-    if n == 0 {
-        return T_IDENT
-    }
-    c0 := ident[0]
-    if n == 2 {
-        if c0 == 97 {
-            if str.Len(ident) == 2 && ident[0] == 97 && ident[1] == 115 { return T_AS }   // "as"
-        }
-        if c0 == 98 {
-            if str.Len(ident) == 2 && ident[0] == 98 && ident[1] == 121 { return T_BY }   // "by"
-        }
-        if c0 == 102 {
-            if str.Len(ident) == 2 && ident[0] == 102 && ident[1] == 110 { return T_FN }   // "fn"
-        }
-        if c0 == 105 {
-            if str.Len(ident) == 2 && ident[0] == 105 && ident[1] == 102 { return T_IF }   // "if"
-            if str.Len(ident) == 2 && ident[0] == 105 && ident[1] == 110 { return T_IN }   // "in"
-        }
-    }
-    if n == 3 {
-        if c0 == 102 {
-            if str.Len(ident) == 3 && ident[0] == 102 && ident[1] == 111 && ident[2] == 114 { return T_FOR }   // "for"
-        }
-        if c0 == 109 {
-            if str.Len(ident) == 3 && ident[0] == 109 && ident[1] == 97 && ident[2] == 112 { return T_MAP }   // "map"
-        }
-        if c0 == 110 {
-            if str.Len(ident) == 3 && ident[0] == 110 && ident[1] == 105 && ident[2] == 108 { return T_NIL }   // "nil"
-        }
-        if c0 == 112 {
-            if str.Len(ident) == 3 && ident[0] == 112 && ident[1] == 117 && ident[2] == 98 { return T_PUB }   // "pub"
-        }
-        if c0 == 115 {
-            if str.Len(ident) == 3 && ident[0] == 115 && ident[1] == 101 && ident[2] == 116 { return T_SET }   // "set"
-        }
-        if c0 == 118 {
-            if str.Len(ident) == 3 && ident[0] == 118 && ident[1] == 97 && ident[2] == 114 { return T_VAR }   // "var"
-        }
-    }
-    if n == 4 {
-        if c0 == 98 {
-            if str.Len(ident) == 4 && ident[0] == 98 && ident[1] == 111 && ident[2] == 111 && ident[3] == 108 { return T_BOOL }   // "bool"
-            if str.Len(ident) == 4 && ident[0] == 98 && ident[1] == 121 && ident[2] == 116 && ident[3] == 101 { return T_UINT8 }   // "byte"
-        }
-        if c0 == 99 {
-            if str.Len(ident) == 4 && ident[0] == 99 && ident[1] == 97 && ident[2] == 115 && ident[3] == 101 { return T_CASE }   // "case"
-            if str.Len(ident) == 4 && ident[0] == 99 && ident[1] == 104 && ident[2] == 97 && ident[3] == 110 { return T_CHAN }   // "chan"
-        }
-        if c0 == 101 {
-            if str.Len(ident) == 4 && ident[0] == 101 && ident[1] == 108 && ident[2] == 115 && ident[3] == 101 { return T_ELSE }   // "else"
-            if str.Len(ident) == 4 && ident[0] == 101 && ident[1] == 110 && ident[2] == 117 && ident[3] == 109 { return T_ENUM }   // "enum"
-        }
-        if c0 == 102 {
-            if str.Len(ident) == 4 && ident[0] == 102 && ident[1] == 114 && ident[2] == 111 && ident[3] == 109 { return T_FROM }   // "from"
-        }
-        if c0 == 105 {
-            if str.Len(ident) == 4 && ident[0] == 105 && ident[1] == 109 && ident[2] == 112 && ident[3] == 108 { return T_IMPL }   // "impl"
-            if str.Len(ident) == 4 && ident[0] == 105 && ident[1] == 110 && ident[2] == 116 && ident[3] == 56 { return T_INT8 }   // "int8"
-            if str.Len(ident) == 4 && ident[0] == 105 && ident[1] == 110 && ident[2] == 116 && ident[3] == 111 { return T_INTO }   // "into"
-            if str.Len(ident) == 4 && ident[0] == 105 && ident[1] == 111 && ident[2] == 116 && ident[3] == 97 { return T_IOTA }   // "iota"
-        }
-        if c0 == 106 {
-            if str.Len(ident) == 4 && ident[0] == 106 && ident[1] == 111 && ident[2] == 105 && ident[3] == 110 { return T_JOIN }   // "join"
-        }
-        if c0 == 114 {
-            if str.Len(ident) == 4 && ident[0] == 114 && ident[1] == 117 && ident[2] == 108 && ident[3] == 101 { return T_RULE }   // "rule"
-        }
-        if c0 == 116 {
-            if str.Len(ident) == 4 && ident[0] == 116 && ident[1] == 114 && ident[2] == 117 && ident[3] == 101 { return T_TRUE }   // "true"
-            if str.Len(ident) == 4 && ident[0] == 116 && ident[1] == 121 && ident[2] == 112 && ident[3] == 101 { return T_TYPE }   // "type"
-        }
-        if c0 == 117 {
-            if str.Len(ident) == 4 && ident[0] == 117 && ident[1] == 105 && ident[2] == 110 && ident[3] == 116 { return T_UINT }   // "uint"
-        }
-        if c0 == 118 {
-            if str.Len(ident) == 4 && ident[0] == 118 && ident[1] == 111 && ident[2] == 105 && ident[3] == 100 { return T_VOID }   // "void"
-        }
-        if c0 == 119 {
-            if str.Len(ident) == 4 && ident[0] == 119 && ident[1] == 104 && ident[2] == 101 && ident[3] == 110 { return T_WHEN }   // "when"
-            if str.Len(ident) == 4 && ident[0] == 119 && ident[1] == 105 && ident[2] == 116 && ident[3] == 104 { return T_WITH }   // "with"
-        }
-    }
-    if n == 5 {
-        if c0 == 97 {
-            if str.Len(ident) == 5 && ident[0] == 97 && ident[1] == 115 && ident[2] == 121 && ident[3] == 110 && ident[4] == 99 { return T_ASYNC }   // "async"
-            if str.Len(ident) == 5 && ident[0] == 97 && ident[1] == 119 && ident[2] == 97 && ident[3] == 105 && ident[4] == 116 { return T_AWAIT }   // "await"
-        }
-        if c0 == 98 {
-            if str.Len(ident) == 5 && ident[0] == 98 && ident[1] == 114 && ident[2] == 101 && ident[3] == 97 && ident[4] == 107 { return T_BREAK }   // "break"
-            if str.Len(ident) == 5 && ident[0] == 98 && ident[1] == 121 && ident[2] == 116 && ident[3] == 101 && ident[4] == 115 { return T_BYTES_TYPE }   // "bytes"
-        }
-        if c0 == 99 {
-            if str.Len(ident) == 5 && ident[0] == 99 && ident[1] == 111 && ident[2] == 110 && ident[3] == 115 && ident[4] == 116 { return T_CONST }   // "const"
-        }
-        if c0 == 100 {
-            if str.Len(ident) == 5 && ident[0] == 100 && ident[1] == 101 && ident[2] == 102 && ident[3] == 101 && ident[4] == 114 { return T_DEFER }   // "defer"
-        }
-        if c0 == 101 {
-            if str.Len(ident) == 5 && ident[0] == 101 && ident[1] == 114 && ident[2] == 114 && ident[3] == 111 && ident[4] == 114 { return T_ERROR }   // "error"
-        }
-        if c0 == 102 {
-            if str.Len(ident) == 5 && ident[0] == 102 && ident[1] == 97 && ident[2] == 108 && ident[3] == 115 && ident[4] == 101 { return T_FALSE }   // "false"
-            if str.Len(ident) == 5 && ident[0] == 102 && ident[1] == 108 && ident[2] == 111 && ident[3] == 97 && ident[4] == 116 { return T_FLOAT }   // "float"
-        }
-        if c0 == 103 {
-            if str.Len(ident) == 5 && ident[0] == 103 && ident[1] == 114 && ident[2] == 111 && ident[3] == 117 && ident[4] == 112 { return T_GROUP }   // "group"
-        }
-        if c0 == 105 {
-            if str.Len(ident) == 5 && ident[0] == 105 && ident[1] == 110 && ident[2] == 116 && ident[3] == 49 && ident[4] == 54 { return T_INT16 }   // "int16"
-            if str.Len(ident) == 5 && ident[0] == 105 && ident[1] == 110 && ident[2] == 116 && ident[3] == 51 && ident[4] == 50 { return T_INT32 }   // "int32"
-            if str.Len(ident) == 5 && ident[0] == 105 && ident[1] == 110 && ident[2] == 116 && ident[3] == 54 && ident[4] == 52 { return T_INT64 }   // "int64"
-        }
-        if c0 == 109 {
-            if str.Len(ident) == 5 && ident[0] == 109 && ident[1] == 97 && ident[2] == 116 && ident[3] == 99 && ident[4] == 104 { return T_MATCH }   // "match"
-        }
-        if c0 == 114 {
-            if str.Len(ident) == 5 && ident[0] == 114 && ident[1] == 97 && ident[2] == 110 && ident[3] == 103 && ident[4] == 101 { return T_RANGE }   // "range"
-        }
-        if c0 == 115 {
-            if str.Len(ident) == 5 && ident[0] == 115 && ident[1] == 112 && ident[2] == 97 && ident[3] == 119 && ident[4] == 110 { return T_SPAWN }   // "spawn"
-        }
-        if c0 == 117 {
-            if str.Len(ident) == 5 && ident[0] == 117 && ident[1] == 105 && ident[2] == 110 && ident[3] == 116 && ident[4] == 56 { return T_UINT8 }   // "uint8"
-            if str.Len(ident) == 5 && ident[0] == 117 && ident[1] == 110 && ident[2] == 116 && ident[3] == 105 && ident[4] == 108 { return T_UNTIL }   // "until"
-        }
-        if c0 == 119 {
-            if str.Len(ident) == 5 && ident[0] == 119 && ident[1] == 104 && ident[2] == 101 && ident[3] == 114 && ident[4] == 101 { return T_WHERE }   // "where"
-            if str.Len(ident) == 5 && ident[0] == 119 && ident[1] == 104 && ident[2] == 105 && ident[3] == 108 && ident[4] == 101 { return T_WHILE }   // "while"
-        }
-    }
-    if n == 6 {
-        if c0 == 97 {
-            if str.Len(ident) == 6 && ident[0] == 97 && ident[1] == 99 && ident[2] == 116 && ident[3] == 105 && ident[4] == 111 && ident[5] == 110 { return T_ACTION }   // "action"
-        }
-        if c0 == 101 {
-            if str.Len(ident) == 6 && ident[0] == 101 && ident[1] == 120 && ident[2] == 116 && ident[3] == 101 && ident[4] == 114 && ident[5] == 110 { return T_EXTERN }   // "extern"
-        }
-        if c0 == 105 {
-            if str.Len(ident) == 6 && ident[0] == 105 && ident[1] == 109 && ident[2] == 112 && ident[3] == 111 && ident[4] == 114 && ident[5] == 116 { return T_IMPORT }   // "import"
-        }
-        if c0 == 109 {
-            if str.Len(ident) == 6 && ident[0] == 109 && ident[1] == 111 && ident[2] == 100 && ident[3] == 117 && ident[4] == 108 && ident[5] == 101 { return T_MODULE }   // "module"
-        }
-        if c0 == 114 {
-            if str.Len(ident) == 6 && ident[0] == 114 && ident[1] == 101 && ident[2] == 116 && ident[3] == 117 && ident[4] == 114 && ident[5] == 110 { return T_RETURN }   // "return"
-        }
-        if c0 == 115 {
-            if str.Len(ident) == 6 && ident[0] == 115 && ident[1] == 101 && ident[2] == 108 && ident[3] == 101 && ident[4] == 99 && ident[5] == 116 { return T_SELECT }   // "select"
-            if str.Len(ident) == 6 && ident[0] == 115 && ident[1] == 105 && ident[2] == 122 && ident[3] == 101 && ident[4] == 111 && ident[5] == 102 { return T_SIZEOF }   // "sizeof"
-            if str.Len(ident) == 6 && ident[0] == 115 && ident[1] == 116 && ident[2] == 114 && ident[3] == 105 && ident[4] == 110 && ident[5] == 103 { return T_STRING_TYPE }   // "string"
-            if str.Len(ident) == 6 && ident[0] == 115 && ident[1] == 116 && ident[2] == 114 && ident[3] == 117 && ident[4] == 99 && ident[5] == 116 { return T_STRUCT }   // "struct"
-            if str.Len(ident) == 6 && ident[0] == 115 && ident[1] == 119 && ident[2] == 105 && ident[3] == 116 && ident[4] == 99 && ident[5] == 104 { return T_SWITCH }   // "switch"
-        }
-        if c0 == 116 {
-            if str.Len(ident) == 6 && ident[0] == 116 && ident[1] == 101 && ident[2] == 110 && ident[3] == 115 && ident[4] == 111 && ident[5] == 114 { return T_TENSOR }   // "tensor"
-        }
-        if c0 == 117 {
-            if str.Len(ident) == 6 && ident[0] == 117 && ident[1] == 105 && ident[2] == 110 && ident[3] == 116 && ident[4] == 49 && ident[5] == 54 { return T_UINT16 }   // "uint16"
-            if str.Len(ident) == 6 && ident[0] == 117 && ident[1] == 105 && ident[2] == 110 && ident[3] == 116 && ident[4] == 51 && ident[5] == 50 { return T_UINT32 }   // "uint32"
-            if str.Len(ident) == 6 && ident[0] == 117 && ident[1] == 105 && ident[2] == 110 && ident[3] == 116 && ident[4] == 54 && ident[5] == 52 { return T_UINT64 }   // "uint64"
-            if str.Len(ident) == 6 && ident[0] == 117 && ident[1] == 110 && ident[2] == 115 && ident[3] == 97 && ident[4] == 102 && ident[5] == 101 { return T_UNSAFE }   // "unsafe"
-        }
-    }
-    if n == 7 {
-        if c0 == 97 {
-            if str.Len(ident) == 7 && ident[0] == 97 && ident[1] == 108 && ident[2] == 105 && ident[3] == 103 && ident[4] == 110 && ident[5] == 111 && ident[6] == 102 { return T_ALIGNOF }   // "alignof"
-        }
-        if c0 == 100 {
-            if str.Len(ident) == 7 && ident[0] == 100 && ident[1] == 101 && ident[2] == 102 && ident[3] == 97 && ident[4] == 117 && ident[5] == 108 && ident[6] == 116 { return T_DEFAULT }   // "default"
-        }
-        if c0 == 111 {
-            if str.Len(ident) == 7 && ident[0] == 111 && ident[1] == 114 && ident[2] == 100 && ident[3] == 101 && ident[4] == 114 && ident[5] == 98 && ident[6] == 121 { return T_ORDERBY }   // "orderby"
-        }
-        if c0 == 114 {
-            if str.Len(ident) == 7 && ident[0] == 114 && ident[1] == 117 && ident[2] == 108 && ident[3] == 101 && ident[4] == 115 && ident[5] == 101 && ident[6] == 116 { return T_RULESET }   // "ruleset"
-        }
-        if c0 == 115 {
-            if str.Len(ident) == 7 && ident[0] == 115 && ident[1] == 101 && ident[2] == 114 && ident[3] == 118 && ident[4] == 105 && ident[5] == 99 && ident[6] == 101 { return T_SERVICE }   // "service"
-        }
-    }
-    if n == 8 {
-        if c0 == 99 {
-            if str.Len(ident) == 8 && ident[0] == 99 && ident[1] == 111 && ident[2] == 109 && ident[3] == 112 && ident[4] == 116 && ident[5] == 105 && ident[6] == 109 && ident[7] == 101 { return T_COMPTIME }   // "comptime"
-            if str.Len(ident) == 8 && ident[0] == 99 && ident[1] == 111 && ident[2] == 110 && ident[3] == 116 && ident[4] == 105 && ident[5] == 110 && ident[6] == 117 && ident[7] == 101 { return T_CONTINUE }   // "continue"
-        }
-        if c0 == 112 {
-            if str.Len(ident) == 8 && ident[0] == 112 && ident[1] == 114 && ident[2] == 105 && ident[3] == 111 && ident[4] == 114 && ident[5] == 105 && ident[6] == 116 && ident[7] == 121 { return T_PRIORITY }   // "priority"
-        }
-        if c0 == 116 {
-            if str.Len(ident) == 8 && ident[0] == 116 && ident[1] == 101 && ident[2] == 109 && ident[3] == 112 && ident[4] == 108 && ident[5] == 97 && ident[6] == 116 && ident[7] == 101 { return T_TEMPLATE }   // "template"
-        }
-    }
-    if n == 9 {
-        if c0 == 97 {
-            if str.Len(ident) == 9 && ident[0] == 97 && ident[1] == 115 && ident[2] == 99 && ident[3] == 101 && ident[4] == 110 && ident[5] == 100 && ident[6] == 105 && ident[7] == 110 && ident[8] == 103 { return T_ASCENDING }   // "ascending"
-        }
-    }
-    if n == 10 {
-        if c0 == 100 {
-            if str.Len(ident) == 10 && ident[0] == 100 && ident[1] == 101 && ident[2] == 115 && ident[3] == 99 && ident[4] == 101 && ident[5] == 110 && ident[6] == 100 && ident[7] == 105 && ident[8] == 110 && ident[9] == 103 { return T_DESCENDING }   // "descending"
-        }
-    }
-    return T_IDENT
+// buildKeywordKinds constructs the keyword lookup table used by the
+// compiler-global initializer for keywordKinds.
+fn buildKeywordKinds() -> map[string]int {
+    m := make(map[string]int)
+    m["as"] = T_AS
+    m["by"] = T_BY
+    m["fn"] = T_FN
+    m["if"] = T_IF
+    m["in"] = T_IN
+    m["for"] = T_FOR
+    m["map"] = T_MAP
+    m["nil"] = T_NIL
+    m["pub"] = T_PUB
+    m["set"] = T_SET
+    m["var"] = T_VAR
+    m["bool"] = T_BOOL
+    m["byte"] = T_UINT8
+    m["case"] = T_CASE
+    m["chan"] = T_CHAN
+    m["else"] = T_ELSE
+    m["enum"] = T_ENUM
+    m["from"] = T_FROM
+    m["impl"] = T_IMPL
+    m["int8"] = T_INT8
+    m["into"] = T_INTO
+    m["iota"] = T_IOTA
+    m["join"] = T_JOIN
+    m["rule"] = T_RULE
+    m["true"] = T_TRUE
+    m["type"] = T_TYPE
+    m["uint"] = T_UINT
+    m["void"] = T_VOID
+    m["when"] = T_WHEN
+    m["with"] = T_WITH
+    m["async"] = T_ASYNC
+    m["await"] = T_AWAIT
+    m["break"] = T_BREAK
+    m["bytes"] = T_BYTES_TYPE
+    m["const"] = T_CONST
+    m["defer"] = T_DEFER
+    m["error"] = T_ERROR
+    m["false"] = T_FALSE
+    m["float"] = T_FLOAT
+    m["group"] = T_GROUP
+    m["int16"] = T_INT16
+    m["int32"] = T_INT32
+    m["int64"] = T_INT64
+    m["match"] = T_MATCH
+    m["range"] = T_RANGE
+    m["spawn"] = T_SPAWN
+    m["uint8"] = T_UINT8
+    m["until"] = T_UNTIL
+    m["where"] = T_WHERE
+    m["while"] = T_WHILE
+    m["action"] = T_ACTION
+    m["extern"] = T_EXTERN
+    m["import"] = T_IMPORT
+    m["module"] = T_MODULE
+    m["return"] = T_RETURN
+    m["select"] = T_SELECT
+    m["sizeof"] = T_SIZEOF
+    m["string"] = T_STRING_TYPE
+    m["struct"] = T_STRUCT
+    m["switch"] = T_SWITCH
+    m["tensor"] = T_TENSOR
+    m["uint16"] = T_UINT16
+    m["uint32"] = T_UINT32
+    m["uint64"] = T_UINT64
+    m["unsafe"] = T_UNSAFE
+    m["alignof"] = T_ALIGNOF
+    m["default"] = T_DEFAULT
+    m["orderby"] = T_ORDERBY
+    m["ruleset"] = T_RULESET
+    m["service"] = T_SERVICE
+    m["comptime"] = T_COMPTIME
+    m["continue"] = T_CONTINUE
+    m["priority"] = T_PRIORITY
+    m["template"] = T_TEMPLATE
+    m["ascending"] = T_ASCENDING
+    m["descending"] = T_DESCENDING
+    return m
 }
 
+// keywordKinds maps every reserved word to its token kind. It is
+// initialized once by the compiler-generated global initializer before
+// main starts, replacing the previous length/first-byte comparison chain.
+var keywordKinds = buildKeywordKinds()
 
-
+// lookupKeyword returns the token kind for an identifier-like word.
+// Non-keywords and missing entries both resolve to T_IDENT; comma-ok
+// lookup is required because T_ILLEGAL has the zero value.
+fn lookupKeyword(ident: string) -> int {
+    kind, ok := keywordKinds[ident]
+    if !ok {
+        return T_IDENT
+    }
+    return kind
+}
 
 // Lexer turns a source string into a stream of tokens.
 struct Lexer {

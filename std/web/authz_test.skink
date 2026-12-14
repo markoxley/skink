@@ -1,0 +1,157 @@
+// File:    std/web/authz_test.skink
+// Purpose: Unit tests for the auth middleware moved in from skink-zilla
+//          (zilla_authz) and adapted to auth.JwtVerify's flat claims:
+//          bearer extraction, 401/403 gating, role checks on both
+//          comma-separated and stringified-JSON-array roles claims.
+//          In-process only; no sockets.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module authz_test
+
+import "std/web/app"
+import "std/web/auth"
+import "std/web/authz"
+import "std/web/ctx"
+import "std/web/types"
+import "std/str"
+import "testing"
+
+// mkreq builds a GET request with headers.
+fn mkreq(path: string, hdrs: map[string]string) -> types.Request {
+    return types.NewRequest("GET", path, "", hdrs, "")
+}
+
+// echoH answers 200 — reaching it means every middleware gate passed.
+fn echoH(c: *ctx.Ctx) {
+    ctx.Text(c, 200, "ok")
+}
+
+// bearerToken signs a flat claim map and formats the header value.
+fn bearerToken(claims: map[string]string, secret: string) -> string {
+    return str.Concat("Bearer ", auth.JwtSign(claims, secret, 3600))
+}
+
+// TestAuthzGating covers the 401/403/200 ladder — ported from zilla's
+// mw_test to guard the move-in and the flat-claims adaptation.
+pub fn TestAuthzGating() {
+    secret := "shh"
+    a := app.New(0)
+    app.UseWeb(&a, authz.RequireAuth(secret))
+    g := app.GroupAt(&a, "/admin")
+    app.GroupUse(&g, authz.RequireRole("admin"))
+    app.GroupGet(&g, "/panel", echoH)
+
+    // No token → 401.
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/admin/panel", make(map[string]string)), w)
+    testing.AssertEqualInt(401, w.Status(), "no token 401")
+
+    // Garbage token → 401.
+    hb := make(map[string]string)
+    hb["authorization"] = "Bearer not-a-jwt"
+    wb := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/admin/panel", hb), wb)
+    testing.AssertEqualInt(401, wb.Status(), "bad token 401")
+
+    // Valid token without the admin role → 403.
+    userClaims := make(map[string]string)
+    userClaims["sub"] = "u"
+    userClaims["roles"] = "user"
+    hu := make(map[string]string)
+    hu["authorization"] = bearerToken(userClaims, secret)
+    w2 := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/admin/panel", hu), w2)
+    testing.AssertEqualInt(403, w2.Status(), "non-admin 403")
+
+    // Admin token → 200.
+    adminClaims := make(map[string]string)
+    adminClaims["sub"] = "root"
+    adminClaims["roles"] = "admin"
+    ha := make(map[string]string)
+    ha["authorization"] = bearerToken(adminClaims, secret)
+    w3 := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/admin/panel", ha), w3)
+    testing.AssertEqualInt(200, w3.Status(), "admin 200")
+
+    // Wrong secret → 401 even with a well-formed token.
+    hw := make(map[string]string)
+    hw["authorization"] = bearerToken(adminClaims, "wrong-secret")
+    w4 := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/admin/panel", hw), w4)
+    testing.AssertEqualInt(401, w4.Status(), "wrong secret 401")
+}
+
+// TestAuthzArrayRoles covers roles supplied as a stringified JSON array
+// — the flat-claims adaptation must reparse it, preserving zilla's
+// array-or-comma semantics.
+pub fn TestAuthzArrayRoles() {
+    secret := "k"
+    a := app.New(0)
+    app.UseWeb(&a, authz.RequireAuth(secret))
+    app.UseWeb(&a, authz.RequireRole("ops"))
+    app.Get(&a, "/ops", echoH)
+
+    claims := make(map[string]string)
+    claims["sub"] = "o"
+    claims["roles"] = "[\"ops\",\"dev\"]"
+    h := make(map[string]string)
+    h["authorization"] = bearerToken(claims, secret)
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/ops", h), w)
+    testing.AssertEqualInt(200, w.Status(), "array role accepted")
+}
+
+// TestAuthzClaimsInLocals verifies RequireAuth populates the per-claim
+// locals keys and the sub convenience key.
+pub fn TestAuthzClaimsInLocals() {
+    secret := "s"
+    a := app.New(0)
+    app.UseWeb(&a, authz.RequireAuth(secret))
+    probe := fn(c: *ctx.Ctx) {
+        sub := ctx.Local(c, "authz.sub")
+        email := ctx.Local(c, "authz.claim.email")
+        ctx.Text(c, 200, str.Concat(sub, str.Concat("|", email)))
+    }
+    app.Get(&a, "/me", probe)
+
+    claims := make(map[string]string)
+    claims["sub"] = "user42"
+    claims["email"] = "u@example.com"
+    h := make(map[string]string)
+    h["authorization"] = bearerToken(claims, secret)
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/me", h), w)
+    testing.AssertEqualString("user42|u@example.com", w.ResponseBody(), "claims in locals")
+}
+
+// TestAuthzRequireClaim covers single-claim gating.
+pub fn TestAuthzRequireClaim() {
+    secret := "s"
+    a := app.New(0)
+    app.UseWeb(&a, authz.RequireAuth(secret))
+    app.UseWeb(&a, authz.RequireClaim("tier", "pro"))
+    app.Get(&a, "/pro", echoH)
+
+    proClaims := make(map[string]string)
+    proClaims["sub"] = "p"
+    proClaims["tier"] = "pro"
+    hp := make(map[string]string)
+    hp["authorization"] = bearerToken(proClaims, secret)
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/pro", hp), w)
+    testing.AssertEqualInt(200, w.Status(), "matching claim passes")
+
+    freeClaims := make(map[string]string)
+    freeClaims["sub"] = "f"
+    freeClaims["tier"] = "free"
+    hf := make(map[string]string)
+    hf["authorization"] = bearerToken(freeClaims, secret)
+    w2 := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/pro", hf), w2)
+    testing.AssertEqualInt(403, w2.Status(), "mismatched claim 403")
+}

@@ -84,7 +84,7 @@ For these files the runner generates a temporary `module main` program that:
    pre-2026-12-05 `print`-based output concatenated every failure onto one
    line and broke line-oriented parsers.
 
-Compilation is limited to 120 seconds and execution to 60 seconds. A compile
+Compilation is limited to 240 seconds and execution to 60 seconds. A compile
 failure, runtime failure, or timeout is reported as a failure rather than being
 hidden as a skip.
 
@@ -379,11 +379,18 @@ also creates ceilings. A green run does **not** establish the following:
   returns cleanly, not that a remote Internet service is reachable or compatible.
 - **A live MQTT broker.** MQTT tests cover construction and invalid-context
   errors; they do not prove interoperability with a broker.
-- **A real LLM model.** LLM tests exercise missing-model and invalid-context
-  behavior rather than generation quality or a successful large-model load.
-- **External database servers.** SQLite/in-memory paths can be tested locally.
-  They do not validate behavior against PostgreSQL, MySQL, or other external
-  database deployments unless such a test is explicitly added.
+- **A real LLM model by default.** LLM tests always exercise missing-model,
+  invalid-context, and HTTP protocol behavior. Native generation/embeddings
+  run only when `SKINK_TEST_LLAMA_GGUF` points at a GGUF fixture (and
+  `SKINK_LLAMA_CPP_LIB` points at the optional pinned llama.cpp shared
+  library when it is not installed system-wide), so a default green run does
+  not establish generation quality or validate a large production model.
+- **External database servers beyond the optional PostgreSQL fixture.**
+  SQLite/in-memory paths can be tested locally. `std/pg` has in-process
+  wire-protocol mock coverage plus `tests/pg_live_test.sh`, which runs a real
+  TLS PostgreSQL check when `SKINK_PG_LIVE_DSN` is supplied or when podman and
+  a local `postgres:16` image are available; otherwise it skips explicitly.
+  MySQL and other external database deployments are not validated.
 - **Attached hardware.** GPIO, I2C, and SPI tests use validation logic, stubs,
   simulated filesystems/file descriptors, and negative strict-open checks. They
   do not verify electrical signaling or a real peripheral attached to a

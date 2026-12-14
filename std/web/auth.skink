@@ -606,11 +606,15 @@ pub struct SessionStore {
     // Caller must hold mu (the collision loop mutates nothing but reads).
     fn newIDLocked(self: *SessionStore) -> string {
         for true {
-            raw := crypto.RandomBytes(32)
-            if raw == "" {
+            // RandomHex reports CSPRNG failure through its textual empty
+            // sentinel. Comparing raw RandomBytes output with "" is not
+            // binary-safe: a valid random buffer whose first byte is NUL
+            // would compare equal under strcmp semantics and be mistaken
+            // for a CSPRNG failure.
+            id := crypto.RandomHex(32)
+            if id == "" {
                 return ""
             }
-            id := crypto.HexEncode(raw, 32)
             _, exists := self.data[id]
             if !exists {
                 return id
@@ -905,11 +909,13 @@ pub fn SessionIDFromCookie(r: types.Request, name: string) -> string {
 // forms carrying the old token will fail validation, so issue once per
 // session (or accept the invalidation).
 pub fn IssueCSRFToken(store: *SessionStore, sessionID: string) -> string {
-    raw := crypto.RandomBytes(32)
-    if raw == "" {
+    // As with session IDs, generate the token directly in hexadecimal so
+    // a leading NUL byte in the underlying randomness cannot masquerade
+    // as the empty-string failure sentinel.
+    token := crypto.RandomHex(32)
+    if token == "" {
         return ""
     }
-    token := crypto.HexEncode(raw, 32)
     if !store.Set(sessionID, csrfSessionKey, token) {
         return ""
     }

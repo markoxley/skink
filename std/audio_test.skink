@@ -1,0 +1,334 @@
+// File:    audio_test.skink
+// Purpose: Unit tests for skink-audio — PCM buffer math, WAV codec
+//          round-trips, DSP ops, FFT spectrum analysis, synthesis,
+//          and the player detection path. No audio hardware required.
+module audio_test
+
+import "std/au_pcm"
+import "std/au_wav"
+import "std/au_dsp"
+import "std/au_fft"
+import "std/au_synth"
+import "std/au_play"
+import "std/audio"
+import "std/str"
+import "std/math"
+import "std/libc"
+import "std/fs"
+import "std/testing"
+
+// Raw byte accessors for malloc'd codec buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte
+// inside binary data.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+// TestPCMBuffer verifies allocation, frame math, duration, peak, RMS.
+pub fn TestPCMBuffer() {
+    b := au_pcm.New(48000, 2, 480)
+    testing.AssertEqualInt(au_pcm.Frames(&b), 480, "frames")
+    testing.AssertEqualInt(len(b.Samples), 960, "samples")
+    testing.AssertTrue(math.Abs(au_pcm.DurationSecs(&b) - 0.01) < 0.0001, "duration ~10ms")
+    b.Samples[0] = 0.5
+    b.Samples[1] = -0.25
+    testing.AssertTrue(math.Abs(au_pcm.Peak(&b) - 0.5) < 0.0001, "peak 0.5")
+    testing.AssertTrue(au_pcm.RMS(&b) > 0.01, "rms nonzero")
+}
+
+// TestS16RoundTrip verifies ToS16/FromS16 byte-exactness at extremes.
+pub fn TestS16RoundTrip() {
+    var s []float
+    s = append(s, 0.0)
+    s = append(s, 1.0)
+    s = append(s, -1.0)
+    s = append(s, 0.5)
+    s = append(s, -0.5)
+    b := au_pcm.FromF64(44100, 1, s)
+    bytes, n := au_pcm.ToS16(&b)
+    testing.AssertEqualInt(n, 10, "s16 len")
+    testing.AssertEqualInt(32767, (Skink_mem_byte(bytes, 2) & 255) | ((Skink_mem_byte(bytes, 3) & 255) << 8), "max s16")
+    testing.AssertEqualInt(32769, (Skink_mem_byte(bytes, 4) & 255) | ((Skink_mem_byte(bytes, 5) & 255) << 8), "min s16 is -32767 (x32767 scale)")
+    d := au_pcm.FromS16(44100, 1, bytes, n)
+    testing.AssertTrue(math.Abs(d.Samples[0]) < 0.0001, "zero")
+    testing.AssertTrue(math.Abs(d.Samples[1] - 32767.0 / 32768.0) < 0.0001, "max")
+    testing.AssertTrue(math.Abs(d.Samples[2] + 1.0) < 0.0001, "min")
+    libc.free(bytes)
+}
+
+// TestWavRoundTrip encodes, decodes, and compares a buffer.
+pub fn TestWavRoundTrip() {
+    src := au_synth.Tone(au_synth.WAVE_SINE, 440.0, 0.05, 8000, 0.5)
+    bytes, n := au_wav.Encode(&src)
+    testing.AssertTrue(n == 44 + au_pcm.Frames(&src) * 2, "wav size")
+    testing.AssertTrue(Skink_mem_byte(bytes, 0) == 82 && Skink_mem_byte(bytes, 1) == 73, "RIFF magic")
+    d, err := au_wav.Decode(bytes, n)
+    testing.AssertTrue(str.Len(err.message) == 0, str.Concat("decode: ", err.message))
+    testing.AssertEqualInt(d.Rate, 8000, "rate")
+    testing.AssertEqualInt(d.Channels, 1, "channels")
+    testing.AssertEqualInt(au_pcm.Frames(&d), au_pcm.Frames(&src), "frames match")
+    // samples should closely track the source within s16 quantization
+    diff := math.Abs(d.Samples[3] - src.Samples[3])
+    testing.AssertTrue(diff < 0.001, "sample delta < s16 quantum")
+    libc.free(bytes)
+}
+
+// TestWavFile exercises fs-level Write/Read round-trip.
+pub fn TestWavFile() {
+    src := au_synth.Tone(au_synth.WAVE_SINE, 220.0, 0.02, 8000, 0.4)
+    path := "/tmp/skink-audio-test.wav"
+    werr := au_wav.Write(path, &src)
+    testing.AssertTrue(str.Len(werr.message) == 0, str.Concat("write: ", werr.message))
+    testing.AssertTrue(fs.Exists(path), "wav exists")
+    d, rerr := au_wav.Read(path)
+    testing.AssertTrue(str.Len(rerr.message) == 0, str.Concat("read: ", rerr.message))
+    testing.AssertEqualInt(d.Rate, 8000, "file rate")
+    testing.AssertTrue(math.Abs(au_pcm.DurationSecs(&d) - 0.02) < 0.001, "duration")
+    fs.Remove(path)
+}
+
+// TestWavDecodeRejects checks error paths on non-WAV input.
+pub fn TestWavDecodeRejects() {
+    var b au_pcm.Buffer
+    _, e1 := au_wav.Decode("short", 5)
+    testing.AssertTrue(str.Len(e1.message) > 0, "short rejected")
+    bad := libc.malloc(64)
+    libc.memset(bad, 0, 64)
+    Skink_mem_write_byte(bad, 0, 82)
+    Skink_mem_write_byte(bad, 1, 73)
+    Skink_mem_write_byte(bad, 2, 70)
+    Skink_mem_write_byte(bad, 3, 70)
+    Skink_mem_write_byte(bad, 8, 88)
+    Skink_mem_write_byte(bad, 9, 88)
+    Skink_mem_write_byte(bad, 10, 88)
+    Skink_mem_write_byte(bad, 11, 88)   // XXXX not WAVE
+    _, e2 := au_wav.Decode(bad, 64)
+    testing.AssertTrue(str.Len(e2.message) > 0, "non-WAVE rejected")
+    libc.free(bad)
+    _ = b
+}
+
+// TestDSPOps verifies gain/normalize/mix/reverse/fades/clip.
+pub fn TestDSPOps() {
+    var s []float
+    s = append(s, 0.1)
+    s = append(s, 0.2)
+    s = append(s, 0.3)
+    s = append(s, 0.4)
+    b := au_pcm.FromF64(44100, 1, s)
+    au_dsp.Gain(&b, 2.0)
+    testing.AssertTrue(math.Abs(b.Samples[3] - 0.8) < 0.0001, "gain x2")
+    au_dsp.Normalize(&b, 1.0)
+    testing.AssertTrue(math.Abs(au_pcm.Peak(&b) - 1.0) < 0.0001, "normalized")
+    au_dsp.Clip(&b)
+    testing.AssertTrue(au_pcm.Peak(&b) <= 1.0, "clipped")
+    au_dsp.Reverse(&b)
+    testing.AssertTrue(math.Abs(b.Samples[0] - b.Samples[3] * 0.5) > 0.0, "reversed order changed")
+    au_dsp.FadeIn(&b, 0.00005)
+    au_dsp.FadeOut(&b, 0.00005)
+}
+
+// TestResample verifies frame count and rough content preservation.
+pub fn TestResample() {
+    src := au_synth.Tone(au_synth.WAVE_SINE, 440.0, 0.1, 8000, 0.5)
+    up := au_dsp.Resample(&src, 16000)
+    testing.AssertEqualInt(au_pcm.Frames(&up), 1600, "upsample frames")
+    testing.AssertEqualInt(up.Rate, 16000, "up rate")
+    down := au_dsp.Resample(&src, 4000)
+    testing.AssertEqualInt(au_pcm.Frames(&down), 400, "downsample frames")
+    // dominant freq should survive downsampling (Nyquist=2k > 440Hz, "eq")
+    mono := au_pcm.Mono(&down)
+    f := au_fft.DominantFreq(mono.Samples, 4000)
+    testing.AssertTrue(math.Abs(f - 440.0) < 50.0, "resampled keeps ~440Hz")
+}
+
+// TestFilters checks low/high-pass attenuate the right bands.
+pub fn TestFilters() {
+    // 100Hz + 5000Hz mix at 16kHz
+    lo := au_synth.Tone(au_synth.WAVE_SINE, 100.0, 0.1, 16000, 0.5)
+    hi := au_synth.Tone(au_synth.WAVE_SINE, 5000.0, 0.1, 16000, 0.5)
+    au_dsp.Mix(&lo, &hi, 1.0)
+    lp := lo
+    au_dsp.Lowpass(&lp, 500.0)
+    f := au_fft.DominantFreq(lp.Samples, 16000)
+    testing.AssertTrue(f < 500.0, "lowpass keeps low band")
+    hp := lo
+    au_dsp.Highpass(&hp, 2000.0)
+    f2 := au_fft.DominantFreq(hp.Samples, 16000)
+    testing.AssertTrue(f2 > 2000.0, "highpass keeps high band")
+}
+
+// TestFFT verifies spectrum of a pure sine peaks at the right bin.
+pub fn TestFFT() {
+    src := au_synth.Tone(au_synth.WAVE_SINE, 440.0, 0.1, 8000, 0.9)
+    f := au_fft.DominantFreq(src.Samples, 8000)
+    testing.AssertTrue(math.Abs(f - 440.0) < 20.0, "peak ~440Hz")
+    mags := au_fft.Magnitude(src.Samples, len(src.Samples))
+    testing.AssertTrue(len(mags) > 0, "mags")
+}
+
+// TestEcho verifies the delayed copy shows up in the output.
+pub fn TestEcho() {
+    var s []float
+    for i := 0; i < 100; i = i + 1 {
+        s = append(s, 0.0)
+    }
+    s[0] = 1.0
+    b := au_pcm.FromF64(1000, 1, s)
+    e := au_dsp.Echo(&b, 0.05, 0.5)   // 50 samples at 1kHz
+    testing.AssertTrue(math.Abs(e.Samples[50] - 0.5) < 0.001, "echo tap")
+}
+
+// TestMonoStereo checks channel conversions.
+pub fn TestMonoStereo() {
+    var s []float
+    s = append(s, 0.5)
+    s = append(s, -0.5)
+    s = append(s, 1.0)
+    s = append(s, -1.0)
+    b := au_pcm.FromF64(44100, 2, s)  // stereo, 2 frames
+    m := au_pcm.Mono(&b)
+    testing.AssertEqualInt(m.Channels, 1, "mono ch")
+    testing.AssertEqualInt(len(m.Samples), 2, "mono len")
+    testing.AssertTrue(math.Abs(m.Samples[0]) < 0.0001, "stereo cancel")
+    st := au_pcm.Stereo(&m)
+    testing.AssertEqualInt(st.Channels, 2, "stereo ch")
+    testing.AssertEqualInt(len(st.Samples), 4, "stereo len")
+}
+
+// TestNoteFreq verifies A4=440 and octave math.
+pub fn TestNoteFreq() {
+    testing.AssertTrue(math.Abs(au_synth.NoteToFreq("A4") - 440.0) < 0.01, "A4")
+    testing.AssertTrue(math.Abs(au_synth.NoteToFreq("A5") - 880.0) < 0.01, "A5")
+    testing.AssertTrue(math.Abs(au_synth.NoteToFreq("C4") - 261.63) < 0.5, "C4")
+    testing.AssertTrue(math.Abs(au_synth.NoteToFreq("C#4") - 277.18) < 0.5, "C#4")
+    testing.AssertTrue(math.Abs(au_synth.NoteToFreq("Bb4") - 466.16) < 0.5, "Bb4")
+}
+
+// TestADSR verifies the envelope ramps attack/sustain/release.
+pub fn TestADSR() {
+    env := au_synth.ADSR{Attack: 0.01, Decay: 0.01, Sustain: 0.5, Release: 0.02}
+    b := au_synth.Tone(au_synth.WAVE_SINE, 440.0, 0.1, 8000, 1.0)
+    au_synth.Apply(env, &b, 0.07)
+    // first sample should be near zero (attack ramp)
+    testing.AssertTrue(math.Abs(b.Samples[0]) < 0.02, "attack starts at 0")
+    // sustained region ~0.5 amplitude
+    mid := int(0.05 * 8000.0)
+    testing.AssertTrue(math.Abs(b.Samples[mid]) < 0.6, "sustain ~0.5x")
+    // tail past note end decays
+    tail := int(0.095 * 8000.0)
+    testing.AssertTrue(math.Abs(b.Samples[tail]) < 0.3, "release decays")
+}
+
+// TestChordAndNote verifies named-note buffers produce the right peak.
+pub fn TestChordAndNote() {
+    n := au_synth.Note("A4", au_synth.WAVE_SINE, 0.05, 8000, 0.8, au_synth.DefaultADSR())
+    testing.AssertTrue(au_pcm.Frames(&n) > 300, "note frames")
+    var names []string
+    names = append(names, "C4")
+    names = append(names, "E4")
+    names = append(names, "G4")
+    c := au_synth.Chord(names, au_synth.WAVE_SINE, 0.05, 8000, 0.9)
+    testing.AssertTrue(au_pcm.Peak(&c) > 0.2, "chord sums")
+}
+
+// TestFindPlayer checks detection returns "" or a known player name
+// (both are valid — the test only asserts the lookup doesn't crash).
+pub fn TestFindPlayer() {
+    p := au_play.FindPlayer()
+    if str.Len(p) > 0 {
+        testing.AssertTrue(p == "aplay" || p == "paplay" || p == "ffplay" || p == "afplay" || p == "play", "known player")
+    }
+}
+
+// TestRootModule verifies the `audio` convenience wrappers work.
+pub fn TestRootModule() {
+    b := audio.NewBuffer(8000, 1, 100)
+    testing.AssertEqualInt(au_pcm.Frames(&b), 100, "root frames")
+    s := audio.Sine(440.0, 0.05, 8000, 0.5)
+    testing.AssertTrue(au_pcm.Peak(&s) > 0.4, "sine level")
+    f := audio.SpectralPeak(s.Samples, 8000)
+    testing.AssertTrue(math.Abs(f - 440.0) < 30.0, "wrapper peak")
+    r := audio.ResampleBuffer(&s, 4000)
+    testing.AssertEqualInt(r.Rate, 4000, "root resample")
+}
+
+// TestGainDb verifies decibel gain: +6.0206dB doubles the amplitude and
+// -6.0206dB halves it.
+pub fn TestGainDb() {
+    var s []float
+    s = append(s, 0.25)
+    s = append(s, -0.25)
+    b := au_pcm.FromF64(44100, 1, s)
+    au_dsp.GainDb(&b, 6.020599913279624)
+    testing.AssertTrue(math.Abs(b.Samples[0] - 0.5) < 0.001, "+6dB ~x2")
+    au_dsp.GainDb(&b, -6.020599913279624)
+    testing.AssertTrue(math.Abs(b.Samples[0] - 0.25) < 0.001, "-6dB restores")
+    au_dsp.GainDb(&b, 0.0)
+    testing.AssertTrue(math.Abs(b.Samples[0] - 0.25) < 0.0001, "0dB no-op")
+}
+
+// TestPow2Ceil checks next-power-of-two rounding at boundaries.
+pub fn TestPow2Ceil() {
+    testing.AssertEqualInt(1, au_fft.Pow2Ceil(0), "0 -> 1")
+    testing.AssertEqualInt(1, au_fft.Pow2Ceil(1), "1 -> 1")
+    testing.AssertEqualInt(8, au_fft.Pow2Ceil(5), "5 -> 8")
+    testing.AssertEqualInt(8, au_fft.Pow2Ceil(8), "8 -> 8")
+    testing.AssertEqualInt(1024, au_fft.Pow2Ceil(1000), "1000 -> 1024")
+    testing.AssertEqualInt(1024, au_fft.Pow2Ceil(1024), "1024 -> 1024")
+}
+
+// TestWindowHann verifies the Hann taper zeroes the ends and keeps the
+// centre, and that degenerate inputs don't panic.
+pub fn TestWindowHann() {
+    var s []float
+    for i := 0; i < 8; i = i + 1 {
+        s = append(s, 1.0)
+    }
+    au_fft.WindowHann(s)
+    testing.AssertTrue(math.Abs(s[0]) < 0.0001, "hann start ~0")
+    testing.AssertTrue(math.Abs(s[7]) < 0.0001, "hann end ~0")
+    testing.AssertTrue(math.Abs(s[3] - 1.0) < 0.2 || math.Abs(s[4] - 1.0) < 0.2, "hann centre ~1")
+    var one []float
+    one = append(one, 3.0)
+    au_fft.WindowHann(one)
+    testing.AssertTrue(math.Abs(one[0] - 3.0) < 0.0001, "len-1 unchanged")
+    var empty []float
+    au_fft.WindowHann(empty)
+    testing.AssertEqualInt(0, len(empty), "empty stays empty")
+}
+
+// TestRootWavRoundTrip exercises the audio.WriteWav/ReadWav wrappers.
+pub fn TestRootWavRoundTrip() {
+    src := audio.Sine(330.0, 0.02, 8000, 0.5)
+    path := "/tmp/skink-audio-root.wav"
+    werr := audio.WriteWav(path, &src)
+    testing.AssertEqualString("", werr, "WriteWav error")
+    d, rerr := audio.ReadWav(path)
+    testing.AssertEqualString("", rerr, "ReadWav error")
+    testing.AssertEqualInt(d.Rate, 8000, "root wav rate")
+    testing.AssertTrue(au_pcm.Frames(&d) == au_pcm.Frames(&src), "root wav frames")
+    _, missing := audio.ReadWav("/tmp/skink-audio-does-not-exist.wav")
+    testing.AssertTrue(str.Len(missing) > 0, "missing file errors")
+    fs.Remove(path)
+}
+
+// TestPlayPaths exercises the subprocess playback entry points. When no
+// player is installed both calls must return the "no player" error; when
+// one is installed (e.g. CI images with aplay) they return success without
+// blocking on real audio hardware — aplay exits quickly on a dummy device.
+pub fn TestPlayPaths() {
+    hasPlayer := str.Len(au_play.FindPlayer()) > 0
+    src := audio.Sine(440.0, 0.005, 8000, 0.3)
+    perr := au_play.Play(&src)
+    werr := au_play.PlayWavFile("/tmp/nonexistent-skink-audio.wav")
+    if hasPlayer {
+        testing.AssertEqualString("", perr.message, "Play succeeds when a player exists")
+        testing.AssertEqualString("", werr.message, "PlayWavFile succeeds when a player exists")
+    } else {
+        testing.AssertTrue(str.Len(perr.message) > 0, "Play errors without a player")
+        testing.AssertTrue(str.Len(werr.message) > 0, "PlayWavFile errors without a player")
+        testing.AssertContains(perr.message, "no player", "error names the failure")
+    }
+    // PlayBuffer is fire-and-forget — reaching here without a crash is the test.
+    audio.PlayBuffer(&src)
+}

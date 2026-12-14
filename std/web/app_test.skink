@@ -1,0 +1,86 @@
+// File:    std/web/app_test.skink
+// Purpose: Unit tests for the fiber-style application object moved in
+//          from skink-zilla (zilla_app) — route groups with group
+//          middleware, and request-time composition of app middleware.
+//          In-process only; no sockets.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module app_test
+
+import "std/web/app"
+import "std/web/ctx"
+import "std/web/types"
+import "std/str"
+import "testing"
+
+// mkreq builds a GET request with headers.
+fn mkreq(path: string, hdrs: map[string]string) -> types.Request {
+    return types.NewRequest("GET", path, "", hdrs, "")
+}
+
+// echoH writes the marker local into the response — the probe handlers
+// share across tests to prove which middleware chain ran.
+fn echoH(c: *ctx.Ctx) {
+    ctx.Text(c, 200, str.Concat("inner:", ctx.Local(c, "marker")))
+}
+
+// TestGroupRouting checks prefix routing + group middleware — ported
+// from zilla's mw_test to guard the move-in.
+pub fn TestGroupRouting() {
+    a := app.New(0)
+    g := app.GroupAt(&a, "/api")
+    app.GroupUse(&g, fn(next: fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+        return fn(c: *ctx.Ctx) {
+            ctx.SetLocal(c, "marker", "groupmw")
+            next(c)
+        }
+    })
+    app.GroupGet(&g, "/ping", echoH)
+
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/api/ping", make(map[string]string)), w)
+    testing.AssertEqualInt(200, w.Status(), "group route status")
+    testing.AssertEqualString("inner:groupmw", w.ResponseBody(), "group mw ran")
+
+    w2 := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/nope", make(map[string]string)), w2)
+    testing.AssertEqualInt(404, w2.Status(), "unmatched 404")
+}
+
+// TestUseWebRequestTime proves app.UseWeb middleware applies even to
+// routes registered BEFORE the middleware — request-time composition is
+// the fiber semantic that distinguishes this layer.
+pub fn TestUseWebRequestTime() {
+    a := app.New(0)
+    app.Get(&a, "/x", echoH)
+    app.UseWeb(&a, fn(next: fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+        return fn(c: *ctx.Ctx) {
+            ctx.SetLocal(c, "marker", "latemw")
+            next(c)
+        }
+    })
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(mkreq("/x", make(map[string]string)), w)
+    testing.AssertEqualString("inner:latemw", w.ResponseBody(), "late mw still applied")
+}
+
+// TestVerbHelpers exercises the per-verb registration helpers.
+pub fn TestVerbHelpers() {
+    a := app.New(0)
+    app.Post(&a, "/p", echoH)
+    app.Put(&a, "/u", echoH)
+    app.Delete(&a, "/d", echoH)
+    methods := []string{"POST", "PUT", "DELETE"}
+    paths := []string{"/p", "/u", "/d"}
+    for i := 0; i < len(methods); i = i + 1 {
+        req := types.NewRequest(methods[i], paths[i], "", make(map[string]string), "")
+        w := types.NewResponseWriter()
+        a.R.ServeHTTP(req, w)
+        testing.AssertEqualInt(200, w.Status(), str.Concat(methods[i], " route matched"))
+    }
+}

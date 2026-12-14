@@ -9,7 +9,7 @@ This document lists the concrete steps required to address the production-blocki
 These issues cause crashes, silent miscompilation, or fundamental language features to fail.
 
 ### 1. Implement slice expressions in the emitter
-**Where:** `std/emitter.skink` lines 4632-4637 (also mirror to `bootstrap-home/std/emitter.skink`)
+**Where:** `std/emitter.skink` lines 4632-4637 (the `bootstrap-home/` mirror referenced here no longer exists — removed 2026-12)
 
 **Problem:** `arr[low:high]`, `arr[:high]`, and `arr[low:]` are parsed but the emitter is a stub that returns the original array unchanged.
 
@@ -47,6 +47,23 @@ These issues cause crashes, silent miscompilation, or fundamental language featu
 3. Update Skink-facing extern declarations so failures can be surfaced as errors where possible.
 4. Add unit tests that simulate OOM via small allocation limits where feasible.
 
+**Status — FIXED 2026-12-13.** The runtime allocation audit now covers every
+`malloc`/`calloc`/`realloc`/`strdup` in `std/runtime/*.c`. Missing checks in
+`rc_rt.c`, `tls_rt.c`, `sys_rt.c`, and `ui_rt.c` were fixed; allocation
+failures return the existing error representation (`NULL`, `-1`, an empty
+sentinel, or a loud runtime panic for APIs with no error channel) rather
+than dereferencing invalid memory. The reference-count registry is the
+important systemic case: initial table allocation failure makes allocation
+return `NULL`, table-growth failure leaves the old table intact, and the
+cycle-detector edge arrays grow without losing the old allocation. Evidence:
+`tests/runtime_alloc_test.c` / `tests/runtime_alloc_test.sh` fault-inject
+allocator failure. On the pre-fix runtime the harness segfaulted; after the
+fix the initial-allocation and growth-failure paths complete 730 live
+allocations successfully. Other runtime files (`conc_rt.c`, `fs_rt.c`,
+`llm_rt.c`, `panic_rt.c`, `regex_rt.c`, `rules_rt.c`, `sync_rt.c`, and
+`tensor_rt.c`) already propagated or safely degraded allocation failure and
+were re-checked during the audit.
+
 ### 4. Fix RC string lifetime for map keys
 **Where:** `std/str.skink` lines 115-123; `std/emitter.skink` map code; `std/runtime/rc_rt.c`
 
@@ -57,6 +74,20 @@ These issues cause crashes, silent miscompilation, or fundamental language featu
 2. **Alternative fix:** Provide a dedicated `map[string]T` runtime path that copies keys into non-RC raw memory managed by the map.
 3. Remove the manual `mallocString`/`concatMalloc` workarounds in `std/logic.skink` once the language handles this correctly.
 4. Add stress tests that use `str.Concat`-produced strings as map keys.
+
+**Status — VERIFIED FIXED 2026-12-13.** The preferred language-level fix is
+already present in `std/emitter.skink`; no re-fix was needed. Evidence:
+`emitMapIndexAssignment` retains heap keys and values on insertion, retains
+moved entries while rehashing, and releases overwritten values on update;
+`emitDeleteCall` releases and nulls deleted heap slots; map backing arrays
+are allocated with element destructors by `emitMapArrayAlloc`, so entries
+are released if the backing array is freed. `std/logic.skink` no longer
+contains the manual `mallocString`/`concatMalloc` workarounds. The missing
+piece was regression coverage, now supplied by
+`std/compiler_collections_test.skink` `TestMapConcatKeyLifetime`, which
+inserts 128 `str.Concat`-produced keys and values, churns allocations to
+encourage reuse of incorrectly freed memory, verifies every entry by
+content, and checks deletion.
 
 ### 5. Replace unsound generic reflection heuristics
 **Where:** `std/runtime/reflect_rt.c` lines 43-122; `std/emitter.skink` `emitReflectTypeOf`; `std/hashmap.skink`
@@ -329,8 +360,14 @@ These issues cause crashes, silent miscompilation, or fundamental language featu
 2. Add an iteration/depth limit to detect worst-case behavior.
 3. Add tests with sorted, reverse-sorted, and adversarial inputs.
 
-### 30. Keep `std/` and `bootstrap-home/std/` in sync
+### 30. Keep `std/` and `bootstrap-home/std/` in sync — OBSOLETE (layout removed)
 **Where:** `Makefile`, `materialize_bootstrap_home.sh`
+
+**RESOLUTION 2026-12:** the `bootstrap-home/` mirror was removed entirely;
+the bootstrap chain builds from a single `std/` tree with a pinned
+stage-0 compiler download, so there is nothing left to keep in sync.
+This item is retained only as historical record — do not follow the
+steps below.
 
 **Problem:** The compiler is bootstrapped from `bootstrap-home/std/`, which can diverge from `std/`.
 

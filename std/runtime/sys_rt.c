@@ -95,9 +95,10 @@ const char *Skink_rt_arch(void) {
 }
 
 // Skink_rt_executable_path — absolute path of the running executable,
-// returned as a fresh heap allocation (caller/RC owns it). Returns an
-// allocated empty string when the platform cannot supply the path, so
-// callers never see NULL.
+// returned as a fresh heap allocation on success. Returns the empty string
+// when the platform cannot supply the path or memory allocation fails; that
+// empty fallback may be static storage, so callers must treat the result as
+// borrowed rather than freeing it directly.
 char *Skink_rt_executable_path(void) {
 #ifdef _WIN32
   // GetModuleFileNameA truncates at the buffer size, so grow until the
@@ -106,12 +107,12 @@ char *Skink_rt_executable_path(void) {
   for (;;) {
     char *buf = (char *)malloc(cap);
     if (!buf) {
-      return strdup("");
+      return (char *)"";
     }
     DWORD n = GetModuleFileNameA(NULL, buf, cap);
     if (n == 0) {
       free(buf);
-      return strdup("");
+      return (char *)"";
     }
     if (n < cap - 1) {
       return buf;
@@ -119,7 +120,7 @@ char *Skink_rt_executable_path(void) {
     free(buf);
     cap *= 2;
     if (cap > 65536) {
-      return strdup("");
+      return (char *)"";
     }
   }
 #elif defined(__APPLE__)
@@ -130,7 +131,7 @@ char *Skink_rt_executable_path(void) {
   for (;;) {
     char *buf = (char *)malloc(cap);
     if (!buf) {
-      return strdup("");
+      return (char *)"";
     }
     if (_NSGetExecutablePath(buf, &cap) == 0) {
       char *resolved = realpath(buf, NULL);
@@ -142,7 +143,7 @@ char *Skink_rt_executable_path(void) {
     }
     free(buf);
     if (cap > 65536) {
-      return strdup("");
+      return (char *)"";
     }
   }
 #else
@@ -154,7 +155,7 @@ char *Skink_rt_executable_path(void) {
   for (;;) {
     char *buf = (char *)malloc(cap);
     if (!buf) {
-      return strdup("");
+      return (char *)"";
     }
     ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
 #if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
@@ -164,7 +165,7 @@ char *Skink_rt_executable_path(void) {
 #endif
     if (n < 0) {
       free(buf);
-      return strdup("");
+      return (char *)"";
     }
     if ((size_t)n < cap - 1) {
       buf[n] = '\0';
@@ -173,7 +174,7 @@ char *Skink_rt_executable_path(void) {
     free(buf);
     cap *= 2;
     if (cap > (1 << 20)) {
-      return strdup("");
+      return (char *)"";
     }
   }
 #endif

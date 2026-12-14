@@ -204,22 +204,33 @@ static inline size_t rc_table_hash(void *key, size_t cap) {
 }
 
 // rc_table_init initializes the table if needed.
-// Must be called with the write lock held.
-static void rc_table_init(void) {
+// Must be called with the write lock held. Returns 0 when the initial
+// allocation fails; callers must propagate that failure rather than probe
+// a null table.
+static int rc_table_init(void) {
   if (rc_table == NULL) {
     rc_table_cap = RC_TABLE_INITIAL_CAP;
     rc_table = (RCEntry *)calloc(rc_table_cap, sizeof(RCEntry));
+    if (rc_table == NULL)
+      return 0;
     rc_table_count = 0;
   }
+  return 1;
 }
 
 // rc_table_grow doubles the table capacity.
-// Must be called with the write lock held.
-static void rc_table_grow(void) {
+// Must be called with the write lock held. Returns 0 when allocation fails,
+// leaving the existing table intact; insertion can still use its remaining
+// capacity, so growth failure is degrading rather than fatal.
+static int rc_table_grow(void) {
   size_t old_cap = rc_table_cap;
   RCEntry *old = rc_table;
-  rc_table_cap = old_cap * 2;
-  rc_table = (RCEntry *)calloc(rc_table_cap, sizeof(RCEntry));
+  size_t new_cap = old_cap * 2;
+  RCEntry *grown = (RCEntry *)calloc(new_cap, sizeof(RCEntry));
+  if (grown == NULL)
+    return 0;
+  rc_table = grown;
+  rc_table_cap = new_cap;
   rc_table_count = 0;
   for (size_t i = 0; i < old_cap; i++) {
     if (old[i].key != NULL) {
@@ -237,6 +248,7 @@ static void rc_table_grow(void) {
     }
   }
   free(old);
+  return 1;
 }
 
 // rc_table_find returns a pointer to the entry for key, or NULL if not found.
@@ -254,19 +266,39 @@ static RCEntry *rc_table_find(void *key) {
 }
 
 // rc_table_insert adds or updates an entry.
-// Must be called with the write lock held.
-static void rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
-  rc_table_init();
+//
+// Failure contract (review 2026-12-14 audit of the ignored returns):
+// insertion fails ONLY when the registry's own backing realloc fails —
+// catastrophic process-wide OOM. Callers that ignore the result accept a
+// bounded consequence: the allocation stays live and correct (the memory
+// itself is fine), but its destructor never runs at sweep time — a leak,
+// never corruption, never a double-free. Crashing instead would convert
+// recoverable OOM-adjacent operation (e.g. the caller freeing the block
+// itself and continuing) into an unconditional process death, and the
+// error cannot be usefully propagated through the emitter-generated call
+// sites, which have no error channel. This is therefore deliberate: the
+// registry is best-effort bookkeeping, and the RC prefix header — not
+// the table — is the authoritative lifetime record.
+// Must be called with the write lock held. Returns 0 when the registry
+// itself cannot be allocated or is completely full after a failed growth.
+static int rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
+  if (!rc_table_init())
+    return 0;
   if ((double)rc_table_count / (double)rc_table_cap > RC_TABLE_MAX_LOAD) {
-    rc_table_grow();
+    // If growth fails under memory pressure the current table is still
+    // usable: the load threshold leaves spare slots, so continue rather
+    // than failing an allocation that can be represented safely.
+    (void)rc_table_grow();
   }
+  if (rc_table_count >= rc_table_cap)
+    return 0;
   size_t idx = rc_table_hash(key, rc_table_cap);
   while (rc_table[idx].key != NULL) {
     if (rc_table[idx].key == key) {
       rc_table[idx].dtor = dtor;
       rc_table[idx].size = size;
       rc_table[idx].kind = kind;
-      return;
+      return 1;
     }
     idx = (idx + 1) % rc_table_cap;
   }
@@ -275,6 +307,7 @@ static void rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
   rc_table[idx].size = size;
   rc_table[idx].kind = kind;
   rc_table_count++;
+  return 1;
 }
 
 // rc_table_remove deletes an entry.  Safe to call if key is not present.
@@ -443,7 +476,7 @@ void Skink_res_track(void *ptr, SkinkDtor dtor) {
   if (!ptr)
     return;
   pthread_rwlock_wrlock(&rc_lock);
-  rc_table_insert(ptr, dtor, 0, 2);
+  (void)rc_table_insert(ptr, dtor, 0, 2);
   if (!rc_sweep_installed) {
     rc_sweep_installed = 1;
     // atexit() performs no rc_lock access; safe inside the critical section.
@@ -522,7 +555,11 @@ void *Skink_rc_alloc(int64_t payload_size) {
   h->size = payload_size;
   void *payload = (char *)raw + RC_PREFIX_SIZE;
   pthread_rwlock_wrlock(&rc_lock);
-  rc_table_insert(payload, NULL, payload_size, 0);
+  if (!rc_table_insert(payload, NULL, payload_size, 0)) {
+    pthread_rwlock_unlock(&rc_lock);
+    free(raw);
+    return NULL;
+  }
   pthread_rwlock_unlock(&rc_lock);
   rc_record_alloc(payload_size);
   return payload;
@@ -545,7 +582,11 @@ void *Skink_rc_alloc_typed(int64_t payload_size, void *dtor_ptr) {
   h->size = payload_size;
   void *payload = (char *)raw + RC_PREFIX_SIZE;
   pthread_rwlock_wrlock(&rc_lock);
-  rc_table_insert(payload, (SkinkDtor)dtor_ptr, payload_size, 0);
+  if (!rc_table_insert(payload, (SkinkDtor)dtor_ptr, payload_size, 0)) {
+    pthread_rwlock_unlock(&rc_lock);
+    free(raw);
+    return NULL;
+  }
   pthread_rwlock_unlock(&rc_lock);
   rc_record_alloc(payload_size);
   return payload;
@@ -742,7 +783,7 @@ void *Skink_slice_ensure(void *ptr, int64_t needBytes) {
     // Growth failed; the old block is untouched. Re-register it so it stays
     // tracked and freeable, then report failure to the caller.
     pthread_rwlock_wrlock(&rc_lock);
-    rc_table_insert(ptr, dtor, oldBytes, 0);
+    (void)rc_table_insert(ptr, dtor, oldBytes, 0);
     pthread_rwlock_unlock(&rc_lock);
     rc_pending_pop(oldraw);
     return NULL;
@@ -758,7 +799,7 @@ void *Skink_slice_ensure(void *ptr, int64_t needBytes) {
   h->magic = RC_MAGIC;
 
   pthread_rwlock_wrlock(&rc_lock);
-  rc_table_insert(newpayload, dtor, newBytes, 0);
+  (void)rc_table_insert(newpayload, dtor, newBytes, 0);
   pthread_rwlock_unlock(&rc_lock);
 
   // realloc() freed the old block; drop its pending node.
@@ -780,7 +821,11 @@ void *Skink_raw_alloc(int64_t size) {
   if (!ptr)
     return NULL;
   pthread_rwlock_wrlock(&rc_lock);
-  rc_table_insert(ptr, NULL, size, 1);
+  if (!rc_table_insert(ptr, NULL, size, 1)) {
+    pthread_rwlock_unlock(&rc_lock);
+    free(ptr);
+    return NULL;
+  }
   pthread_rwlock_unlock(&rc_lock);
   return ptr;
 }
@@ -794,7 +839,11 @@ void *Skink_raw_calloc(int64_t count, int64_t size) {
   if (!ptr)
     return NULL;
   pthread_rwlock_wrlock(&rc_lock);
-  rc_table_insert(ptr, NULL, (int64_t)total, 1);
+  if (!rc_table_insert(ptr, NULL, (int64_t)total, 1)) {
+    pthread_rwlock_unlock(&rc_lock);
+    free(ptr);
+    return NULL;
+  }
   pthread_rwlock_unlock(&rc_lock);
   return ptr;
 }
@@ -903,7 +952,7 @@ void *Skink_mem_realloc(void *ptr, int64_t size) {
   pthread_rwlock_wrlock(&rc_lock);
   rc_pending_push(ptr);
   rc_table_remove(ptr);
-  rc_table_insert(replacement, NULL, size, 1);
+  (void)rc_table_insert(replacement, NULL, size, 1);
   pthread_rwlock_unlock(&rc_lock);
   rc_retire(ptr, oldSize);
   rc_pending_pop(ptr);
@@ -1025,7 +1074,10 @@ void *Skink_slice_view(void *src, void *view_ptr, int64_t len) {
   RCEntry *se = rc_table_find(src);
   if (se != NULL && se->kind == 3)
     base = se->view_base;
-  rc_table_insert(view_ptr, NULL, len, 3);
+  if (!rc_table_insert(view_ptr, NULL, len, 3)) {
+    pthread_rwlock_unlock(&rc_lock);
+    return NULL;
+  }
   RCEntry *ne = rc_table_find(view_ptr);
   if (ne != NULL) {
     ne->view_base = base;
@@ -1551,6 +1603,30 @@ static void rc_graph_free(RCGraph *g) {
   memset(g, 0, sizeof(*g));
 }
 
+// rc_graph_reserve_edge grows the parallel edge arrays without losing the
+// old allocation when either realloc fails.  The capacity is only updated
+// after both arrays are known to be large enough; if exactly one realloc
+// succeeds, keeping the old capacity is still safe because the other array
+// is larger than needed rather than smaller.
+static int rc_graph_reserve_edge(int **edge_to, int **edge_next, int *edge_cap,
+                                 int needed) {
+  if (needed < *edge_cap)
+    return 1;
+  int new_cap = *edge_cap * 2;
+  while (new_cap <= needed)
+    new_cap *= 2;
+  int *new_to = (int *)realloc(*edge_to, (size_t)new_cap * sizeof(int));
+  int *new_next = (int *)realloc(*edge_next, (size_t)new_cap * sizeof(int));
+  if (new_to)
+    *edge_to = new_to;
+  if (new_next)
+    *edge_next = new_next;
+  if (!new_to || !new_next)
+    return 0;
+  *edge_cap = new_cap;
+  return 1;
+}
+
 // rc_graph_build snapshots the live object graph.  Returns 1 on success
 // (g->n may still be 0, meaning no vertices exist), 0 on allocation
 // failure.  On success the caller must rc_graph_free.  Takes the rc_lock
@@ -1659,7 +1735,8 @@ static int rc_graph_build(RCGraph *g) {
   }
   memset(edge_head, -1, (size_t)n * sizeof(int));
 
-  for (int u = 0; u < n; u++) {
+  int edge_oom = 0;
+  for (int u = 0; u < n && !edge_oom; u++) {
     void *k = keys[u];
     int64_t sz = sizes[u];
     SkinkDtor dtor = dtors[u];
@@ -1676,12 +1753,9 @@ static int rc_graph_build(RCGraph *g) {
       int v = rc_find_vertex_idx(keys, bucket_head, bucket_next, hash_mask,
                                  sh->base);
       if (v >= 0) {
-        if (edge_cnt >= edge_cap) {
-          edge_cap *= 2;
-          edge_to = (int *)realloc(edge_to, (size_t)edge_cap * sizeof(int));
-          edge_next = (int *)realloc(edge_next, (size_t)edge_cap * sizeof(int));
-          if (!edge_to || !edge_next)
-            break;
+        if (!rc_graph_reserve_edge(&edge_to, &edge_next, &edge_cap, edge_cnt)) {
+          edge_oom = 1;
+          break;
         }
         edge_to[edge_cnt] = v;
         edge_next[edge_cnt] = edge_head[u];
@@ -1703,12 +1777,9 @@ static int rc_graph_build(RCGraph *g) {
       int v = rc_find_vertex_idx(keys, bucket_head, bucket_next, hash_mask,
                                  slots[w]);
       if (v >= 0) {
-        if (edge_cnt >= edge_cap) {
-          edge_cap *= 2;
-          edge_to = (int *)realloc(edge_to, (size_t)edge_cap * sizeof(int));
-          edge_next = (int *)realloc(edge_next, (size_t)edge_cap * sizeof(int));
-          if (!edge_to || !edge_next)
-            break;
+        if (!rc_graph_reserve_edge(&edge_to, &edge_next, &edge_cap, edge_cnt)) {
+          edge_oom = 1;
+          break;
         }
         edge_to[edge_cnt] = v;
         edge_next[edge_cnt] = edge_head[u];
@@ -1722,6 +1793,20 @@ static int rc_graph_build(RCGraph *g) {
   pthread_rwlock_unlock(&rc_lock);
   free(bucket_head);
   free(bucket_next);
+
+  if (edge_oom) {
+    free(keys);
+    free(sizes);
+    free(dtors);
+    free(rcs);
+    free(xroots);
+    free(edge_head);
+    free(edge_to);
+    free(edge_next);
+    free(in_deg);
+    free(self_loop);
+    return 0;
+  }
 
   g->n = n;
   g->keys = keys;

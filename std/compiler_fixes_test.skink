@@ -36,6 +36,7 @@ import "std/parser"
 import "std/lexer"
 import "std/aliasfix_hub"
 import "std/aliasfix_two"
+import "std/genfix_emot"
 import "std/enumfix_helper"
 
 // ==========================================================================
@@ -2193,4 +2194,21 @@ pub fn TestParserFunctionHasBodyMetadata() {
         testing.AssertTrue(decls[1].decl.fnHasBody, "empty block still counts as a function body")
         testing.AssertFalse(decls[2].decl.fnHasBody, "missing braces mean no function body")
     }
+}
+// === Regression: method calls on package-level generic containers inside
+// non-main modules dropped the receiver (skink-vox emoticon crash). The
+// emitter's bare-name-only global check misclassified a same-module global
+// (registered under "module.name") as a module qualifier, so the emitted
+// call omitted the receiver and the arguments shifted into its slot;
+// reflect_hash then scanned the integer value 1 as a cstring. ===
+
+// TestGlobalGenericMethodReceiver exercises lazy-populated package-level
+// HashMap<string,int> access through the helper module's own functions.
+// On the broken emitter the population call scrambled its arguments and
+// the process segfaulted or panicked before any assertion ran.
+pub fn TestGlobalGenericMethodReceiver() {
+    testing.AssertTrue(genfix_emot.Is(":-)"), "populated key found")
+    testing.AssertTrue(genfix_emot.Is("8-D"), "second key found")
+    testing.AssertTrue(!genfix_emot.Is("missing"), "absent key not found")
+    testing.AssertEqualInt(3, genfix_emot.Count(), "exactly the inserted keys")
 }

@@ -1,0 +1,113 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// tests/win_signal_test.skink — Windows console-control signal handling
+// regression test (NewTODO item 2). Cross-compiled for Windows by
+// tests/run_win_signal_test.sh and executed under Wine or on a real
+// Windows machine — it does not compile meaningfully on POSIX (the
+// kernel32 Sleep extern only resolves on Windows).
+//
+// Verifies:
+//   1. Registering a handler for SIGINT (2) succeeds and the handler is
+//      invoked when a CTRL_C_EVENT arrives. The runner injects the
+//      event by sending a unix SIGINT to the Wine process, exactly the
+//      path a terminal Ctrl-C takes through the Wine console layer.
+//   2. Registering handlers for SIGBREAK (21) and SIGTERM (15) succeeds.
+//      Their delivery cannot be injected programmatically under Wine
+//      (SIGQUIT is not translated; close/logoff/shutdown events have no
+//      programmatic trigger at all) — registration correctness plus the
+//      shared dispatch trampoline is what is testable here.
+//   3. Registering for an unmapped signal number fails.
+//   4. Registering an out-of-range/negative signal number fails.
+module main
+
+import "std/os"
+import "std/io"
+
+// Sleep is the kernel32 millisecond sleep; the handler dispatched by the
+// console control mechanism runs on a separate system thread, so the
+// main thread must yield wall-clock time while waiting for it.
+extern fn Sleep(ms: int)
+
+var sigintFired = 0
+
+// sigintHandler only sets a flag — per the documented contract, handlers
+// run on a system-created thread inside the console control dispatcher
+// and must not allocate.
+fn sigintHandler() {
+    sigintFired = 1
+}
+
+// sigbreakHandler is registered for SIGBREAK. Delivery of Ctrl-Break is
+// not injectable under Wine, so this handler is never expected to run in
+// the automated harness — registration is what the test asserts.
+fn sigbreakHandler() {
+}
+
+// sigtermHandler is registered for SIGTERM. CTRL_CLOSE/LOGOFF/SHUTDOWN
+// cannot be synthesized programmatically even on real Windows, so the
+// same registration-only assertion applies.
+fn sigtermHandler() {
+}
+
+fn main() {
+    failures := 0
+
+    // Synchronous validation: unmapped and out-of-range signal numbers
+    // must be rejected with false.
+    if os.OnSignal(10, sigintHandler) {
+        io.PrintLine("FAIL: OnSignal(10) should fail on Windows (no console-control counterpart)")
+        failures = failures + 1
+    } else {
+        io.PrintLine("PASS: OnSignal(10) rejected")
+    }
+    if os.OnSignal(-1, sigintHandler) {
+        io.PrintLine("FAIL: OnSignal(-1) should fail")
+        failures = failures + 1
+    } else {
+        io.PrintLine("PASS: OnSignal(-1) rejected")
+    }
+    if os.OnSignal(64, sigintHandler) {
+        io.PrintLine("FAIL: OnSignal(64) should fail")
+        failures = failures + 1
+    } else {
+        io.PrintLine("PASS: OnSignal(64) rejected")
+    }
+
+    // Registration of all three mapped signals must succeed.
+    if !os.OnSignal(2, sigintHandler) {
+        io.PrintLine("FAIL: OnSignal(2) registration returned false")
+        failures = failures + 1
+    } else {
+        io.PrintLine("PASS: OnSignal(2) registered")
+    }
+    if !os.OnSignal(21, sigbreakHandler) {
+        io.PrintLine("FAIL: OnSignal(21) registration returned false")
+        failures = failures + 1
+    } else {
+        io.PrintLine("PASS: OnSignal(21) registered")
+    }
+    if !os.OnSignal(15, sigtermHandler) {
+        io.PrintLine("FAIL: OnSignal(15) registration returned false")
+        failures = failures + 1
+    } else {
+        io.PrintLine("PASS: OnSignal(15) registered")
+    }
+
+    if failures != 0 {
+        io.PrintLine("WIN_SIGNAL_TEST_FAIL")
+        return
+    }
+
+    // READY tells the runner to inject SIGINT.
+    io.PrintLine("READY")
+    for i := 0; i < 600; i = i + 1 {
+        Sleep(100)
+        if sigintFired == 1 {
+            io.PrintLine("PASS: SIGINT handler fired on CTRL_C_EVENT")
+            io.PrintLine("WIN_SIGNAL_TEST_PASS")
+            return
+        }
+    }
+    io.PrintLine("FAIL: SIGINT handler did not run")
+    io.PrintLine("WIN_SIGNAL_TEST_FAIL")
+}

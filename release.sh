@@ -705,6 +705,10 @@ cp -r "${SKINK_HOME_DIR}" "${STAGING_DIR}/std"
 # Remove test files, test fixtures, and stray sync-tool temp files from
 # the distributed stdlib
 find "${STAGING_DIR}/std" -name '*_test*.skink' -delete
+# Test data directories are fixtures for the removed test files — shipping
+# them would bloat every release archive (std/vox/testdata alone is ~1 MB
+# of audio/model fixtures, review 2026-12-14 follow-up 13).
+find "${STAGING_DIR}/std" -type d -name testdata -prune -exec rm -rf {} +
 find "${STAGING_DIR}/std" -name '__skink_test_*' -delete
 find "${STAGING_DIR}/std" -name '*.insyncdl' -delete
 rm -rf "${STAGING_DIR}/std/fixture_libmain" "${STAGING_DIR}/std/diamond" \

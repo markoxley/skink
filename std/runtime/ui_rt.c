@@ -116,6 +116,7 @@ long long Skink_ui_window_create(const char *title, int w, int h, int flags) {
     if (flags & 4) sdlFlags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
     uw = (UiWin *)calloc(1, sizeof(UiWin));
+    if (!uw) return 0;
     uw->win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, w, h, sdlFlags);
     if (!uw->win) { free(uw); return 0; }
@@ -195,7 +196,7 @@ long long Skink_ui_window_h(long long h) { int a, b; SDL_GetWindowSize(winOf(h)-
 /* Clipboard helpers for the binding/edit layer. */
 // Skink_ui_clipboard_set copies s onto the system clipboard.
 void      Skink_ui_clipboard_set(const char *s) { SDL_SetClipboardText(s ? s : ""); }
-char     *Skink_ui_clipboard_get(void) { char *t = SDL_GetClipboardText(); char *r = strdup(t ? t : ""); SDL_free(t); return r; }
+char     *Skink_ui_clipboard_get(void) { char *t = SDL_GetClipboardText(); char *r = strdup(t ? t : ""); SDL_free(t); return r ? r : (char *)""; }
 long long Skink_ui_clipboard_has(void) { return SDL_HasClipboardText() ? 1 : 0; }
 
 /* ------------------------------------------------------------------ */

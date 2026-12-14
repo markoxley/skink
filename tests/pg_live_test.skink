@@ -1,0 +1,127 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    tests/pg_live_test.skink
+// Purpose: Live end-to-end PostgreSQL integration check for std/pg. The
+//          companion shell harness supplies SKINK_PG_LIVE_DSN for a real
+//          TLS-enabled PostgreSQL server; this program then exercises SCRAM
+//          authentication over TLS, parameter binding, binary result
+//          decoding, prepared-statement reuse, true extended-protocol
+//          pipelining, COPY in/out, and a two-connection LISTEN/NOTIFY
+//          round trip.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module main
+
+import "std/io"
+import "std/libc"
+import "std/pg"
+import "std/os"
+import "std/str"
+import "std/strconv"
+
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+
+fn check(ok: bool, msg: string) {
+    if !ok {
+        panic(msg)
+    }
+}
+
+fn main() {
+    dsn := os.Getenv("SKINK_PG_LIVE_DSN")
+    if str.Len(dsn) == 0 {
+        panic("SKINK_PG_LIVE_DSN is not set")
+    }
+    c, err := pg.Connect(dsn)
+    check(err.message == "", str.Concat("connect tls: ", err.message))
+    _, e0 := c.Exec("DROP TABLE IF EXISTS pg_live_items")
+    check(e0.message == "", str.Concat("drop: ", e0.message))
+    _, e1 := c.Exec("CREATE TABLE pg_live_items (id int4, name text)")
+    check(e1.message == "", str.Concat("create: ", e1.message))
+
+    var ip []string
+    ip = append(ip, "7")
+    ip = append(ip, "alice")
+    _, e2 := c.QueryParams("INSERT INTO pg_live_items VALUES ($1::int4, $2::text)", ip)
+    check(e2.message == "", str.Concat("insert params: ", e2.message))
+    qr, e3 := c.QueryParams("SELECT name FROM pg_live_items WHERE id = $1", []string{"7"})
+    check(e3.message == "", str.Concat("select params: ", e3.message))
+    check(qr.RowCount() == 1 && str.Equal(qr.Value(0, 0), "alice"), "parameter round trip")
+
+    // Execute one identical prepared statement twice; the second execution
+    // follows the cached Bind-only path inside the driver.
+    _, e4 := c.QueryParams("SELECT 1", []string{})
+    check(e4.message == "", "first cache query")
+    _, e5 := c.QueryParams("SELECT 1", []string{})
+    check(e5.message == "", "second cache query")
+
+    br, berr := c.QueryParamsBinary("SELECT true::bool, 4660::int2, -123456::int4, 1234567890123::int8, 1.5::float4, -2.25::float8, decode('000102ff','hex'), '2024-02-29'::date, '12:34:56.25'::time, '2024-02-29 12:34:56.25'::timestamp", []string{})
+    check(berr.message == "", str.Concat("binary query: ", berr.message))
+    check(br.RowCount() == 1, "binary row count")
+    check(br.ValueBool(0, 0), "binary bool")
+    check(br.ValueInt(0, 1) == 4660, "binary int2")
+    check(br.ValueInt(0, 2) == -123456, "binary int4")
+    check(br.ValueInt64(0, 3) == int64(1234567890123), "binary int8")
+    check(br.ValueFloat(0, 4) == 1.5, "binary float4")
+    check(br.ValueFloat(0, 5) == -2.25, "binary float8")
+    raw, rn := br.ValueBytes(0, 6)
+    check(rn == 4 && Skink_mem_byte(raw, int64(0)) == 0 && Skink_mem_byte(raw, int64(3)) == 255, "binary bytea")
+    check(str.Equal(br.Value(0, 7), "2024-02-29"), "binary date")
+    check(str.Equal(br.Value(0, 8), "12:34:56.25"), "binary time")
+    check(str.Equal(br.Value(0, 9), "2024-02-29 12:34:56.25"), "binary timestamp")
+
+    var sqls []string
+    sqls = append(sqls, "SELECT $1::text")
+    sqls = append(sqls, "SELECT $1::text")
+    var params [][]string
+    var p0 []string
+    p0 = append(p0, "alpha")
+    var p1 []string
+    p1 = append(p1, "beta")
+    params = append(params, p0)
+    params = append(params, p1)
+    var nulls [][]bool
+    var n0 []bool
+    n0 = append(n0, false)
+    var n1 []bool
+    n1 = append(n1, false)
+    nulls = append(nulls, n0)
+    nulls = append(nulls, n1)
+    prs, perr := c.PipelineParams(sqls, params, nulls)
+    check(perr.message == "", str.Concat("pipeline: ", perr.message))
+    check(len(prs) == 2, "pipeline result count")
+    check(str.Equal(prs[0].Value(0, 0), "alpha") && str.Equal(prs[1].Value(0, 0), "beta"), "pipeline values")
+
+    _, cderr := c.Exec("DELETE FROM pg_live_items")
+    check(cderr.message == "", "delete before copy")
+    copyData := "1\tone\n2\ttwo\n"
+    ncopy, cerr := c.CopyIn("COPY pg_live_items FROM STDIN", copyData, str.Len(copyData))
+    check(cerr.message == "", str.Concat("copy in: ", cerr.message))
+    check(int(ncopy) == 2, "copy in count")
+    out, outLen, oerr := c.CopyOut("COPY pg_live_items TO STDOUT")
+    check(oerr.message == "", str.Concat("copy out: ", oerr.message))
+    check(outLen == str.Len(copyData) && str.Equal(out, copyData), "copy out payload")
+    libc.free(out)
+
+    lc, lerr := pg.Connect(dsn)
+    check(lerr.message == "", str.Concat("listener connect: ", lerr.message))
+    lerr2 := lc.Listen("pglive")
+    check(lerr2.message == "", str.Concat("listen: ", lerr2.message))
+    nerr := c.Notify("pglive", "hello")
+    check(nerr.message == "", str.Concat("notify: ", nerr.message))
+    note, werr := lc.WaitNotification()
+    check(werr.message == "", str.Concat("wait notification: ", werr.message))
+    check(str.Equal(note.Channel(), "pglive") && str.Equal(note.Payload(), "hello"), "notification round trip")
+    lc.Close()
+    c.Close()
+    io.PrintLine("LIVE PG PASS")
+}

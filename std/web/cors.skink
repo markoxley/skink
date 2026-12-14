@@ -1,0 +1,138 @@
+// File:    std/web/cors.skink
+// Purpose: CORS (Cross-Origin Resource Sharing) middleware for std/web
+//          — moved in from skink-zilla (zilla_cors) per item 11.
+//          Configured with allowed origins, methods, headers,
+//          credentials flag, and preflight max-age. OPTIONS
+//          preflight requests are answered directly; normal requests
+//          get Access-Control-* headers injected on the response.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module cors
+
+import "std/str"
+import "std/web/types"
+
+// Raw byte accessors for binary buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+
+// Config describes an allowed CORS policy.
+pub struct Config {
+    Origins:     string // comma/space-separated origins or "*"
+    Methods:     string // e.g. "GET,POST,PUT,DELETE,OPTIONS"
+    Headers:     string // e.g. "Content-Type,Authorization"
+    Credentials: bool
+    MaxAge:      int    // seconds; 0 → omit
+}
+
+// DefaultConfig is the permissive development policy.
+pub fn DefaultConfig() -> Config {
+    return Config{
+        Origins: "*", Methods: "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+        Headers: "Origin,Content-Type,Accept,Authorization",
+        Credentials: false, MaxAge: 86400,
+    }
+}
+
+// originAllowed reports whether the request origin matches the policy.
+// With Credentials, "*" is not a valid literal — echo the origin.
+fn originAllowed(cfg: Config, origin: string) -> (string, bool) {
+    if str.Len(origin) == 0 {
+        return "", false
+    }
+    if str.Equal(str.Trim(cfg.Origins), "*") {
+        if cfg.Credentials {
+            return origin, true   // spec: echo, not "*", with credentials
+        }
+        return "*", true
+    }
+    // exact match against comma/space list
+    norm := str.Replace(cfg.Origins, ",", " ")
+    parts := str.Split(norm, " ")
+    for i := 0; i < len(parts); i = i + 1 {
+        if str.Equal(str.Trim(parts[i]), origin) {
+            return origin, true
+        }
+    }
+    return "", false
+}
+
+// Middleware returns a std/web types.Middleware for a CORS config.
+pub fn Middleware(cfg: Config) -> types.Middleware {
+    return fn(next: types.Handler) -> types.Handler {
+        return fn(req: types.Request, res: *types.ResponseWriter) {
+            origin := req.Header("Origin")
+            allow, ok := originAllowed(cfg, origin)
+            if ok {
+                res.Header("Access-Control-Allow-Origin", allow)
+                if !str.Equal(allow, "*") {
+                    res.Header("Vary", "Origin")
+                }
+                if cfg.Credentials {
+                    res.Header("Access-Control-Allow-Credentials", "true")
+                }
+            }
+            // preflight
+            if str.Equal(req.Method(), "OPTIONS") &&
+                str.Len(req.Header("Access-Control-Request-Method")) > 0 {
+                if ok {
+                    res.Header("Access-Control-Allow-Methods", cfg.Methods)
+                    res.Header("Access-Control-Allow-Headers", cfg.Headers)
+                    if cfg.MaxAge > 0 {
+                        res.Header("Access-Control-Max-Age", itoa(cfg.MaxAge))
+                    }
+                }
+                res.WriteHeader(204)
+                return
+            }
+            next(req, res)
+        }
+    }
+}
+
+// PreflightHandler returns a types.Handler answering OPTIONS preflights
+// for the config. Register it explicitly for OPTIONS on the router
+// (e.g. a wildcard route) — std/web middleware only runs for matched
+// routes, so unmatched preflights otherwise 404 before CORS logic.
+pub fn PreflightHandler(cfg: Config) -> types.Handler {
+    return fn(req: types.Request, res: *types.ResponseWriter) {
+        origin := req.Header("Origin")
+        allow, ok := originAllowed(cfg, origin)
+        if ok {
+            res.Header("Access-Control-Allow-Origin", allow)
+            if !str.Equal(allow, "*") {
+                res.Header("Vary", "Origin")
+            }
+            if cfg.Credentials {
+                res.Header("Access-Control-Allow-Credentials", "true")
+            }
+            res.Header("Access-Control-Allow-Methods", cfg.Methods)
+            res.Header("Access-Control-Allow-Headers", cfg.Headers)
+            if cfg.MaxAge > 0 {
+                res.Header("Access-Control-Max-Age", itoa(cfg.MaxAge))
+            }
+        }
+        res.WriteHeader(204)
+    }
+}
+
+// itoa local copy (avoids strconv dependency).
+fn itoa(n: int) -> string {
+    if n == 0 {
+        return "0"
+    }
+    s := ""
+    m := n
+    for m > 0 {
+        s = str.Concat(str.Substr("0123456789", m % 10, 1), s)
+        m = m / 10
+    }
+    return s
+}

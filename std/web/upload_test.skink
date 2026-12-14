@@ -1,0 +1,54 @@
+// File:    std/web/upload_test.skink
+// Purpose: Tests for multipart parsing moved in from skink-zilla
+//          (item 11) — field/file extraction, bad-content rejection,
+//          and the trailing-parameter boundary regression.
+module upload_test
+
+import "std/web/types"
+import "std/web/upload"
+import "std/testing"
+import "std/str"
+
+// TestUpload covers plain-field and file-part extraction.
+pub fn TestUpload() {
+    bnd := "X-BOUNDARY-1"
+    body := str.Concat("--X-BOUNDARY-1\r\n",
+        str.Concat("Content-Disposition: form-data; name=\"title\"\r\n\r\n",
+        str.Concat("Hello World\r\n",
+        str.Concat("--X-BOUNDARY-1\r\n",
+        str.Concat("Content-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\n",
+        str.Concat("Content-Type: text/plain\r\n\r\n",
+        str.Concat("file-contents-here\r\n",
+        str.Concat("--X-BOUNDARY-1--\r\n", ""))))))))
+    hdrs := make(map[string]string)
+    hdrs["content-type"] = str.Concat("multipart/form-data; boundary=", bnd)
+    req := types.NewRequest("POST", "/upload", "", hdrs, body)
+
+    testing.AssertEqualString("Hello World", upload.FormValue(req, "title"), "text field")
+    part, ok := upload.FormFile(req, "doc")
+    testing.AssertTrue(ok, "file found")
+    testing.AssertEqualString("a.txt", part.Filename, "filename")
+    testing.AssertEqualString("file-contents-here", part.Data, "file bytes")
+    testing.AssertEqualInt(18, part.DataLen, "file len")
+}
+
+// TestUploadBad verifies bad content types are rejected.
+pub fn TestUploadBad() {
+    req := types.NewRequest("POST", "/u", "", make(map[string]string), "x")
+    _, err := upload.MultipartForm(req)
+    testing.AssertTrue(str.Len(err.message) > 0, "no boundary rejected")
+    testing.AssertEqualString("", upload.FormValue(req, "x"), "formvalue empty")
+}
+
+// TestUploadBoundaryParams — regression: the boundary token must stop
+// at the next ';' — a Content-Type with trailing params previously
+// dragged them into the marker so no part ever matched.
+pub fn TestUploadBoundaryParams() {
+    body := str.Concat("--BB\r\n",
+        str.Concat("Content-Disposition: form-data; name=\"t\"\r\n\r\n",
+        str.Concat("v\r\n--BB--\r\n", "")))
+    hdrs := make(map[string]string)
+    hdrs["content-type"] = "multipart/form-data; boundary=BB; charset=utf-8"
+    req := types.NewRequest("POST", "/u", "", hdrs, body)
+    testing.AssertEqualString("v", upload.FormValue(req, "t"), "trailing-param boundary")
+}

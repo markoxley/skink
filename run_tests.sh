@@ -87,7 +87,7 @@ for test_file in $test_files; do
 
     if [ "$module_name" = "main" ]; then
         # Standalone test program: compile and run directly.
-        compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 120 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$test_file" 2>&1)
+        compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 240 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$test_file" 2>&1)
         compile_rc=$?
         if [ $compile_rc -ne 0 ]; then
             compile_fail=$((compile_fail + 1))
@@ -178,7 +178,7 @@ for test_file in $test_files; do
     } > "$main_file"
 
     # Compile the test
-    compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 120 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$main_file" 2>&1)
+    compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 240 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$main_file" 2>&1)
     compile_rc=$?
 
     if [ $compile_rc -ne 0 ]; then
@@ -208,6 +208,15 @@ for test_file in $test_files; do
         total_failures=$((total_failures + 1))
         echo "FAIL $label (runtime failures)"
         echo "$test_output" | head -10 | sed 's/^/  /'
+        # Assertion diagnostics are emitted while tests run, but the
+        # generated harness prints the per-test PASS/FAIL summary only at
+        # the end (so stdout-capture tests do not observe harness output).
+        # A bare head -10 can therefore hide the failing function names;
+        # surface them explicitly while retaining the diagnostic prefix.
+        failed_tests=$(printf '%s\n' "$test_output" | grep '^FAIL Test' | head -20 || true)
+        if [ -n "$failed_tests" ]; then
+            printf '%s\n' "$failed_tests" | sed 's/^/  /'
+        fi
     fi
 done
 

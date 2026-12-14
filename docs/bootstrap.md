@@ -187,6 +187,44 @@ A source build needs at least:
 with the detected package manager. SDL2 is additional software needed for the
 GUI runtime and headless `std/ui` tests.
 
+### Optional in-process llama.cpp backend
+
+`std/llm` always includes its pure-Skink OpenAI-compatible HTTP backend. It
+can additionally run GGUF models in-process through llama.cpp, but llama.cpp
+is deliberately **not** a required Skink build dependency and is not linked
+into the compiler or user programs. `std/runtime/llm_rt.c` resolves the
+shared library dynamically when `llm.LoadModel` is first called; if it is
+absent, the call returns a normal error and the rest of the program remains
+usable.
+
+To build the pinned, supported library locally:
+
+```bash
+bash build_llama_cpp.sh
+export SKINK_LLAMA_CPP_LIB="$PWD/vendor/llama.cpp/build-skink/bin/libllama.so"
+```
+
+The script clones `ggml-org/llama.cpp` at tag `b10472`, verifies the exact
+pinned commit `60eeeb6082c1126bb8bc72902c83123cd056811b`, configures a
+shared-library Release build, and prints the correct `SKINK_LLAMA_CPP_LIB`
+path (adjust the printed path when the build layout differs by platform).
+The environment variable is unnecessary only when `libllama.so.0` (or the
+platform equivalent) is already installed in the system loader search path.
+Set `SKINK_LLM_VERBOSE=1` to keep upstream llama.cpp/ggml log output; it is
+silenced by default because runtime failures are reported through
+`llm.LastError`.
+
+The opt-in native integration test additionally requires a GGUF model:
+
+```bash
+export SKINK_TEST_LLAMA_GGUF=/path/to/model.gguf
+SKINK_COV=1 bash run_tests.sh
+```
+
+Without `SKINK_TEST_LLAMA_GGUF`, the native generation/embeddings integration
+test returns early; failure-path tests still verify that a missing or invalid
+backend/model produces a diagnostic rather than a crash.
+
 The automatic stage-0 download is not a Windows bootstrap path. Windows release
 and cross-build flows are separate, and passing a Linux/macOS bootstrap does not
 by itself validate those flows.

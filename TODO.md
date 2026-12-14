@@ -18,11 +18,16 @@ Each of these must be implemented in the standard library. If they require a cha
 
 The std library exists in three copies that are out of sync:
 
+> **HISTORICAL — layout removed 2026-12.** This section describes the
+> pre-remediation mirror layout. `bootstrap-home/` and `lib/` no longer
+> exist; there is a single `std/` tree and a pinned stage-0 download.
+> The checked items below are kept as a completion record only.
+
 | Copy | Purpose | Issues |
 |---|---|---|
 | `std/` | Working copy; used by `run_tests.sh` | Missing `writer.skink`, `strconv_test.skink` |
-| `bootstrap-home/std/` | Builds the compiler; installed to system | Missing `web/tmpl.skink`, `web/types.skink`, `web/web_test.skink` |
-| `lib/std/` | Stale legacy — not referenced anywhere | Missing ~15 files; `lib/runtime/` missing `net_rt.c`, `panic_rt.c` |
+| ~~`bootstrap-home/std/`~~ (removed) | Builds the compiler; installed to system | Missing `web/tmpl.skink`, `web/types.skink`, `web/web_test.skink` |
+| ~~`lib/std/`~~ (removed) | Stale legacy — not referenced anywhere | Missing ~15 files; `lib/runtime/` missing `net_rt.c`, `panic_rt.c` |
 
 - [x] Copy `writer.skink` from `bootstrap-home/std/` into `std/` (std/io.skink imports std/writer) — already present
 - [x] Copy `strconv_test.skink` from `bootstrap-home/std/` into `std/`
@@ -77,7 +82,7 @@ Returns "unknown" inside generic functions where T is a type parameter. This is 
 These are additional features that need to be implemented as part of the standard library
 
 - [x] Simple neural network module to allow people to rapidly spin up a ANN. This is for a single hidden layer network, nothing fancy. — `std/nn.skink`
-- [ ] Bindings for OpenCV — deferred (requires C library dependencies)
+- [x] Bindings for OpenCV — done in `markoxley/skink-cv` (the `ocv/` backend covers the vision pipeline end to end; see its `ocv/README.md` coverage table)
 - [x] Prose like nlp processing. We will call this lib nlp. This library must duplicate all the functionality of the Prose module for Go — `std/nlp.skink` (tokenization, sentence segmentation, POS tagging)
 - [x] Benchmarking - We need the test lib to be able to benchmark as welll as test — `std/benchmark.skink` enhanced with Elapsed/PerOp/Report
 - [x] Prolog style predicates — `std/logic.skink` (unification, facts, rules, backtracking)

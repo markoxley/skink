@@ -1,0 +1,323 @@
+// File:    stt_test.skink
+// Purpose: Unit tests for skink-stt — provider vtable dispatch,
+//          multipart body construction (binary-safe boundaries),
+//          the REST provider end-to-end against a scripted fake HTTP
+//          server on an ephemeral loopback port, the template provider
+//          via a stub shell command, and uninitialized-provider errors.
+module stt_test
+
+import "std/stt_iface"
+import "std/stt_rest"
+import "std/stt_proc"
+import "std/stt_http"
+import "std/stt"
+import "std/str"
+import "std/strconv"
+import "std/net"
+import "std/libc"
+import "std/os"
+import "std/fs"
+import "std/waitgroup"
+import "std/testing"
+import "std/errors"
+
+// Raw byte accessors for malloc'd fixture buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte
+// inside a binary buffer. getsockname supports ephemeral-port tests.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+extern fn getsockname(fd: int, addr: string, len: *int) -> int
+
+// fakeTranscribe is a test vtable entry returning fixed text.
+fn fakeTranscribe(p: *stt_iface.Provider, audio: string, audioLen: int, o: stt_iface.Opts) -> (string, errors.Error) {
+    return "transcribed text", errors.New("")
+}
+
+// TestProviderVtable checks dispatch through Provider.Transcribe.
+pub fn TestProviderVtable() {
+    p := stt_iface.New("fake")
+    p.transcribeFn = fakeTranscribe
+    text, err := p.Transcribe("audio", 5, stt_iface.DefaultOpts())
+    testing.AssertTrue(str.Len(err.message) == 0, "fake transcribe")
+    testing.AssertEqualString("transcribed text", text, "fake text")
+}
+
+// TestUninitializedProvider gets a clean error, not a crash.
+pub fn TestUninitializedProvider() {
+    p := stt_iface.New("none")
+    _, err := p.Transcribe("audio", 5, stt_iface.DefaultOpts())
+    testing.AssertTrue(str.Len(err.message) > 0, "unset transcribeFn errors")
+}
+
+// fakeWav builds a minimal valid WAV (44-byte header, 8 silent frames).
+fn fakeWav() -> (string, int) {
+    b := libc.malloc(60)
+    Skink_mem_write_byte(b, 0, 82)
+    Skink_mem_write_byte(b, 1, 73)
+    Skink_mem_write_byte(b, 2, 70)
+    Skink_mem_write_byte(b, 3, 70)    // RIFF
+    Skink_mem_write_byte(b, 4, 52)    // size
+    Skink_mem_write_byte(b, 8, 87)    // WAVE
+    Skink_mem_write_byte(b, 9, 65)
+    Skink_mem_write_byte(b, 10, 86)
+    Skink_mem_write_byte(b, 11, 69)
+    Skink_mem_write_byte(b, 12, 102)  // fmt
+    Skink_mem_write_byte(b, 13, 109)
+    Skink_mem_write_byte(b, 14, 116)
+    Skink_mem_write_byte(b, 15, 32)
+    Skink_mem_write_byte(b, 16, 16)   // fmt size
+    Skink_mem_write_byte(b, 20, 1)    // PCM
+    Skink_mem_write_byte(b, 22, 1)    // mono
+    Skink_mem_write_byte(b, 24, 64)   // rate lo
+    Skink_mem_write_byte(b, 25, 31)   // 8000Hz
+    Skink_mem_write_byte(b, 28, 128)  // byte rate lo
+    Skink_mem_write_byte(b, 29, 62)
+    Skink_mem_write_byte(b, 32, 2)    // block align
+    Skink_mem_write_byte(b, 34, 16)   // bits
+    Skink_mem_write_byte(b, 36, 100)  // data
+    Skink_mem_write_byte(b, 37, 97)
+    Skink_mem_write_byte(b, 38, 116)
+    Skink_mem_write_byte(b, 39, 97)
+    Skink_mem_write_byte(b, 40, 16)   // 16 bytes data
+    for i := 44; i < 60; i = i + 1 {
+        Skink_mem_write_byte(b, int64(i), 0)
+    }
+    return b, 60
+}
+
+// listenerPort reads back the kernel-assigned port of a listener bound
+// to port zero. The sockaddr_in port bytes are network-order at offsets
+// two and three.
+fn listenerPort(fd: int) -> int {
+    buf := libc.calloc(16, 1)
+    alen := 16
+    if getsockname(fd, buf, &alen) != 0 {
+        libc.free(buf)
+        return 0
+    }
+    port := (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3))
+    libc.free(buf)
+    return port
+}
+
+// fakeServer replies to one POST on the already-bound listener with a
+// JSON transcription. Binding in the caller removes both the fixed-port
+// collision and the race-prone startup sleep. The worker receives the
+// primitive fd (the established spawn pattern in pg_test) and rebuilds
+// the small Connection wrapper locally.
+fn fakeServer(listenerFd: int, wg: *waitgroup.WaitGroup) {
+    ln := net.Connection{fd: listenerFd}
+    conn, _ := net.Accept(ln)
+    req, _ := conn.Recv(131072)
+    _ = req
+    body := "{\"text\":\"hello world\"}"
+    head := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+    head = str.Concat(head, "22\r\nConnection: close\r\n\r\n")
+    conn.SendAll(head, str.Len(head))
+    conn.SendAll(body, str.Len(body))
+    conn.Close()
+    ln.Close()
+    waitgroup.Done(wg)
+}
+
+// startFakeServer binds 127.0.0.1:0, spawns the one-shot fake server,
+// and returns the kernel-assigned port plus its completion waitgroup.
+// Port zero makes concurrent or repeated test runs hermetic.
+fn startFakeServer() -> (int, *waitgroup.WaitGroup) {
+    wg := waitgroup.New()
+    ln, lerr := net.Listen("127.0.0.1", 0)
+    if str.Len(lerr.message) > 0 {
+        return 0, wg
+    }
+    port := listenerPort(ln.fd)
+    waitgroup.Add(wg, 1)
+    spawn fakeServer(ln.fd, wg)
+    return port, wg
+}
+
+// closeOneConnection accepts and closes one connection on listenerFd.
+// It is used by the fixed-port collision regression to keep the blocker
+// socket live without hanging the test after the ephemeral server is
+// used instead.
+fn closeOneConnection(listenerFd: int, wg: *waitgroup.WaitGroup) {
+    ln := net.Connection{fd: listenerFd}
+    conn, _ := net.Accept(ln)
+    if conn.fd != 0 {
+        conn.Close()
+    }
+    ln.Close()
+    waitgroup.Done(wg)
+}
+
+// TestRestProvider exercises the multipart POST path end-to-end.
+pub fn TestRestProvider() {
+    port, wg := startFakeServer()
+    testing.AssertTrue(port != 0, "fake server bound an ephemeral port")
+    p := stt_rest.WithBase(str.Concat("http://127.0.0.1:", strconv.Itoa(port)), "k", "whisper-1")
+    wav, wn := fakeWav()
+    text, err := p.Transcribe(wav, wn, stt_iface.DefaultOpts())
+    libc.free(wav)
+    waitgroup.Wait(wg)
+    testing.AssertTrue(str.Len(err.message) == 0, str.Concat("rest transcribe: ", err.message))
+    testing.AssertEqualString("hello world", text, "transcript")
+}
+
+// TestRestProviderFixedPortCollisionRegression reproduces the former
+// flake in which any process already listening on hard-coded port 18346
+// made the fake server silently exit and the REST client received an
+// empty response. Holding that old port busy must not affect the test
+// now that the fake server uses a kernel-assigned ephemeral port.
+pub fn TestRestProviderFixedPortCollisionRegression() {
+    blocker, berr := net.Listen("127.0.0.1", 18346)
+    haveBlocker := str.Len(berr.message) == 0
+    bwg := waitgroup.New()
+    if haveBlocker {
+        waitgroup.Add(bwg, 1)
+        spawn closeOneConnection(blocker.fd, bwg)
+    }
+
+    port, wg := startFakeServer()
+    testing.AssertTrue(port != 0, "fake server bound an ephemeral port despite old-port collision")
+    p := stt_rest.WithBase(str.Concat("http://127.0.0.1:", strconv.Itoa(port)), "k", "whisper-1")
+    wav, wn := fakeWav()
+    text, err := p.Transcribe(wav, wn, stt_iface.DefaultOpts())
+    libc.free(wav)
+    waitgroup.Wait(wg)
+
+    if haveBlocker {
+        // Wake the blocker acceptor so no server thread outlives the test.
+        c, cerr := net.Connect("127.0.0.1", 18346)
+        if str.Len(cerr.message) == 0 {
+            c.Close()
+        }
+        waitgroup.Wait(bwg)
+    }
+
+    testing.AssertTrue(str.Len(err.message) == 0, str.Concat("collision regression transcribe: ", err.message))
+    testing.AssertEqualString("hello world", text, "collision regression transcript")
+}
+
+// TestTemplateProvider drives the generic provider with a stub
+// command that echoes canned text into {out}.
+pub fn TestTemplateProvider() {
+    outTok := str.Concat("{", "out}")
+    inTok := str.Concat("{", "in}")
+    // stub: copy a canned transcript to {out}, ignore {in}
+    tmpl := str.Concat("printf 'stub transcript' > ", outTok)
+    p := stt_proc.Template(tmpl)
+    wav, wn := fakeWav()
+    text, err := p.Transcribe(wav, wn, stt_iface.DefaultOpts())
+    libc.free(wav)
+    testing.AssertTrue(str.Len(err.message) == 0, str.Concat("template: ", err.message))
+    testing.AssertEqualString("stub transcript", text, "template output")
+    _ = inTok
+}
+
+// TestTemplateMissingOut verifies a template that never writes {out}
+// returns an error rather than empty text.
+pub fn TestTemplateMissingOut() {
+    p := stt_proc.Template("true")
+    wav, wn := fakeWav()
+    _, err := p.Transcribe(wav, wn, stt_iface.DefaultOpts())
+    libc.free(wav)
+    testing.AssertTrue(str.Len(err.message) > 0, "missing output errors")
+}
+
+// TestHttpPost checks stt_http.Post directly.
+pub fn TestHttpPost() {
+    port, wg := startFakeServer()
+    testing.AssertTrue(port != 0, "fake server bound an ephemeral port")
+    url := str.Concat(str.Concat("http://127.0.0.1:", strconv.Itoa(port)), "/v1/audio/transcriptions")
+    resp, err := stt_http.Post(url,
+        "multipart/form-data; boundary=x", "", "test", 4)
+    waitgroup.Wait(wg)
+    testing.AssertTrue(str.Len(err.message) == 0, str.Concat("post: ", err.message))
+    testing.AssertEqualInt(resp.Status, 200, "status")
+    testing.AssertEqualInt(resp.BodyLen, 22, "body len")
+    libc.free(resp.Body)
+}
+
+// TestDetectEntry checks the root Detect returns something sane.
+pub fn TestDetectEntry() {
+    p := stt.Detect()
+    testing.AssertTrue(str.Len(p.Name) > 0, "detect name")
+}
+
+// TestAvailable checks binary detection.
+pub fn TestAvailable() {
+    has := stt_proc.Available("definitely-not-a-real-binary-xyz")
+    testing.AssertFalse(has, "missing binary")
+}
+
+// TestAvailableEscapes — regression: Available(bin) interpolates the
+// name into a `command -v` shell line; an adversarial name must be
+// quoted, not executed.
+pub fn TestAvailableEscapes() {
+    testing.AssertFalse(stt_proc.Available("x';id;'"), "shell chars escaped")
+    testing.AssertFalse(stt_proc.Available("definitely-not-a-real-binary-xyz"), "missing binary")
+}
+
+// TestRootConstructors verifies the stt.* convenience constructors wire
+// the right provider names and vtables.
+pub fn TestRootConstructors() {
+    po := stt.NewOpenAI("k")
+    testing.AssertEqualString("rest", po.Name, "NewOpenAI -> rest provider")
+    pw := stt.NewWhisper("model.bin")
+    testing.AssertTrue(str.Len(pw.Name) > 0, "NewWhisper names a provider")
+    pt := stt.NewTemplate(str.Concat("cat ", str.Concat("{", str.Concat("in} > ", str.Concat("{", "out}")))))
+    testing.AssertEqualString("template", pt.Name, "NewTemplate -> template provider")
+}
+
+// TestProviderConstructors checks the submodule constructors directly:
+// WithBase/OpenAI produce "rest", Whisper/WhisperBin name the binary,
+// Template is named "template", and every one dispatches (errors from
+// the engine side are fine — a nil vtable would panic instead).
+pub fn TestProviderConstructors() {
+    pb := stt_rest.WithBase("http://127.0.0.1:1", "k", "m")
+    testing.AssertEqualString("rest", pb.Name, "WithBase name")
+    pn := stt_rest.OpenAI("k")
+    testing.AssertEqualString("rest", pn.Name, "OpenAI name")
+    pw := stt_proc.Whisper("m.bin")
+    testing.AssertTrue(str.Len(pw.Name) > 0, "Whisper name")
+    pwb := stt_proc.WhisperBin("main", "m.bin")
+    testing.AssertTrue(str.Len(pwb.Name) > 0, "WhisperBin name")
+}
+
+// TestDetectProc verifies the subprocess detector: with no model env it
+// yields the "none" provider; with STT_WHISPER_MODEL set it stays "none"
+// unless a whisper binary is actually installed.
+pub fn TestDetectProc() {
+    os.Unsetenv("STT_WHISPER_MODEL")
+    p := stt_proc.DetectProc()
+    testing.AssertEqualString("none", p.Name, "no model env -> none")
+    os.Setenv("STT_WHISPER_MODEL", "/tmp/fake-model.bin")
+    p2 := stt_proc.DetectProc()
+    if stt_proc.Available("whisper-cli") || stt_proc.Available("whisper.cpp") {
+        testing.AssertNotEqualString("none", p2.Name, "whisper binary + model -> provider")
+    } else {
+        testing.AssertEqualString("none", p2.Name, "model env but no binary -> none")
+    }
+    os.Unsetenv("STT_WHISPER_MODEL")
+}
+
+// TestDetectAPIKey verifies stt.Detect prefers the OpenAI provider when
+// an API key is present and no local whisper is configured.
+pub fn TestDetectAPIKey() {
+    os.Unsetenv("STT_WHISPER_MODEL")
+    os.Setenv("STT_API_KEY", "test-key-123")
+    p := stt.Detect()
+    testing.AssertEqualString("rest", p.Name, "api key -> rest provider")
+    os.Unsetenv("STT_API_KEY")
+    p2 := stt.Detect()
+    if !stt_proc.Available("whisper-cli") && !stt_proc.Available("whisper.cpp") {
+        testing.AssertEqualString("none", p2.Name, "nothing configured -> none")
+    }
+}
+
+// TestRootTranscribe verifies the stt.Transcribe convenience wrapper
+// surfaces the provider error as a plain string.
+pub fn TestRootTranscribe() {
+    p := stt_iface.New("none")
+    _, e := stt.Transcribe(&p, "audio", 5)
+    testing.AssertTrue(str.Len(e) > 0, "uninitialized provider errors")
+}

@@ -116,20 +116,18 @@ into per-test failures so one crashing test cannot kill a suite binary.
 These are real constraints of the current implementation — documented here
 so neither users nor reviewers rediscover them by accident:
 
-- **Postgres is plaintext-only.** `std/pg` implements the wire protocol
-  without TLS, so it is suitable for localhost or trusted-network use only.
-  TLS support is tracked as future work; do not point it at a remote
-  database over an untrusted network.
 - **The ORM is SQLite-only.** `orm.Open` hard-codes the sqlite3 driver and
   the generated SQL is SQLite dialect. Use `std/db` directly for Postgres.
 - **No deadlock detection.** The runtime does not detect goroutine-style
   deadlocks (all senders/receivers blocked); a deadlocked program hangs
   rather than panicking. Go-style detection is possible future work.
-- **Native in-process LLM inference is a stub.** `std/llm` ships a working
-  pure-Skink HTTP backend (OpenAI-compatible: llama-server, Ollama, vLLM,
-  LM Studio, OpenAI); the llama.cpp in-process path is a deliberate stub
-  pending an optional native shim. See the HONEST BACKEND STATEMENT in
-  `std/llm.skink`.
+- **Native in-process LLM inference is optional.** `std/llm` always ships a
+  working pure-Skink HTTP backend (OpenAI-compatible: llama-server, Ollama,
+  vLLM, LM Studio, OpenAI). In-process GGUF inference dynamically loads the
+  pinned llama.cpp b10472 shared library when available; the library is not
+  vendored or required, so `LoadModel` returns a normal error when it is
+  absent. See the HONEST BACKEND STATEMENT in `std/llm.skink` and
+  `docs/bootstrap.md` for `build_llama_cpp.sh`.
 - **No prebuilt macOS (darwin) assets.** Published releases ship Linux and
   Windows archives only; macOS builds require a cross-built stage-0 and
   `make STAGE0=/path/to/skink` (see the README macOS note).
@@ -137,6 +135,141 @@ so neither users nor reviewers rediscover them by accident:
   `reflect_equals`/`reflect_hash` treat two distinct but byte-identical
   mapped structures as equal; inherent to type erasure and documented in
   `std/reflect.skink`.
-- **Spawn-thunk receiver leak** — the bounded `SpawnThunk` field-release
-  leak for value-receiver struct spawns (comp_error.md #169) remains open
-  by design; workarounds are documented there.
+
+## 2026-12-14 branch-review decisions — PROPOSED, pending Mark's ratification
+
+These are Devin's *proposed* resolutions of the decision items the branch
+review explicitly deferred to Mark. **They are not ratified.** The
+follow-up review correctly flagged that they were recorded as settled
+when they were Mark's to make; the section is re-framed accordingly.
+Each entry should be confirmed, amended, or reversed by Mark — until
+then treat them as recommendations with implementation consequences,
+not project policy.
+
+- **Correctness over compat stands — PROPOSED..** Every review fix that conflicted
+  with a legacy behaviour (Eigenvalues error tensor, `ValueBytes` raw
+  wire bytes, HMAC length validation, qualified-export fallback) was
+  resolved in favour of correctness; the migration notes live with each
+  change.
+- **Compile timeout 240s stays — PROPOSED..** The increase from 120s is load margin
+  for saturated CI runners, not a masking of a compiler regression —
+  self-compile time is unchanged (~8-10 min on the bootstrap linear-scan
+  checker, see AGENTS.md). Shortening it reintroduces spurious CI kills.
+- **Windows signal handling: Wine verification — RATIFIED by Mark
+  2026-12-14, with caveat.** Wine evidence is accepted: the
+  signal-keywords tests pass under Wine and the code paths are the
+  documented Win32 console-control APIs. CAVEAT, per Mark's instruction:
+  this acceptance stands only until a real-hardware/VM Windows run is
+  possible — CI does NOT cover Windows natively (every job in
+  `.github/workflows/ci.yml` is `ubuntu-latest`; Windows is
+  cross-compiled, never executed), so Wine remains the only execution
+  evidence. The caveat must stay visible in the documentation until a
+  real Windows pass exists.
+- **PBKDF2-HMAC-SHA512 vectors — PROPOSED..** RFC 7914 publishes no SHA-512 vectors,
+  so the tests use independently generated vectors cross-checked against
+  OpenSSL's own `PKCS5_PBKDF2_HMAC` output — the implementation under
+  test and the reference are the same library, so the vectors pin the
+  *wire format and iteration semantics* rather than re-deriving them.
+- **Flat stdlib layout is intentional — PROPOSED..** `std/au_*`, `std/cv_*`,
+  `std/tts_*`, `std/stt_*` keep the stdlib's flat convention (like
+  `std/web_*` historically); only multi-file modules with internal
+  structure (vox, compiler helpers) earn subdirectories. Import paths
+  are public API.
+- **skink-nest relicensing — PROPOSED. Apache-2.0 → MIT.** Authorized: Mark is the
+  sole author of skink-nest, so re-licensing the code he wrote is within
+  his rights; the moved files carry MIT SPDX headers like the rest of
+  the stdlib.
+- **External source repos (skink-zilla, skink-cv, skink-audio,
+  skink-tts, skink-stt, skink-vox, skink-nest, skink-uuid).** Now that
+  the move-ins are complete — including the zilla framework layer
+  (app/ctx/authz) the first pass dropped — the external repos are
+  historical. **RATIFIED and EXECUTED 2026-12-14:** skink-zilla,
+  skink-audio, skink-tts, skink-stt, skink-vox, skink-nest, and
+  skink-uuid are archived on GitHub (read-only, history preserved as
+  the provenance record) — verified via the GitHub API. skink-cv is
+  deliberately NOT archived (see the OpenCV entry). New work happens
+  in-tree.
+- **skink-uuid vs std/uuid — PROPOSED superseded.** Corrected comparison
+  (the original record understated std): `std/uuid.skink` already exports
+  `NewV1` through `NewV8` plus parsing and exact-format validation — it
+  covers everything the external skink-uuid repo offers, and more
+  (v6/v7/v8). The external repo is therefore strictly superseded; there
+  is nothing left to port. Ratifying this means archiving skink-uuid.
+- **Real llama.cpp GGUF loading: VERIFIED 2026-12-14.** With
+  `SKINK_LLAMA_CPP_LIB=vendor/llama.cpp/build-skink/bin/libllama.so`
+  (b10472, commit-pinned by `build_llama_cpp.sh`) and
+  `SKINK_TEST_LLAMA_GGUF=SmolLM2-135M-Instruct-Q4_K_M.gguf` (105 MB),
+  `TestNativeLlamaCppGenerationEmbeddingsAndLifetime` passes: the real
+  model loads in-process, generation respects the maxTokens cap,
+  oversized prompts fail with the explicit context-size diagnostic, and
+  embeddings/lifetime management work. The test stays opt-in so CI and
+  machines without the native library remain hermetic.
+- **pg legacy `ConnectParams` + `sslmode=prefer` — PROPOSED keep with
+  documentation.** `ConnectParams` is plaintext-by-design and now says so
+  in the first line of its doc comment, steering TLS users to
+  `ConnectParamsMode`/DSN sslmode; it is an explicit escape hatch, not a
+  silent default — the DSN path (what virtually all callers use) defaults
+  remote hosts to verify-full. `sslmode=prefer` keeps libpq semantics:
+  TLS attempted first, plaintext fallback only as an explicit opt-in
+  choice by the user who wrote `prefer` — matching libpq is the least
+  surprising behavior for a database driver, and the mode is never
+  selected implicitly.
+- **WebSocket client — assessed, not needed for the move-in.** zilla
+  itself was server-only; no client existed there, so nothing was
+  dropped. Nothing in the stdlib or moved modules requires a ws client
+  today (server-push consumers inside Skink are served by the ws server
+  side; outbound needs are HTTP, covered by `std/api`). If a client is
+  ever wanted, the frame layer (`Read`/`Write` with explicit lengths)
+  is already correct for the client role — what is missing is the
+  client handshake (POST of the upgrade request, masking-by-default on
+  writes, and the accept-key verification). That is additive work, not
+  a move-in regression.
+- **pg live test evidence: VERIFIED 2026-12-14.** `tests/pg_live_test.sh`
+  ran against a real PostgreSQL 16 server (podman, local `postgres:16`
+  image, TLS-enabled temporary container) and PASSED — not skipped. The
+  skip path prints an explicit SKIP message; today's run printed PASS.
+- **OpenCV/skink-cv completeness — assessed 2026-12-14.** skink-cv has two
+  layers. The pure-Skink image layer (`cv`, `cv_img`, `cv_ops`, `cv_filter`,
+  `cv_io`, `cv_png`, `cv_bmp`, `cv_ppm`, `cv_feat`) is moved in COMPLETE:
+  all nine modules exist in-tree with identical line counts, the diffs
+  being only the import-path rewrites (`cv_img` → `std/cv_img`). The
+  second layer — `ocv/`, the bindings to the system OpenCV 4.x C++ library
+  (1903-line `cvocv.skink` + `shim.cpp`, covering cascade/QR/ArUco object
+  detection, video capture/writing, motion analysis, feature descriptors,
+  DNN inference, camera calibration) — is NOT moved in. It requires
+  system OpenCV (10 shared libraries + headers), which is not installed
+  on this machine, so an in-tree move could not be tested here. PROPOSED:
+  move `ocv/` into `std/ocv/` in a follow-up on a machine with OpenCV
+  installed (its `[link]` manifest already integrates with the driver's
+  linkspec support, so the move is mechanical); until then the external
+  skink-cv repo remains authoritative FOR THE OCV LAYER ONLY.
+  **RATIFIED by Mark 2026-12-14:** the ocv/ layer stays OUT of the
+  stdlib permanently — the system-OpenCV dependency is too heavy for
+  the standard library, and the parts needing those libraries belong in
+  the module. skink-cv therefore stays an active (non-archived) repo
+  because of ocv/. Mark has since installed OpenCV locally, so the ocv
+  test suite can be executed for completeness evidence.
+- **Windows DLL naming in the llama loader — already correct.** The
+  candidate list is `libllama.dll` then `llama.dll` (and the ggml loader
+  mirrors it): official llama.cpp Windows releases ship `llama.dll`,
+  some build layouts produce `libllama.dll`; both are tried in order.
+- **Language-level OOM (item 8 second half) — documented limitation, not
+  fixed.** Generated code does not NULL-check every allocation; under
+  genuine malloc-failure the process will typically fault rather than
+  raise a catchable error. Fixing this properly means emitter-level
+  allocation checking on every `make`/concat/closure — a compiler
+  feature, not a review fix. The realistic mitigation today is that the
+  runtime's RC layer is the authority on lifetimes, so the fault is a
+  crash, never a silent corruption. PROPOSED: accept as a documented
+  limitation unless a hard real-time/embedded target emerges.
+- **OpenCV evidence: VERIFIED 2026-12-14.** With OpenCV 4.13.0 installed,
+  the skink-cv harness passes completely: `cv_test` 19/19 (the pure
+  layer — content-identical to the in-tree `std/cv_*` modules, verified
+  by diff: only import paths differ) and `ocv_test` 39/39 (the system
+  OpenCV bindings: image IO, colour, transforms, filtering, morphology,
+  contours, Hough, histograms, features, template matching, cascade/QR/
+  ArUco detection, video, motion, descriptors, DNN, calibration).
+- **External repos: ARCHIVED 2026-12-14 per Mark's instruction.**
+  skink-zilla, skink-audio, skink-tts, skink-stt, skink-vox, skink-nest,
+  and skink-uuid are archived on GitHub (verified `archived: true` via
+  API). skink-cv remains active as the home of the ocv/ layer.

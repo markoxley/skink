@@ -1,0 +1,175 @@
+// File:    std/web/authz.skink
+// Purpose: Authentication/authorization middleware for std/web — moved
+//          in from skink-zilla (zilla_authz) to complete the framework
+//          layer (review 2026-12-14 follow-up 6). RequireAuth verifies a
+//          Bearer JWT (HS256, std/web/auth) and stores the verified
+//          claims in ctx Locals — "authz.claim.<key>" per claim plus the
+//          convenience key "authz.sub" — handlers read them with
+//          ctx.Local. RequireClaim and RequireRole gate on claim
+//          values/roles inside "roles" (a comma-separated or JSON array
+//          claim).
+//
+//          Port note: zilla_jwt's structured claims are adapted to
+//          auth.JwtVerify's flat string-map claims — roles as a JSON
+//          array arrive stringified and are reparsed, preserving the
+//          original comma-separated-or-array semantics.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+module authz
+
+import "std/str"
+import "std/json"
+import "std/web/ctx"
+import "std/web/auth"
+
+// Raw byte accessors for binary buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+
+// LOC_SUB is the Locals key holding the authenticated subject claim.
+// Individual claims live under "authz.claim.<key>".
+pub const LOC_SUB = "authz.sub"
+
+// RequireAuth returns middleware that rejects requests without a valid
+// `Authorization: Bearer <jwt>` signed with secret. On success every
+// claim is stored in Locals under "authz.claim.<key>" and "authz.sub" is
+// set to the sub claim for convenience.
+pub fn RequireAuth(secret: string) -> fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+    return fn(next: fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+        return fn(c: *ctx.Ctx) {
+            tok := bearer(ctx.Header(c, "Authorization"))
+            if str.Len(tok) == 0 {
+                ctx.SendStatus(c, 401)
+                return
+            }
+            claims, err := auth.JwtVerify(tok, secret)
+            if str.Len(err.message) > 0 {
+                ctx.SendStatus(c, 401)
+                return
+            }
+            // Flat-map adaptation: every claim lands in Locals under
+            // its own prefixed key; the sub claim additionally fills the
+            // convenience key, matching zilla semantics.
+            for ck, cv in claims {
+                ctx.SetLocal(c, str.Concat("authz.claim.", ck), cv)
+            }
+            sub, hasSub := claims["sub"]
+            if hasSub && str.Len(sub) > 0 {
+                ctx.SetLocal(c, "authz.sub", sub)
+            }
+            next(c)
+        }
+    }
+}
+
+// bearer extracts the token from "Bearer <tok>".
+fn bearer(h: string) -> string {
+    if str.Len(h) < 8 {
+        return ""
+    }
+    if !str.Equal(str.Substr(h, 0, 7), "Bearer ") {
+        return ""
+    }
+    return str.Trim(str.Substr(h, 7, str.Len(h) - 7))
+}
+
+// hasClaims reports whether RequireAuth populated any claims — the
+// per-claim locals keys share the authz.claim. prefix, so probe the
+// sub key or iterate. RequireAuth only reaches handlers after success,
+// so claim presence is equivalent to authentication here.
+fn claimValue(c: *ctx.Ctx, key: string) -> (string, bool) {
+    v := ctx.Local(c, str.Concat("authz.claim.", key))
+    if str.Len(v) == 0 {
+        return "", false
+    }
+    return v, true
+}
+
+// RequireClaim returns middleware requiring claim `key` == `value`
+// (string equality on the claim's text form — flat claims are already
+// text, so numbers compare in their serialized form). Must run after
+// RequireAuth. Rejects with 401 when unauthenticated, 403 when the
+// claim mismatches.
+pub fn RequireClaim(key: string, value: string) -> fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+    return fn(next: fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+        return fn(c: *ctx.Ctx) {
+            got, ok := claimValue(c, key)
+            if !ok {
+                // No such claim: either unauthenticated or the claim is
+                // absent — 401 covers the first, 403 the second; absent
+                // claims can never equal a non-empty required value, and
+                // an empty required value only matches a present empty
+                // claim through the ok channel.
+                if str.Len(ctx.Local(c, "authz.sub")) == 0 {
+                    ctx.SendStatus(c, 401)
+                    return
+                }
+                ctx.SendStatus(c, 403)
+                return
+            }
+            if !str.Equal(got, value) {
+                ctx.SendStatus(c, 403)
+                return
+            }
+            next(c)
+        }
+    }
+}
+
+// RequireRole returns middleware requiring `role` inside the claims'
+// "roles" claim — either a JSON array of strings (which arrives as its
+// stringified text in flat claims and is reparsed) or a comma-separated
+// string. Must run after RequireAuth. Rejects with 401 when
+// unauthenticated, 403 when the role is absent.
+pub fn RequireRole(role: string) -> fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+    return fn(next: fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+        return fn(c: *ctx.Ctx) {
+            rolesText, ok := claimValue(c, "roles")
+            if !ok {
+                if str.Len(ctx.Local(c, "authz.sub")) == 0 {
+                    ctx.SendStatus(c, 401)
+                    return
+                }
+                ctx.SendStatus(c, 403)
+                return
+            }
+            if hasRoleText(rolesText, role) {
+                next(c)
+                return
+            }
+            ctx.SendStatus(c, 403)
+        }
+    }
+}
+
+// hasRoleText checks a roles claim in text form: a leading '[' means the
+// original structured claim was a JSON array, flattened to text by the
+// JWT layer — reparse it; anything else is comma-separated.
+fn hasRoleText(rolesText: string, role: string) -> bool {
+    trimmed := str.Trim(rolesText)
+    if str.Len(trimmed) > 0 && trimmed[0] == 91 { // '['
+        v, err := json.Unmarshal(trimmed)
+        if str.Len(err.message) == 0 {
+            arr := v
+            for i := 0; i < json.ArrayLen(arr); i = i + 1 {
+                if str.Equal(json.AsString(json.ArrayGet(arr, i)), role) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    parts := str.Split(trimmed, ",")
+    for i := 0; i < len(parts); i = i + 1 {
+        if str.Equal(str.Trim(parts[i]), role) {
+            return true
+        }
+    }
+    return false
+}

@@ -1,0 +1,106 @@
+// File:    std/web/ctx_test.skink
+// Purpose: Unit tests for the fiber-style request context moved in from
+//          skink-zilla (zilla_ctx) — accessors, cookies, send helpers,
+//          Locals, and IP resolution. Runs entirely in-process with
+//          fabricated requests; no sockets.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module ctx_test
+
+import "std/web/ctx"
+import "std/web/types"
+import "std/web/server"
+import "std/str"
+import "testing"
+
+// mkreq builds a GET request with headers.
+fn mkreq(path: string, hdrs: map[string]string) -> types.Request {
+    return types.NewRequest("GET", path, "", hdrs, "")
+}
+
+// TestCtxAccessors covers path/query/param/header access — ported from
+// zilla's mw_test to guard the move-in.
+pub fn TestCtxAccessors() {
+    hdrs := make(map[string]string)
+    hdrs["x-test"] = "v1"
+    req := types.NewRequest("POST", "/users/42", "q=hello&empty=", hdrs, "body-text")
+    w := types.NewResponseWriter()
+    c := ctx.NewCtx(req, w)
+    testing.AssertEqualString("POST", ctx.Method(&c), "method")
+    testing.AssertEqualString("/users/42", ctx.Path(&c), "path")
+    testing.AssertEqualString("hello", ctx.Query(&c, "q"), "query q")
+    testing.AssertEqualString("fb", ctx.QueryDefault(&c, "missing", "fb"), "query default")
+    testing.AssertEqualString("v1", ctx.Header(&c, "X-Test"), "header case-insens")
+    testing.AssertEqualString("body-text", ctx.Body(&c), "body")
+    ctx.SetLocal(&c, "k", "v")
+    testing.AssertEqualString("v", ctx.Local(&c, "k"), "locals")
+}
+
+// TestCtxCookies covers Set-Cookie emission + request-cookie parsing.
+pub fn TestCtxCookies() {
+    hdrs := make(map[string]string)
+    hdrs["cookie"] = "a=1; sid=abc%20def; theme=dark"
+    c := ctx.NewCtx(mkreq("/", hdrs), types.NewResponseWriter())
+    testing.AssertEqualString("abc def", ctx.Cookie(&c, "sid"), "url-decoded cookie")
+    testing.AssertEqualString("1", ctx.Cookie(&c, "a"), "cookie a")
+    testing.AssertEqualString("", ctx.Cookie(&c, "nope"), "missing cookie")
+
+    ctx.SetCookie(&c, "sess", "tok123", 3600, "/", true)
+    wire := server.SerializeResponse(*c.Res)
+    testing.AssertContains(wire, "sess=tok123", "set-cookie value")
+    testing.AssertContains(wire, "HttpOnly", "httponly flag")
+}
+
+// TestCtxSendHelpers covers Status/JSON/Text helpers.
+pub fn TestCtxSendHelpers() {
+    c := ctx.NewCtx(mkreq("/", make(map[string]string)), types.NewResponseWriter())
+    ctx.JSON(&c, 201, "{\"ok\":true}")
+    testing.AssertEqualInt(201, c.Res.Status(), "json status")
+    testing.AssertContains(c.Res.ResponseBody(), "ok", "json body")
+
+    c2 := ctx.NewCtx(mkreq("/", make(map[string]string)), types.NewResponseWriter())
+    ctx.SendStatus(&c2, 404)
+    testing.AssertEqualInt(404, c2.Res.Status(), "sendstatus")
+    testing.AssertContains(c2.Res.ResponseBody(), "Not Found", "sendstatus body")
+}
+
+// TestCtxRedirect covers the redirect helpers.
+pub fn TestCtxRedirect() {
+    c := ctx.NewCtx(mkreq("/", make(map[string]string)), types.NewResponseWriter())
+    ctx.Redirect(&c, "/elsewhere")
+    testing.AssertEqualInt(302, c.Res.Status(), "default redirect code")
+    c2 := ctx.NewCtx(mkreq("/", make(map[string]string)), types.NewResponseWriter())
+    ctx.RedirectStatus(&c2, "/moved", 301)
+    testing.AssertEqualInt(301, c2.Res.Status(), "explicit redirect code")
+}
+
+// TestCtxIPRemoteAddrWins guards the IP resolution order — the
+// server-injected peer beats forgeable X-Forwarded-For.
+pub fn TestCtxIPRemoteAddrWins() {
+    hdrs := make(map[string]string)
+    hdrs["remote_addr"] = "10.0.0.9:4444"
+    hdrs["x-forwarded-for"] = "1.2.3.4, 5.6.7.8"
+    c := ctx.NewCtx(mkreq("/", hdrs), types.NewResponseWriter())
+    testing.AssertEqualString("10.0.0.9:4444", ctx.IP(&c), "peer beats forged xff")
+    hdrs2 := make(map[string]string)
+    hdrs2["x-forwarded-for"] = "1.2.3.4, 5.6.7.8"
+    c2 := ctx.NewCtx(mkreq("/", hdrs2), types.NewResponseWriter())
+    testing.AssertEqualString("1.2.3.4", ctx.IP(&c2), "xff first hop fallback")
+}
+
+// TestCtxIPPeerFieldWins — regression for comp_error.md #146: the socket
+// peer recorded on the Request beats every header, forged or not.
+pub fn TestCtxIPPeerFieldWins() {
+    hdrs := make(map[string]string)
+    hdrs["remote_addr"] = "9.9.9.9:1"
+    hdrs["x-forwarded-for"] = "1.2.3.4"
+    req := types.NewRequest("GET", "/", "", hdrs, "")
+    req.SetPeer("127.0.0.1:7777")
+    c := ctx.NewCtx(req, types.NewResponseWriter())
+    testing.AssertEqualString("127.0.0.1:7777", ctx.IP(&c), "socket peer wins")
+}
