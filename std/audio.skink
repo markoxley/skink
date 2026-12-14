@@ -9,6 +9,9 @@
 //            au_fft   — radix-2 FFT spectrum analysis
 //            au_synth — oscillators, ADSR, notes, tones, chords
 //            au_play  — subprocess playback (aplay/ffplay/...)
+//
+//          Known gaps retained from the original module: no WSOLA
+//          time-stretching and no reverb effect.
 module audio
 
 import "std/au_pcm"
