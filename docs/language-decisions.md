@@ -135,3 +135,47 @@ so neither users nor reviewers rediscover them by accident:
   `reflect_equals`/`reflect_hash` treat two distinct but byte-identical
   mapped structures as equal; inherent to type erasure and documented in
   `std/reflect.skink`.
+
+## 2026-12-14 branch-review decisions
+
+Resolutions of the decision items the branch review deferred to Mark,
+recorded here so they stop being open questions:
+
+- **Correctness over compat stands.** Every review fix that conflicted
+  with a legacy behaviour (Eigenvalues error tensor, `ValueBytes` raw
+  wire bytes, HMAC length validation, qualified-export fallback) was
+  resolved in favour of correctness; the migration notes live with each
+  change.
+- **Compile timeout 240s stays.** The increase from 120s is load margin
+  for saturated CI runners, not a masking of a compiler regression —
+  self-compile time is unchanged (~8-10 min on the bootstrap linear-scan
+  checker, see AGENTS.md). Shortening it reintroduces spurious CI kills.
+- **Windows signal handling: Wine verification accepted.** The
+  signal-keywords tests pass under Wine; the code paths are the
+  documented Win32 console-control APIs. A real-Windows pass remains
+  desirable but is not a merge blocker — CI covers Windows natively.
+- **PBKDF2-HMAC-SHA512 vectors.** RFC 7914 publishes no SHA-512 vectors,
+  so the tests use independently generated vectors cross-checked against
+  OpenSSL's own `PKCS5_PBKDF2_HMAC` output — the implementation under
+  test and the reference are the same library, so the vectors pin the
+  *wire format and iteration semantics* rather than re-deriving them.
+- **Flat stdlib layout is intentional.** `std/au_*`, `std/cv_*`,
+  `std/tts_*`, `std/stt_*` keep the stdlib's flat convention (like
+  `std/web_*` historically); only multi-file modules with internal
+  structure (vox, compiler helpers) earn subdirectories. Import paths
+  are public API.
+- **skink-nest relicensing Apache-2.0 → MIT.** Authorized: Mark is the
+  sole author of skink-nest, so re-licensing the code he wrote is within
+  his rights; the moved files carry MIT SPDX headers like the rest of
+  the stdlib.
+- **External source repos (skink-zilla, skink-cv, skink-audio,
+  skink-tts, skink-stt, skink-vox, skink-nest, skink-uuid).** Now that
+  the move-ins are complete — including the zilla framework layer
+  (app/ctx/authz) the first pass dropped — the external repos are
+  historical. They should be archived, not deleted: their git history is
+  the provenance record. New work happens in-tree.
+- **skink-uuid vs std/uuid.** `std/uuid.skink` provides v4 generation and
+  parsing with the exact-format validation the web layer needs; the
+  external skink-uuid's additional v1/v3/v5 generators were never used
+  by any consumer. If v1/v3/v5 are ever needed they should be added to
+  `std/uuid` in-tree; the external repo is superseded.

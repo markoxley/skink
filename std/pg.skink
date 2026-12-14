@@ -66,6 +66,13 @@
 //     cannot represent such bytes safely.
 //   - Certificate verification for verify-ca/verify-full uses the runtime
 //     OpenSSL verifier and system trust configuration.
+//     sslrootcert is NOT currently honoured: the runtime verifier loads
+//     only the system trust store (SSL_CTX_set_default_verify_paths) and
+//     there is no plumbing for a per-connection CA file. Deployments
+//     using a private CA should add it to the system trust store
+//     (e.g. /usr/local/share/ca-certificates + update-ca-certificates).
+//     An sslrootcert key in the DSN is rejected as an unknown parameter
+//     rather than silently ignored, so configurations fail loudly.
 //
 // Author:  Mark Oxley
 // Created: 2026
@@ -1343,6 +1350,11 @@ pub fn ParseDSN(dsn: string) -> (PgParams, errors.Error) {
                         if tok && tv > 0 {
                             connectTimeoutMs = tv * 1000
                         }
+                    } else if str.Equal(qkey, "sslrootcert") {
+                        // Security-relevant but unsupported: fail loudly
+                        // rather than silently verifying against the
+                        // system trust store instead of the requested CA.
+                        return PgParams{}, errors.New("pg: sslrootcert is not supported — add the CA to the system trust store")
                     }
                 }
             }
@@ -1417,6 +1429,8 @@ pub fn ParseDSN(dsn: string) -> (PgParams, errors.Error) {
                 if tok && tv > 0 {
                     connectTimeoutMs = tv * 1000
                 }
+            } else if str.Equal(key, "sslrootcert") {
+                return PgParams{}, errors.New("pg: sslrootcert is not supported — add the CA to the system trust store")
             }
         }
     }

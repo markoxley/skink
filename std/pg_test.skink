@@ -2466,3 +2466,15 @@ pub fn TestSSLVerifyFullRejectsSelfSigned() {
     // error surfacing before any startup exchange completed.
     waitMock(before)
 }
+
+// TestSSLRootcertRejectedLoudly — sslrootcert is security-relevant but
+// unsupported (the runtime verifier uses only the system trust store),
+// so the DSN parser must fail loudly in both forms instead of silently
+// verifying against the wrong CA set (review 2026-12-14).
+pub fn TestSSLRootcertRejectedLoudly() {
+    _, err1 := pg.ParseDSN("postgres://u@h/db?sslrootcert=/tmp/ca.pem")
+    testing.AssertTrue(str.Len(err1.message) > 0, "uri-form sslrootcert rejected")
+    testing.AssertContains(err1.message, "sslrootcert", "error names the parameter")
+    _, err2 := pg.ParseDSN("host=h user=u sslrootcert=/tmp/ca.pem")
+    testing.AssertTrue(str.Len(err2.message) > 0, "kv-form sslrootcert rejected")
+}
