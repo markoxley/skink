@@ -266,6 +266,19 @@ static RCEntry *rc_table_find(void *key) {
 }
 
 // rc_table_insert adds or updates an entry.
+//
+// Failure contract (review 2026-12-14 audit of the ignored returns):
+// insertion fails ONLY when the registry's own backing realloc fails —
+// catastrophic process-wide OOM. Callers that ignore the result accept a
+// bounded consequence: the allocation stays live and correct (the memory
+// itself is fine), but its destructor never runs at sweep time — a leak,
+// never corruption, never a double-free. Crashing instead would convert
+// recoverable OOM-adjacent operation (e.g. the caller freeing the block
+// itself and continuing) into an unconditional process death, and the
+// error cannot be usefully propagated through the emitter-generated call
+// sites, which have no error channel. This is therefore deliberate: the
+// registry is best-effort bookkeeping, and the RC prefix header — not
+// the table — is the authoritative lifetime record.
 // Must be called with the write lock held. Returns 0 when the registry
 // itself cannot be allocated or is completely full after a failed growth.
 static int rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
