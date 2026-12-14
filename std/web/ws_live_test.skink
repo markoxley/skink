@@ -131,9 +131,17 @@ fn wsDial(path: string) -> (wsClient, bool) {
     return wc, true
 }
 
-// wsSendMask sends a masked client frame.
+// wsSendMask sends a masked client frame using strlen — fine for text,
+// but binary frames with embedded NUL bytes must use wsSendMaskN.
 fn wsSendMask(c: *wsClient, op: int, data: string) {
-    n := str.Len(data)
+    wsSendMaskN(c, op, data, str.Len(data))
+}
+
+// wsSendMaskN sends a masked client frame with an EXPLICIT payload
+// length — the only correct way to transmit binary payloads containing
+// embedded NUL bytes (review 2026-12-14: the previous strlen-only sender
+// made the embedded-NUL regression inexpressible).
+fn wsSendMaskN(c: *wsClient, op: int, data: string, n: int) {
     hlen := 2
     if n >= 126 {
         hlen = 4
@@ -204,7 +212,10 @@ fn wsRecv(c: *wsClient) -> (int, string) {
     if !ok3 {
         return -1, ""
     }
-    return op, str.Substr(data, 0, plen)
+    // Return the exact-length buffer as-is: str.Substr copies through
+    // strlen semantics and would truncate binary payloads at the first
+    // embedded NUL — destroying the very bytes the regression checks.
+    return op, data
 }
 
 
@@ -266,6 +277,27 @@ fn main() -> int {
                 Skink_mem_byte(data, int64(2)) == 250 &&
                 Skink_mem_byte(data, int64(3)) == 255, "binary echo bytes")
         }
+
+        // Embedded-NUL binary regression: five bytes with NULs in the
+        // middle AND end positions. strlen would report 1; the frame
+        // must carry all five and the echo must return all five intact.
+        nulbin := libc.malloc(5)
+        Skink_mem_write_byte(nulbin, int64(0), 1)
+        Skink_mem_write_byte(nulbin, int64(1), 0)
+        Skink_mem_write_byte(nulbin, int64(2), 2)
+        Skink_mem_write_byte(nulbin, int64(3), 0)
+        Skink_mem_write_byte(nulbin, int64(4), 255)
+        wsSendMaskN(&wc, 2, nulbin, 5)
+        libc.free(nulbin)
+        op, data = wsRecv(&wc)
+        check(op == 2, "embedded-nul echo is binary")
+        nb0 := Skink_mem_byte(data, int64(0))
+        nb1 := Skink_mem_byte(data, int64(1))
+        nb2 := Skink_mem_byte(data, int64(2))
+        nb3 := Skink_mem_byte(data, int64(3))
+        nb4 := Skink_mem_byte(data, int64(4))
+        check(nb0 == 1 && nb1 == 0 && nb2 == 2 && nb3 == 0 && nb4 == 255,
+            "embedded NUL bytes survive the round trip")
 
         wsSendMask(&wc, 9, "heartbeat")
         op, data = wsRecv(&wc)
