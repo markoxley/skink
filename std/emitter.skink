@@ -898,6 +898,24 @@ fn isGlobalVarCG(cg: *CodeGen, name: string) -> bool {
     return false
 }
 
+// globalVarKeyCG resolves a possibly-bare global variable reference to its
+// actual registration key — the bare spelling, else the current-module-
+// qualified one — so callers can both detect the global AND load from the
+// correct `@key` symbol. Bare-only detection followed by bare-key loads
+// was the d331075 bug class (review 2026-12-14: two more sites).
+fn globalVarKeyCG(cg: *CodeGen, name: string) -> (string, bool) {
+    if mapStringStringHasKeyCG(cg.globalVarTypes, name) {
+        return name, true
+    }
+    if str.Len(cg.currentModule) > 0 {
+        qn := str.Concat(str.Concat(cg.currentModule, "."), name)
+        if mapStringStringHasKeyCG(cg.globalVarTypes, qn) {
+            return qn, true
+        }
+    }
+    return "", false
+}
+
 // markBorrowed marks a variable as borrowed (its address was taken via &var
 // or it was passed by pointer to another function). Borrowed variables are
 // not released at scope exit to avoid use-after-free.
@@ -6088,7 +6106,7 @@ fn callExprRetLLTypes(cg: *CodeGen, e: ast.Expr) -> []string {
     // types; shared by the variable/field/expression callee paths.
     if fnExpr.kind == ast.EX_IDENT {
         sv, isVar := lookupVar(cg, fnExpr.ident)
-        isG := mapStringStringHasKeyCG(cg.globalVarTypes, fnExpr.ident)
+        _, isG := globalVarKeyCG(cg, fnExpr.ident)
         if isVar || isG {
             // A variable shadows any like-named function; if it holds a
             // function value its type gives the returns.
@@ -8323,7 +8341,7 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
         if !hasFn {
             // A module-level variable holding a function value is not in
             // scopeVars — check the global table for a closure handle.
-            hasGvt := mapStringStringHasKeyCG(cg.globalVarTypes, fnExpr.ident)
+            gvtKey, hasGvt := globalVarKeyCG(cg, fnExpr.ident)
             if hasGvt {
                 ft := exprSkinkType(cg, fnExpr)
                 if ft.kind == checker.TK_NAMED {
@@ -8331,8 +8349,8 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
                 }
                 if ft.kind == checker.TK_FUNCTION {
                     retType, cparams := closureCallTypes(cg, ft)
-                    gvt := cg.globalVarTypes[fnExpr.ident]
-                    handleReg := emitLoad(cg, gvt, gvt, str.Concat("@", fnExpr.ident))
+                    gvt := cg.globalVarTypes[gvtKey]
+                    handleReg := emitLoad(cg, gvt, gvt, str.Concat("@", gvtKey))
                     args := []string{}
                     i := 0
                     for i < len(e.callArgs) {

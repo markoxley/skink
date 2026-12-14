@@ -1,0 +1,199 @@
+// File:    std/web/app.skink
+// Purpose: Fiber-style application object for std/web — moved in from
+//          skink-zilla (zilla_app) to complete the framework layer
+//          (review 2026-12-14 follow-up 6). App wraps Router + Server
+//          and adapts fn(*Ctx) handlers to types.Handler, applying
+//          middleware chains, route groups, and a static-file helper.
+//
+//          Web middleware (fn(fn(*Ctx)) -> fn(*Ctx)) is applied inside
+//          the route adapter at REQUEST time, so middleware registered
+//          after routes still wraps them — matching Fiber semantics.
+//          Router-level types.Middleware (registered via Use) is applied
+//          by std/web's ServeHTTP.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+module app
+
+import "std/str"
+import "std/errors"
+import "std/web/types"
+import "std/web/router"
+import "std/web/server"
+import "std/web/static"
+import "std/web/ctx"
+
+// Raw byte accessors for binary buffers — string indexing is
+// bounds-checked against strlen, which truncates at the first NUL byte.
+extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+
+
+// Canonical web-middleware signature — used verbatim (not via a named
+// alias) because cross-module fn-type aliases do not unify:
+//   fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)
+
+// App is the top-level web application.
+pub struct App {
+    R:      router.Router
+    Port:   int
+    srv:    server.Server
+    webMws: []fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)
+}
+
+// New creates an App on the given port.
+pub fn New(port: int) -> App {
+    var mws []fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)
+    return App{R: router.NewRouter(), Port: port, webMws: mws}
+}
+
+// mkAdapter wraps a web handler as a std/web types.Handler. The
+// returned closure reads a.webMws at request time so middleware order
+// is registration order regardless of route registration.
+fn mkAdapter(a: *App, h: fn(*ctx.Ctx)) -> types.Handler {
+    return fn(req: types.Request, res: *types.ResponseWriter) {
+        ctx := ctx.NewCtx(req, res)
+        var cur fn(*ctx.Ctx)
+        cur = h
+        for i := len(a.webMws) - 1; i >= 0; i = i - 1 {
+            cur = a.webMws[i](cur)
+        }
+        cur(&ctx)
+    }
+}
+
+// ---- routes -----------------------------------------------------------------------
+
+// Handle registers a method+pattern route.
+pub fn Handle(a: *App, method: string, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Handle(method, pattern, mkAdapter(a, h))
+}
+
+// Get registers a GET route.
+pub fn Get(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Get(pattern, mkAdapter(a, h))
+}
+
+// Post registers a POST route.
+pub fn Post(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Post(pattern, mkAdapter(a, h))
+}
+
+// Put registers a PUT route.
+pub fn Put(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Put(pattern, mkAdapter(a, h))
+}
+
+// Delete registers a DELETE route.
+pub fn Delete(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Delete(pattern, mkAdapter(a, h))
+}
+
+// Patch registers a PATCH route.
+pub fn Patch(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Handle("PATCH", pattern, mkAdapter(a, h))
+}
+
+// Options registers an OPTIONS route.
+pub fn Options(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Handle("OPTIONS", pattern, mkAdapter(a, h))
+}
+
+// Head registers a HEAD route.
+pub fn Head(a: *App, pattern: string, h: fn(*ctx.Ctx)) {
+    a.R.Handle("HEAD", pattern, mkAdapter(a, h))
+}
+
+// Use registers a std/web middleware — it runs inside ServeHTTP for
+// every request (use this for types.Middleware-typed middleware such
+// as the bundled CORS/rate-limit adapters).
+pub fn Use(a: *App, mw: types.Middleware) {
+    a.R.Use(mw)
+}
+
+// UseWeb registers skink-zilla middleware (fn(*Ctx) wrappers); applied
+// inside the adapter at request time.
+pub fn UseWeb(a: *App, mw: fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)) {
+    a.webMws = append(a.webMws, mw)
+}
+
+// ---- groups ------------------------------------------------------------------------
+
+// Group is a prefix-scoped route view; group middleware only wraps
+// routes registered through the group.
+pub struct Group {
+    app:    *App
+    prefix: string
+    mws:    []fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)
+}
+
+// Group creates a route group at prefix (e.g. Group(app, "/api")).
+pub fn GroupAt(a: *App, prefix: string) -> Group {
+    var mws []fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)
+    return Group{app: a, prefix: prefix, mws: mws}
+}
+
+// GroupUse attaches middleware to the group only. Register it before
+// the group's routes — group middleware is bound at registration.
+pub fn GroupUse(g: *Group, mw: fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)) {
+    g.mws = append(g.mws, mw)
+}
+
+// GroupHandle registers method+pattern inside the group.
+pub fn GroupHandle(g: *Group, method: string, pattern: string, h: fn(*ctx.Ctx)) {
+    var cur fn(*ctx.Ctx)
+    cur = h
+    for i := len(g.mws) - 1; i >= 0; i = i - 1 {
+        cur = g.mws[i](cur)
+    }
+    g.app.R.Handle(method, str.Concat(g.prefix, pattern), mkAdapter(g.app, cur))
+}
+
+// GroupGet/GroupPost/GroupPut/GroupDelete/GroupPatch are verb helpers.
+pub fn GroupGet(g: *Group, pattern: string, h: fn(*ctx.Ctx)) {
+    GroupHandle(g, "GET", pattern, h)
+}
+pub fn GroupPost(g: *Group, pattern: string, h: fn(*ctx.Ctx)) {
+    GroupHandle(g, "POST", pattern, h)
+}
+pub fn GroupPut(g: *Group, pattern: string, h: fn(*ctx.Ctx)) {
+    GroupHandle(g, "PUT", pattern, h)
+}
+pub fn GroupDelete(g: *Group, pattern: string, h: fn(*ctx.Ctx)) {
+    GroupHandle(g, "DELETE", pattern, h)
+}
+pub fn GroupPatch(g: *Group, pattern: string, h: fn(*ctx.Ctx)) {
+    GroupHandle(g, "PATCH", pattern, h)
+}
+
+// ---- static ------------------------------------------------------------------------
+
+// Static serves files from dir under the URL prefix (e.g.
+// Static(app, "/static", "./public")).
+pub fn Static(a: *App, prefix: string, dir: string) {
+    h := static.FileServer(dir)
+    a.R.Get(str.Concat(prefix, "/*"), h)
+}
+
+// ---- serve --------------------------------------------------------------------------
+
+// Listen starts the HTTP server (blocking).
+pub fn Listen(a: *App) -> errors.Error {
+    a.srv = server.NewServer(a.Port, &a.R)
+    return a.srv.ListenAndServe()
+}
+
+// ListenTLS starts HTTPS (blocking).
+pub fn ListenTLS(a: *App, certFile: string, keyFile: string) -> errors.Error {
+    a.srv = server.NewServer(a.Port, &a.R)
+    return a.srv.ListenAndServeTLS(certFile, keyFile)
+}
+
+// ServerPtr exposes the underlying std/web server (for SetLimits, TLS
+// SNI, Shutdown).
+pub fn ServerPtr(a: *App) -> *server.Server {
+    return &a.srv
+}
