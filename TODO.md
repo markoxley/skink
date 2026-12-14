@@ -18,11 +18,16 @@ Each of these must be implemented in the standard library. If they require a cha
 
 The std library exists in three copies that are out of sync:
 
+> **HISTORICAL — layout removed 2026-12.** This section describes the
+> pre-remediation mirror layout. `bootstrap-home/` and `lib/` no longer
+> exist; there is a single `std/` tree and a pinned stage-0 download.
+> The checked items below are kept as a completion record only.
+
 | Copy | Purpose | Issues |
 |---|---|---|
 | `std/` | Working copy; used by `run_tests.sh` | Missing `writer.skink`, `strconv_test.skink` |
-| `bootstrap-home/std/` | Builds the compiler; installed to system | Missing `web/tmpl.skink`, `web/types.skink`, `web/web_test.skink` |
-| `lib/std/` | Stale legacy — not referenced anywhere | Missing ~15 files; `lib/runtime/` missing `net_rt.c`, `panic_rt.c` |
+| ~~`bootstrap-home/std/`~~ (removed) | Builds the compiler; installed to system | Missing `web/tmpl.skink`, `web/types.skink`, `web/web_test.skink` |
+| ~~`lib/std/`~~ (removed) | Stale legacy — not referenced anywhere | Missing ~15 files; `lib/runtime/` missing `net_rt.c`, `panic_rt.c` |
 
 - [x] Copy `writer.skink` from `bootstrap-home/std/` into `std/` (std/io.skink imports std/writer) — already present
 - [x] Copy `strconv_test.skink` from `bootstrap-home/std/` into `std/`

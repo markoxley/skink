@@ -9,7 +9,7 @@ This document lists the concrete steps required to address the production-blocki
 These issues cause crashes, silent miscompilation, or fundamental language features to fail.
 
 ### 1. Implement slice expressions in the emitter
-**Where:** `std/emitter.skink` lines 4632-4637 (also mirror to `bootstrap-home/std/emitter.skink`)
+**Where:** `std/emitter.skink` lines 4632-4637 (the `bootstrap-home/` mirror referenced here no longer exists — removed 2026-12)
 
 **Problem:** `arr[low:high]`, `arr[:high]`, and `arr[low:]` are parsed but the emitter is a stub that returns the original array unchanged.
 
@@ -360,8 +360,14 @@ content, and checks deletion.
 2. Add an iteration/depth limit to detect worst-case behavior.
 3. Add tests with sorted, reverse-sorted, and adversarial inputs.
 
-### 30. Keep `std/` and `bootstrap-home/std/` in sync
+### 30. Keep `std/` and `bootstrap-home/std/` in sync — OBSOLETE (layout removed)
 **Where:** `Makefile`, `materialize_bootstrap_home.sh`
+
+**RESOLUTION 2026-12:** the `bootstrap-home/` mirror was removed entirely;
+the bootstrap chain builds from a single `std/` tree with a pinned
+stage-0 compiler download, so there is nothing left to keep in sync.
+This item is retained only as historical record — do not follow the
+steps below.
 
 **Problem:** The compiler is bootstrapped from `bootstrap-home/std/`, which can diverge from `std/`.
 

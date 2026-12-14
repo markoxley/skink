@@ -5,6 +5,13 @@
 //          a sliding window; beyond `max` in `windowSecs` the wrapped
 //          handler is short-circuited with 429 + Retry-After. The map
 //          of counters is mutex-guarded (handlers run per-connection).
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
 module ratelimit
 
 import "std/str"

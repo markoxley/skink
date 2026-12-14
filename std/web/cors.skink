@@ -5,6 +5,13 @@
 //          credentials flag, and preflight max-age. OPTIONS
 //          preflight requests are answered directly; normal requests
 //          get Access-Control-* headers injected on the response.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
 module cors
 
 import "std/str"

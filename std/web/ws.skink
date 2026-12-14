@@ -8,6 +8,13 @@
 //          (client→server masked, server→client unmasked), and both
 //          plain-TCP and TLS connections are supported through the
 //          (conn, ssl) pair the server hands to the hijack callback.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
 module ws
 
 import "std/str"
@@ -236,14 +243,46 @@ fn acceptKey(key: string) -> string {
 // been written — it owns the loop from there (call Read, respond,
 // Close when done). Returns the handler's validation error, if any.
 pub fn Upgrade(req: types.Request, res: *types.ResponseWriter, handler: fn(*Conn)) -> errors.Error {
+    // RFC 6455 §4.2.1 validation — the handshake is only well-formed when
+    // every one of these holds; rejecting early avoids hijacking a
+    // connection whose peer never spoke WebSocket at all (review
+    // 2026-12-14: previously only Upgrade/Key presence was checked).
+    if !str.Equal(req.Method(), "GET") {
+        return errors.New("ws: handshake method must be GET")
+    }
     if !str.Equal(str.ToLower(req.Header("Upgrade")), "websocket") {
         return errors.New("ws: missing Upgrade header")
+    }
+    // Connection is a token list — must contain "upgrade" among them.
+    connHdr := str.ToLower(req.Header("Connection"))
+    hasUpgradeToken := false
+    for tok in str.Split(connHdr, ",") {
+        if str.Equal(str.Trim(tok), "upgrade") {
+            hasUpgradeToken = true
+        }
+    }
+    if !hasUpgradeToken {
+        return errors.New("ws: Connection header lacks Upgrade token")
+    }
+    if !str.Equal(str.Trim(req.Header("Sec-WebSocket-Version")), "13") {
+        return errors.New("ws: only Sec-WebSocket-Version 13 is supported")
     }
     key := req.Header("Sec-WebSocket-Key")
     if str.Len(key) == 0 {
         return errors.New("ws: missing Sec-WebSocket-Key")
     }
-    accept := acceptKey(str.Trim(key))
+    // The key must be base64 decoding to exactly 16 bytes. base64.Decode
+    // is NUL-fragile for length measurement, so the shape check is on the
+    // encoded form: 16 bytes encode as 24 chars ending "==".
+    trimmed := str.Trim(key)
+    if str.Len(trimmed) != 24 || !str.EndsWith(trimmed, "==") {
+        return errors.New("ws: Sec-WebSocket-Key is not a 16-byte base64 value")
+    }
+    _, derr := base64.Decode(trimmed)
+    if str.Len(derr.message) > 0 {
+        return errors.New("ws: Sec-WebSocket-Key is not valid base64")
+    }
+    accept := acceptKey(trimmed)
 
     // The hijack callback writes the 101 and runs the handler.
     cb := fn(conn: net.Connection, ssl: int64, buffered: string, bufferedLen: int) {

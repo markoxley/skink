@@ -592,3 +592,55 @@ pub fn TestTensorStrideSafety() {
     ttExpectPanic(ttPoolZeroStride, "MaxPool2D stride 0")
     ttExpectPanic(ttConvBigKernel, "Conv2D kernel > input")
 }
+
+// TestEigenvaluesRepeatedDefective guards the review finding that
+// repeated-eigenvalue matrices spuriously errored as "complex": a dense
+// matrix similar to a Jordan block (repeated eigenvalue 2, plus 5) must
+// converge to real eigenvalues under exceptional shifting. Constructed
+// as M * J * inv(M) with J = diag-blocks [[2,1,0],[0,2,0],[0,0,5]] and a
+// well-conditioned invertible M.
+pub fn TestEigenvaluesRepeatedDefective() {
+    // Dense similarity: M = [[1,2,3],[0,1,4],[5,6,0]] (det 1),
+    // J = Jordan-ish diag-blocks [[2,1,0],[0,2,0],[0,0,5]] — defective
+    // repeated eigenvalue 2 plus simple eigenvalue 5. A = M J M^-1 is
+    // fully dense (integer-valued, computed offline):
+    //   [[-23, 21, 5], [-60, 50, 12], [100, -75, -18]]
+    a := tensor.Zeros([3, 3])
+    a.Set([0, 0], -23.0)
+    a.Set([0, 1], 21.0)
+    a.Set([0, 2], 5.0)
+    a.Set([1, 0], -60.0)
+    a.Set([1, 1], 50.0)
+    a.Set([1, 2], 12.0)
+    a.Set([2, 0], 100.0)
+    a.Set([2, 1], -75.0)
+    a.Set([2, 2], -18.0)
+    vals, err := tensor.Eigenvalues(a)
+    testing.AssertEqualString("", err.message, "repeated eigenvalues must not error")
+    if err.message == "" {
+        // Defective eigenvalues are ill-conditioned by nature — the
+        // similarity condition number amplifies rounding — so the
+        // tolerance is looser than for simple spectra.
+        testing.AssertTrue(math.Abs(vals.data[0] - 2.0) < 1.0e-3, "smallest eigenvalue 2")
+        testing.AssertTrue(math.Abs(vals.data[1] - 2.0) < 1.0e-3, "repeated eigenvalue 2")
+        testing.AssertTrue(math.Abs(vals.data[2] - 5.0) < 1.0e-3, "largest eigenvalue 5")
+    }
+}
+
+// TestEigenvaluesErrorReturnsEmptyTensor guards the review finding that
+// error paths returned the INPUT tensor — plausible wrong data for a
+// caller ignoring the error. Error results must be rank-0 empty.
+pub fn TestEigenvaluesErrorReturnsEmptyTensor() {
+    // Non-square input errors.
+    bad := tensor.Zeros([2, 3])
+    r, err := tensor.Eigenvalues(bad)
+    testing.AssertTrue(str.Len(err.message) > 0, "non-square errors")
+    testing.AssertEqualInt(0, r.rank, "error tensor is rank-0 empty")
+    // Genuinely complex eigenvalues (rotation matrix) also return empty.
+    rot := tensor.Zeros([2, 2])
+    rot.Set([0, 1], -1.0)
+    rot.Set([1, 0], 1.0)
+    r2, err2 := tensor.Eigenvalues(rot)
+    testing.AssertTrue(str.Len(err2.message) > 0, "rotation errors (complex pair)")
+    testing.AssertEqualInt(0, r2.rank, "complex-error tensor is rank-0 empty")
+}

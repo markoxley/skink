@@ -8,6 +8,13 @@
 //
 //          Binary safety: part bodies may contain NUL bytes, so Part
 //          keeps data + explicit length rather than relying on strlen.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
 module upload
 
 import "std/str"

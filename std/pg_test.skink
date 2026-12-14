@@ -595,8 +595,8 @@ fn scramServe(conn: *net.Connection) -> bool {
 // endianness-sensitive so the test proves wire decoding rather than
 // accidental pass-through.
 fn sendBinaryRowSet(conn: *net.Connection) {
-    names := []string{"b", "i2", "i4", "i8", "f4", "f8", "ba", "d", "t", "ts"}
-    types := []int{16, 21, 23, 20, 700, 701, 17, 1082, 1083, 1114}
+    names := []string{"b", "i2", "i4", "i8", "f4", "f8", "ba", "d", "t", "ts", "fnan", "finf", "fninf"}
+    types := []int{16, 21, 23, 20, 700, 701, 17, 1082, 1083, 1114, 701, 701, 701}
     ncols := len(names)
 
     body := libc.calloc(2048, 1)
@@ -691,6 +691,36 @@ fn sendBinaryRowSet(conn: *net.Connection) {
     mw32(rb, rp, 8)
     rp = rp + 4
     mw64(rb, rp, int64(762525296250000))
+    rp = rp + 8
+
+    // float8 NaN (7ff8000000000000) — must decode as NaN, never 0.0.
+    mw32(rb, rp, 8)
+    rp = rp + 4
+    mwByte(rb, rp, 127)
+    mwByte(rb, rp + 1, 248)
+    for z2 := 2; z2 < 8; z2 = z2 + 1 {
+        mwByte(rb, rp + z2, 0)
+    }
+    rp = rp + 8
+
+    // float8 +Inf (7ff0000000000000).
+    mw32(rb, rp, 8)
+    rp = rp + 4
+    mwByte(rb, rp, 127)
+    mwByte(rb, rp + 1, 240)
+    for z3 := 2; z3 < 8; z3 = z3 + 1 {
+        mwByte(rb, rp + z3, 0)
+    }
+    rp = rp + 8
+
+    // float8 -Inf (fff0000000000000).
+    mw32(rb, rp, 8)
+    rp = rp + 4
+    mwByte(rb, rp, 255)
+    mwByte(rb, rp + 1, 240)
+    for z4 := 2; z4 < 8; z4 = z4 + 1 {
+        mwByte(rb, rp + z4, 0)
+    }
     rp = rp + 8
 
     mockSend(conn, 68, rb, rp) // 'D'
@@ -2202,7 +2232,7 @@ pub fn TestBinaryResultDecoding() {
     r, err := c.QueryParamsBinary("SELECT binary row", params)
     testing.AssertNoError(err.Error(), "binary query")
     testing.AssertEqualInt(1, r.RowCount(), "one binary row")
-    testing.AssertEqualInt(10, r.ColumnCount(), "ten binary columns")
+    testing.AssertEqualInt(13, r.ColumnCount(), "thirteen binary columns")
     testing.AssertEqualInt(1, r.ColumnFormat(0), "column binary format")
     testing.AssertEqualBool(true, r.ValueBool(0, 0), "binary bool")
     testing.AssertEqualInt(4660, r.ValueInt(0, 1), "binary int2")
@@ -2221,6 +2251,25 @@ pub fn TestBinaryResultDecoding() {
     testing.AssertEqualString("2024-02-29", r.Value(0, 7), "binary date")
     testing.AssertEqualString("12:34:56.25", r.Value(0, 8), "binary time")
     testing.AssertEqualString("2024-02-29 12:34:56.25", r.Value(0, 9), "binary timestamp")
+    // Review 2026-12-14: NaN/±Inf must decode faithfully, never as 0.0.
+    // NaN != NaN is the portable NaN test; the infinities compare exactly.
+    nanV := r.ValueFloat(0, 10)
+    testing.AssertTrue(!(nanV == nanV), "binary float8 NaN decodes as NaN")
+    pinf := r.ValueFloat(0, 11)
+    testing.AssertTrue(pinf > 1.0e308, "binary float8 +Inf is huge positive")
+    testing.AssertTrue(pinf == pinf, "+Inf equals itself")
+    ninf := r.ValueFloat(0, 12)
+    testing.AssertTrue(ninf < -1.0e308, "binary float8 -Inf is huge negative")
+    testing.AssertTrue(pinf + ninf != pinf + ninf, "+Inf + -Inf is NaN")
+    // Review 2026-12-14: ValueBytes on a non-bytea binary column returns
+    // the RAW wire bytes with the wire length — not the decoded text.
+    // Column 2 is int4 -123456: big-endian wire bytes FF FE 1D C0.
+    iw, iwlen := r.ValueBytes(0, 2)
+    testing.AssertEqualInt(4, iwlen, "int4 wire length 4")
+    testing.AssertEqualInt(255, Skink_mem_byte(iw, int64(0)), "int4 wire byte 0")
+    testing.AssertEqualInt(254, Skink_mem_byte(iw, int64(1)), "int4 wire byte 1")
+    testing.AssertEqualInt(29, Skink_mem_byte(iw, int64(2)), "int4 wire byte 2")
+    testing.AssertEqualInt(192, Skink_mem_byte(iw, int64(3)), "int4 wire byte 3")
     c.Close()
     waitMock(before)
     sawBinaryRequest := false

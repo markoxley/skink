@@ -34,10 +34,60 @@ pub fn TestUpgradeRejectsMissingKey() {
 pub fn TestUpgradeAccepts() {
     hdrs := make(map[string]string)
     hdrs["upgrade"] = "websocket"
+    hdrs["connection"] = "Upgrade"
+    hdrs["sec-websocket-version"] = "13"
     hdrs["sec-websocket-key"] = "dGhlIHNhbXBsZSBub25jZQ=="
     req := types.NewRequest("GET", "/ws", "", hdrs, "")
     w := types.NewResponseWriter()
     err := ws.Upgrade(req, w, fn(c: *ws.Conn) {})
     testing.AssertTrue(str.Len(err.message) == 0, "valid upgrade accepted")
     testing.AssertTrue(w.Hijacked(), "writer hijacked")
+}
+
+// TestUpgradeValidationRFC6455 guards the review 2026-12-14 hardening:
+// every RFC 6455 §4.2.1 handshake requirement is enforced — method,
+// Connection token, version, and key format — not just header presence.
+pub fn TestUpgradeValidationRFC6455() {
+    mkreq := fn(method: string, conn: string, version: string, key: string) -> types.Request {
+        hdrs := make(map[string]string)
+        hdrs["Upgrade"] = "websocket"
+        if str.Len(conn) > 0 {
+            hdrs["Connection"] = conn
+        }
+        if str.Len(version) > 0 {
+            hdrs["Sec-WebSocket-Version"] = version
+        }
+        if str.Len(key) > 0 {
+            hdrs["Sec-WebSocket-Key"] = key
+        }
+        return types.NewRequest(method, "/ws", "", hdrs, "")
+    }
+    goodKey := "dGhlIHNhbXBsZSBub25jZQ=="
+    // Baseline: fully-valid handshake is accepted (hijack arranged).
+    w0 := types.NewResponseWriter()
+    e0 := ws.Upgrade(mkreq("GET", "Upgrade", "13", goodKey), w0, fn(c: *ws.Conn) {})
+    testing.AssertEqualString("", e0.message, "valid handshake accepted")
+    // POST must be rejected.
+    w1 := types.NewResponseWriter()
+    e1 := ws.Upgrade(mkreq("POST", "Upgrade", "13", goodKey), w1, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(e1.message) > 0, "POST rejected")
+    // Connection header without the upgrade token rejected.
+    w2 := types.NewResponseWriter()
+    e2 := ws.Upgrade(mkreq("GET", "keep-alive", "13", goodKey), w2, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(e2.message) > 0, "missing Connection token rejected")
+    // Token list containing upgrade among others is fine.
+    w3 := types.NewResponseWriter()
+    e3 := ws.Upgrade(mkreq("GET", "keep-alive, Upgrade", "13", goodKey), w3, fn(c: *ws.Conn) {})
+    testing.AssertEqualString("", e3.message, "token list with upgrade accepted")
+    // Wrong version rejected.
+    w4 := types.NewResponseWriter()
+    e4 := ws.Upgrade(mkreq("GET", "Upgrade", "12", goodKey), w4, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(e4.message) > 0, "version 12 rejected")
+    // Truncated/garbage keys rejected.
+    w5 := types.NewResponseWriter()
+    e5 := ws.Upgrade(mkreq("GET", "Upgrade", "13", "tooshort"), w5, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(e5.message) > 0, "short key rejected")
+    w6 := types.NewResponseWriter()
+    e6 := ws.Upgrade(mkreq("GET", "Upgrade", "13", "not!valid!base64!!!!!=="), w6, fn(c: *ws.Conn) {})
+    testing.AssertTrue(str.Len(e6.message) > 0, "invalid base64 key rejected")
 }

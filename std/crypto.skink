@@ -114,6 +114,9 @@ pub fn Sha1Hex(data: string) -> string {
 // the 32-byte raw digest. data may contain NUL bytes — Sha256 uses
 // strlen and silently hashes only the prefix (VULN-22).
 pub fn Sha256Bytes(data: string, dataLen: int) -> string {
+    if dataLen < 0 {
+        panic("Sha256Bytes: negative length")
+    }
     out := libc.malloc(32)
     SHA256(data, dataLen, out)
     return out
@@ -140,6 +143,9 @@ pub fn Sha256Hex(data: string) -> string {
 // the 64-byte raw digest. data may contain NUL bytes — unlike the legacy
 // strlen-based Sha512 wrapper, this explicit-length form is byte-exact.
 pub fn Sha512Bytes(data: string, dataLen: int) -> string {
+    if dataLen < 0 {
+        panic("Sha512Bytes: negative length")
+    }
     out := libc.malloc(64)
     SHA512(data, dataLen, out)
     return out
@@ -165,16 +171,28 @@ pub fn Sha512Hex(data: string) -> string {
 // message buffers — both may contain NUL bytes (VULN-22). Key-derived
 // intermediate buffers are wiped with OPENSSL_cleanse before freeing.
 pub fn HmacSha256Bytes(key: string, keyLen: int, message: string, msgLen: int) -> string {
+    if keyLen < 0 || msgLen < 0 {
+        panic("HmacSha256Bytes: negative length")
+    }
     blockSize := 64
+    keyOwned := false
     // If key is longer than block size, hash it down to 32 bytes
     if keyLen > blockSize {
         key = Sha256Bytes(key, keyLen)
         keyLen = 32
+        keyOwned = true
     }
 
     // Pad key to block size with zeros
     paddedKey := libc.calloc(blockSize, 1)
     libc.memcpy(paddedKey, key, keyLen)
+    if keyOwned {
+        // The shortened key is key-derived secret material. It has been
+        // copied into paddedKey, so wipe and release the temporary now —
+        // the same discipline HmacSha512Bytes already followed.
+        OPENSSL_cleanse(key, int64(32))
+        libc.free(key)
+    }
 
     // Create inner and outer padding keys (ipad=0x36, opad=0x5c)
     ipad := libc.calloc(blockSize, 1)
@@ -235,6 +253,9 @@ pub fn HmacSha256(key: string, message: string) -> string {
 // key-derived intermediate buffer is wiped with OPENSSL_cleanse before
 // freeing.
 pub fn HmacSha512Bytes(key: string, keyLen: int, message: string, msgLen: int) -> string {
+    if keyLen < 0 || msgLen < 0 {
+        panic("HmacSha512Bytes: negative length")
+    }
     blockSize := 128
     digestLen := 64
     keyOwned := false
@@ -369,6 +390,15 @@ pub fn Pbkdf2Sha512(password: string, salt: string, iterations: int, keyLen: int
 // terminated at index n (one extra byte allocated) so accidental strlen
 // use can never read out of bounds, but the terminator is NOT part of
 // the random output.
+//
+// EMPTY-SENTINEL TRAP: do NOT test for CSPRNG failure with `raw == ""` —
+// Skink string equality is strcmp-based, so a perfectly valid buffer
+// whose first byte is NUL (probability ~1/256 per call) compares equal
+// to "" and looks like a failure. This exact bug broke session creation
+// in web/auth (fixed 4283453). If you need textual output with an
+// unambiguous empty sentinel, use RandomHex; if you need the binary
+// form, there is no in-band failure signal — RAND_bytes failure is
+// vanishingly rare and the empty return exists only for n <= 0.
 pub fn RandomBytes(n: int) -> string {
     if n <= 0 {
         return ""

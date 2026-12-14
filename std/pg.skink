@@ -468,8 +468,16 @@ pub struct Result {
     // length. For binary-format columns the bytes may contain NULs; callers
     // must use the returned length rather than string length. Text-format
     // bytea remains hex encoded here and can be decoded with DecodeBytea.
+    // The bytes are the RAW wire representation — binary integers/floats/
+    // temporals in network byte order, NOT the decoded text Value() gives.
+    // (An earlier version paired the decoded text with the wire length,
+    // corrupting every binary column except bytea — review 2026-12-14.)
     pub fn ValueBytes(self: Result, row: int, col: int) -> (string, int) {
-        return self.Value(row, col), self.ValueLen(row, col)
+        if row < 0 || col < 0 || row >= self.nrows || col >= self.ncols {
+            return "", 0
+        }
+        idx := row * self.ncols + col
+        return self.values[idx], self.ValueLen(row, col)
     }
 
     // ValueInt decodes the value at (row, col) as a 32-bit integer
@@ -573,7 +581,15 @@ fn decodeBinaryFloat(data: string, n: int) -> float {
             return sign * float(frac) * math.Pow(2.0, -149.0)
         }
         if exp == 255 {
-            return 0.0 // NaN/infinity have no ordinary float ordering contract here
+            // NaN and ±infinity are legitimate Postgres float4 values —
+            // decode them faithfully. Silently returning 0.0 here corrupted
+            // data (review 2026-12-14).
+            if frac == int64(0) {
+                z := 0.0
+                return sign * 1.0 / z
+            }
+            z := 0.0
+            return z / z
         }
         return sign * (1.0 + float(frac) / 8388608.0) * math.Pow(2.0, float(exp - 127))
     }
@@ -589,7 +605,12 @@ fn decodeBinaryFloat(data: string, n: int) -> float {
             return sign * float(frac) * math.Pow(2.0, -1074.0)
         }
         if exp == 2047 {
-            return 0.0
+            if frac == int64(0) {
+                z := 0.0
+                return sign * 1.0 / z
+            }
+            z := 0.0
+            return z / z
         }
         return sign * (1.0 + float(frac) / 4503599627370496.0) * math.Pow(2.0, float(exp - 1023))
     }

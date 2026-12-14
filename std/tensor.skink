@@ -646,17 +646,24 @@ fn eigenSortAscending(vals: []float) {
 // iteration does not converge, the error is non-empty; Eigenvalues never
 // panics for those mathematical inputs.
 //
+// eigenErrorResult is the tensor returned alongside every Eigenvalues
+// error: a rank-0 empty tensor. Returning the input matrix would hand a
+// caller that ignores the error plausible-looking but meaningless data.
+fn eigenErrorResult() -> Tensor {
+    return Tensor{}
+}
+
 // Numerical method: a real shifted QR iteration with Wilkinson shifts.
 // The implementation deliberately does not expose or synthesize complex
 // eigenvalues — matrices whose Schur form would require a complex pair
 // produce an error instead, as documented above.
 pub fn Eigenvalues(t: Tensor) -> (Tensor, errors.Error) {
     if t.rank != 2 || t.shape[0] != t.shape[1] {
-        return t, errors.New("Eigenvalues: matrix must be square")
+        return eigenErrorResult(), errors.New("Eigenvalues: matrix must be square")
     }
     n := t.shape[0]
     if n <= 0 {
-        return t, errors.New("Eigenvalues: matrix must be non-empty")
+        return eigenErrorResult(), errors.New("Eigenvalues: matrix must be non-empty")
     }
 
     // Work on a copy: QR iteration is a similarity transformation and is
@@ -688,7 +695,7 @@ pub fn Eigenvalues(t: Tensor) -> (Tensor, errors.Error) {
             continue
         }
         if iterations >= maxIterations {
-            return t, errors.New("Eigenvalues: QR iteration did not converge; matrix may have complex eigenvalues")
+            return eigenErrorResult(), errors.New("Eigenvalues: QR iteration did not converge; matrix may have complex eigenvalues")
         }
 
         // Wilkinson shift from the trailing 2x2 block. When that block's
@@ -710,6 +717,22 @@ pub fn Eigenvalues(t: Tensor) -> (Tensor, errors.Error) {
                 shift = lam1
             } else {
                 shift = lam2
+            }
+        }
+        // Exceptional shift: after 20 iterations without deflation the
+        // Wilkinson shift is stagnating — classic for repeated or
+        // defective eigenvalues, where the unshifted subdiagonal decays
+        // linearly at best. LAPACK's hqr family has used exceptional
+        // shifts for exactly this since the 1970s: a crude magnitude-
+        // scaled shift breaks the symmetry the iteration is stuck on.
+        // The alternating-sign perturbation prevents locking onto a
+        // single wrong shift permanently.
+        if iterations > 0 && iterations - (iterations / 20) * 20 == 0 {
+            mag := math.Max(1.0e-10, math.Abs(a11) + math.Abs(a22))
+            if (iterations / 20) - ((iterations / 20) / 2) * 2 == 0 {
+                shift = a22 + 0.5 * mag
+            } else {
+                shift = a22 - 0.5 * mag
             }
         }
 
@@ -752,7 +775,7 @@ pub fn Eigenvalues(t: Tensor) -> (Tensor, errors.Error) {
         disc := trace*trace - 4.0*det
         tol := 1.0e-12 * math.Max(1.0, math.Max(math.Abs(trace), math.Abs(det)))
         if disc < 0.0 - tol {
-            return t, errors.New("Eigenvalues: complex eigenvalues are not supported")
+            return eigenErrorResult(), errors.New("Eigenvalues: complex eigenvalues are not supported")
         }
         if disc < 0.0 {
             disc = 0.0
