@@ -1024,6 +1024,19 @@ fn loadFile(r: *Resolver, filePath: string) {
 // Resolve is the public entry point: given a root source file and the
 // standard-library search root, it loads all transitive imports and
 // returns the merged list of qualified top-level declarations.
+// ResolveModImportPath resolves a third-party `mod/<owner>/<repo>[@version]`
+// import path through the project's manifest and the local scales package
+// cache — the same resolution Resolve performs internally for every import.
+// Standalone tools that mirror the resolver's search order (e.g. the LSP's
+// go-to-definition and completion path lookup) use this instead of
+// duplicating the cache-layout and version-selection logic. Returns "" when
+// the package cannot be resolved from any known cache root.
+pub fn ResolveModImportPath(importPath: string, baseDir: string, searchRoot: string) -> string {
+    r := Resolver{}
+    r.searchRoot = str.Replace(searchRoot, "\\", "/")
+    return resolveModImport(&r, importPath, baseDir)
+}
+
 pub fn Resolve(entry: string, searchRoot: string) -> ([]ast.Stmt, []string) {
     r := Resolver{}
     r.files = []FileInfo{}

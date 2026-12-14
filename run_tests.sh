@@ -51,9 +51,13 @@ fi
 COV_ARGS=()
 COVERAGE_DIR="${SKINK_COVERAGE_DIR:-$SCRIPT_DIR/coverage}"
 COVERAGE_RAW="$COVERAGE_DIR/raw"
+# Instrumented compiles run the extra coverage pre-pass and emit more IR;
+# the largest suites need more than the normal 240s budget.
+COMPILE_TIMEOUT=240
 cov_fail=0
 if [ "${SKINK_COV:-0}" = "1" ]; then
     COV_ARGS=(-cov)
+    COMPILE_TIMEOUT="${SKINK_COV_COMPILE_TIMEOUT:-600}"
     mkdir -p "$COVERAGE_RAW"
     rm -f "$COVERAGE_RAW"/*.skinkcov
     echo "Coverage mode: instrumenting tests into $COVERAGE_RAW"
@@ -87,7 +91,7 @@ for test_file in $test_files; do
 
     if [ "$module_name" = "main" ]; then
         # Standalone test program: compile and run directly.
-        compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 240 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$test_file" 2>&1)
+        compile_output=$(SKINK_HOME="$SKINK_HOME" timeout "$COMPILE_TIMEOUT" "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$test_file" 2>&1)
         compile_rc=$?
         if [ $compile_rc -ne 0 ]; then
             compile_fail=$((compile_fail + 1))
@@ -178,7 +182,7 @@ for test_file in $test_files; do
     } > "$main_file"
 
     # Compile the test
-    compile_output=$(SKINK_HOME="$SKINK_HOME" timeout 240 "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$main_file" 2>&1)
+    compile_output=$(SKINK_HOME="$SKINK_HOME" timeout "$COMPILE_TIMEOUT" "$SKINK_BIN" "${COV_ARGS[@]}" -o "$RESULTS_DIR/${slug}_bin" "$main_file" 2>&1)
     compile_rc=$?
 
     if [ $compile_rc -ne 0 ]; then
