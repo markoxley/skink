@@ -155,15 +155,16 @@ not project policy.
   for saturated CI runners, not a masking of a compiler regression —
   self-compile time is unchanged (~8-10 min on the bootstrap linear-scan
   checker, see AGENTS.md). Shortening it reintroduces spurious CI kills.
-- **Windows signal handling: Wine verification — PROPOSED accept.**
-  The signal-keywords tests pass under Wine; the code paths are the
-  documented Win32 console-control APIs. Correction to the original
-  record: CI does NOT cover Windows natively — every job in
-  `.github/workflows/ci.yml` runs on `ubuntu-latest` and Windows is
-  cross-compiled only, never executed. Wine is therefore the ONLY
-  execution evidence that exists. Whether that suffices is genuinely
-  Mark's call: the alternatives are a real Windows machine/VM run or
-  accepting the gap explicitly.
+- **Windows signal handling: Wine verification — RATIFIED by Mark
+  2026-12-14, with caveat.** Wine evidence is accepted: the
+  signal-keywords tests pass under Wine and the code paths are the
+  documented Win32 console-control APIs. CAVEAT, per Mark's instruction:
+  this acceptance stands only until a real-hardware/VM Windows run is
+  possible — CI does NOT cover Windows natively (every job in
+  `.github/workflows/ci.yml` is `ubuntu-latest`; Windows is
+  cross-compiled, never executed), so Wine remains the only execution
+  evidence. The caveat must stay visible in the documentation until a
+  real Windows pass exists.
 - **PBKDF2-HMAC-SHA512 vectors — PROPOSED..** RFC 7914 publishes no SHA-512 vectors,
   so the tests use independently generated vectors cross-checked against
   OpenSSL's own `PKCS5_PBKDF2_HMAC` output — the implementation under
@@ -182,9 +183,12 @@ not project policy.
   skink-tts, skink-stt, skink-vox, skink-nest, skink-uuid).** Now that
   the move-ins are complete — including the zilla framework layer
   (app/ctx/authz) the first pass dropped — the external repos are
-  historical. PROPOSED: archived, not deleted — their git history is the
-  provenance record. The archiving itself has NOT happened and remains
-  Mark's button to press. New work happens in-tree.
+  historical. **RATIFIED and EXECUTED 2026-12-14:** skink-zilla,
+  skink-audio, skink-tts, skink-stt, skink-vox, skink-nest, and
+  skink-uuid are archived on GitHub (read-only, history preserved as
+  the provenance record) — verified via the GitHub API. skink-cv is
+  deliberately NOT archived (see the OpenCV entry). New work happens
+  in-tree.
 - **skink-uuid vs std/uuid — PROPOSED superseded.** Corrected comparison
   (the original record understated std): `std/uuid.skink` already exports
   `NewV1` through `NewV8` plus parsing and exact-format validation — it
@@ -238,10 +242,13 @@ not project policy.
   move `ocv/` into `std/ocv/` in a follow-up on a machine with OpenCV
   installed (its `[link]` manifest already integrates with the driver's
   linkspec support, so the move is mechanical); until then the external
-  skink-cv repo remains authoritative FOR THE OCV LAYER ONLY and must not
-  be archived — the archival proposal above applies to the other repos.
-  Note the ocv skink.toml declares Apache-2.0 — the same relicensing
-  question as nest (decision 12) applies if it moves in.
+  skink-cv repo remains authoritative FOR THE OCV LAYER ONLY.
+  **RATIFIED by Mark 2026-12-14:** the ocv/ layer stays OUT of the
+  stdlib permanently — the system-OpenCV dependency is too heavy for
+  the standard library, and the parts needing those libraries belong in
+  the module. skink-cv therefore stays an active (non-archived) repo
+  because of ocv/. Mark has since installed OpenCV locally, so the ocv
+  test suite can be executed for completeness evidence.
 - **Windows DLL naming in the llama loader — already correct.** The
   candidate list is `libllama.dll` then `llama.dll` (and the ggml loader
   mirrors it): official llama.cpp Windows releases ship `llama.dll`,
@@ -255,3 +262,14 @@ not project policy.
   runtime's RC layer is the authority on lifetimes, so the fault is a
   crash, never a silent corruption. PROPOSED: accept as a documented
   limitation unless a hard real-time/embedded target emerges.
+- **OpenCV evidence: VERIFIED 2026-12-14.** With OpenCV 4.13.0 installed,
+  the skink-cv harness passes completely: `cv_test` 19/19 (the pure
+  layer — content-identical to the in-tree `std/cv_*` modules, verified
+  by diff: only import paths differ) and `ocv_test` 39/39 (the system
+  OpenCV bindings: image IO, colour, transforms, filtering, morphology,
+  contours, Hough, histograms, features, template matching, cascade/QR/
+  ArUco detection, video, motion, descriptors, DNN, calibration).
+- **External repos: ARCHIVED 2026-12-14 per Mark's instruction.**
+  skink-zilla, skink-audio, skink-tts, skink-stt, skink-vox, skink-nest,
+  and skink-uuid are archived on GitHub (verified `archived: true` via
+  API). skink-cv remains active as the home of the ocv/ layer.
