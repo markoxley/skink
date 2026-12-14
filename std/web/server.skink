@@ -24,6 +24,9 @@ import "std/errors"
 import "std/libc"
 
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+// getsockname reads back the kernel-assigned address of a bound socket —
+// required for ephemeral-port (port 0) servers to learn their real port.
+extern fn getsockname(fd: int, addr: string, len: *int) -> int
 import "std/sync"
 import "std/time"
 import "std/waitgroup"
@@ -79,6 +82,7 @@ pub struct Server {
     writeTimeoutMs:  int  // the write timeout in milliseconds
     maxConns:        int  // the maximum connections
     listenFd:        int  // the listen file descriptor
+    boundPort:       int  // kernel-assigned port after Listen, 0 until bound
     shuttingDown:    int  // the shutting down
     trackConns:      int  // the track conns
     slotMu:          *sync.Mutex  // the slot mutex
@@ -158,6 +162,27 @@ pub struct Server {
         }
     }
 
+    // readBoundPort reads the kernel-assigned port back from the listen
+    // socket — valid only after net.Listen succeeds. Port 0 means
+    // "kernel picks", so the configured port is not the truth.
+    fn readBoundPort(self: *Server) {
+        buf := libc.calloc(16, 1)
+        alen := 16
+        if getsockname(self.listenFd, buf, &alen) == 0 {
+            self.boundPort = (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3))
+        }
+        libc.free(buf)
+    }
+
+    // BoundPort returns the port the server is actually listening on.
+    // Until the accept loop has bound its socket this is 0 — tests that
+    // spawn ListenAndServe on port 0 (kernel-assigned ephemeral port)
+    // should poll BoundPort until it turns non-zero rather than sleeping
+    // or hard-coding ports (review 2026-12-14 port-collision follow-up).
+    pub fn BoundPort(self: *Server) -> int {
+        return self.boundPort
+    }
+
     // ListenAndServe starts the HTTP server on the configured port,
     // spawning a new thread per accepted connection for concurrency.
     // It returns after Shutdown() is called and in-flight connections
@@ -168,6 +193,7 @@ pub struct Server {
             return err
         }
         self.listenFd = listener.fd
+        self.readBoundPort()
         self.initConcurrency()
         // Accept loop: each connection is handled in its own thread,
         // bounded by the connSlots semaphore.
@@ -216,6 +242,7 @@ pub struct Server {
             return err
         }
         self.listenFd = listener.fd
+        self.readBoundPort()
         self.initConcurrency()
         // Create the TLS context and load certificate/key material.
         ctx := Skink_tls_ctx_create()

@@ -56,7 +56,9 @@ pub fn TestUDPSocket() {
 
 // TestListenSmoke verifies Listen compiles and returns.
 pub fn TestListenSmoke() {
-    conn, err := net.Listen("127.0.0.1", 54321)
+    // Port 0 is kernel-assigned — a fixed port here could collide with a
+    // concurrent suite or a stray local service (review 2026-12-14).
+    conn, err := net.Listen("127.0.0.1", 0)
     if err.message == "" && conn.fd == 0 {
         Errorf("Listen succeeded but fd is zero")
     }

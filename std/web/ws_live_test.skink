@@ -30,7 +30,10 @@ fn check(ok: bool, what: string) {
     }
 }
 
-const PORT = 18212
+// gPort is the kernel-assigned ephemeral port, populated once the server
+// thread has bound — no hard-coded port, so concurrent suites can never
+// collide (review 2026-12-14: 18212 collided with api_test).
+var gPort = 0
 
 // wsEcho is the echo handler. The connection parameter is named c —
 // naming it ws would shadow the ws module inside the function body and
@@ -99,7 +102,7 @@ struct wsClient {
 
 fn wsDial(path: string) -> (wsClient, bool) {
     var wc wsClient
-    conn, err := net.Connect("127.0.0.1", PORT)
+    conn, err := net.Connect("127.0.0.1", gPort)
     if str.Len(err.message) > 0 {
         return wc, false
     }
@@ -212,12 +215,20 @@ fn serveStd(s: *server.Server) {
 fn main() -> int {
     r := router.NewRouter()
     r.Get("/ws", hWS)
-    s := server.NewServer(PORT, &r)
+    s := server.NewServer(0, &r)
     spawn serveStd(&s)
 
+    // Wait for the kernel-assigned port, then confirm reachability.
+    for i := 0; i < 200; i = i + 1 {
+        if s.BoundPort() > 0 {
+            break
+        }
+        time.SleepMs(10)
+    }
+    gPort = s.BoundPort()
     up := false
     for i := 0; i < 60; i = i + 1 {
-        conn, err := net.Connect("127.0.0.1", PORT)
+        conn, err := net.Connect("127.0.0.1", gPort)
         if str.Len(err.message) == 0 {
             conn.Close()
             up = true

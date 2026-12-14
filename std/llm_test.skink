@@ -67,6 +67,28 @@ fn mockRequestComplete(data: string) -> bool {
     return str.Len(data) >= hdrEnd + 4 + cl
 }
 
+// getsockname reads back the kernel-assigned port of the mock listener —
+// mocks bind port 0 now so llm_test can never collide with other suites
+// (review 2026-12-14: overlapped server_live on 18101-18116).
+extern fn getsockname(fd: int, addr: string, len: *int) -> int
+
+// mockPort carries the kernel-assigned port from the mock thread back to
+// startMock; 0 until the listener has bound.
+var mockPort = 0
+
+// mockListenerPort reads the ephemeral port back from a listener fd.
+fn mockListenerPort(fd: int) -> int {
+    buf := libc.calloc(16, 1)
+    alen := 16
+    if getsockname(fd, buf, &alen) != 0 {
+        libc.free(buf)
+        return 0
+    }
+    p := (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3))
+    libc.free(buf)
+    return p
+}
+
 // mockServeOne serves one HTTP connection on the given port.
 fn mockServeOne(port: int) {
     listener, lerr := net.Listen("127.0.0.1", port)
@@ -75,6 +97,7 @@ fn mockServeOne(port: int) {
         mockDone <- 1
         return
     }
+    mockPort = mockListenerPort(listener.fd)
     conn, aerr := net.Accept(listener)
     if aerr.message != "" {
         mockCapture = "ACCEPT-FAILED"
@@ -104,18 +127,24 @@ fn mockServeOne(port: int) {
     mockDone <- 1
 }
 
-// startMock spawns the one-shot mock server on port with the given raw
-// response and waits briefly for the listener to come up.
-fn startMock(port: int, response: string) {
+// startMock spawns the one-shot mock server on a kernel-assigned
+// ephemeral port with the given raw response, waits until the listener
+// has actually bound, and returns the real port — no fixed ports, no
+// blind settle sleep (the sleep raced slow scheduler lanes).
+fn startMock(port: int, response: string) -> int {
     mockResponse = response
     mockCapture = ""
     mockDelayMs = 0
+    mockPort = 0
     mockDone = make(chan<int>)
-    spawn mockServeOne(port)
-    // Give the spawned thread a moment to reach listen(); the client connect
-    // retries in net would be racy otherwise, so additionally the tests use
-    // ports the client dials after this short settle delay.
-    time.SleepMs(100)
+    spawn mockServeOne(0)
+    for i := 0; i < 500; i = i + 1 {
+        if mockPort > 0 {
+            break
+        }
+        time.SleepMs(5)
+    }
+    return mockPort
 }
 
 // mockURL builds the backend base URL for a mock port.
@@ -312,8 +341,7 @@ pub fn TestBackendConfigDefaults() {
 // role/content, max_tokens) and the client parses choices[0].message.content.
 pub fn TestChatCompletionHappyPath() {
     resetConfig()
-    port := 18101
-    startMock(port, chatResponseJSON("\"Hello there!\""))
+    port := startMock(0, chatResponseJSON("\"Hello there!\""))
     llm.SetBackend(mockURL(port))
     llm.SetModel("test-model")
     var msgs []llm.ChatMessage
@@ -335,8 +363,7 @@ pub fn TestChatCompletionHappyPath() {
 // with correct roles, and that a temperature option is emitted.
 pub fn TestChatMultiTurn() {
     resetConfig()
-    port := 18102
-    startMock(port, chatResponseJSON("\"ok\""))
+    port := startMock(0, chatResponseJSON("\"ok\""))
     llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "system", content: "be terse"})
@@ -360,8 +387,7 @@ pub fn TestChatMultiTurn() {
 // entry point routes to the HTTP backend for zero-handle contexts.
 pub fn TestChatCompletionContextAPI() {
     resetConfig()
-    port := 18103
-    startMock(port, chatResponseJSON("\"ctx-reply\""))
+    port := startMock(0, chatResponseJSON("\"ctx-reply\""))
     llm.SetBackend(mockURL(port))
     ctx, _ := llm.LoadModel("nonexistent.gguf", 512)
     var msgs []llm.ChatMessage
@@ -377,9 +403,8 @@ pub fn TestChatCompletionContextAPI() {
 // and parse choices[0].text.
 pub fn TestGenerateTextHappyPath() {
     resetConfig()
-    port := 18104
     body := "{\"choices\":[{\"text\":\"completed text\",\"index\":0}]}"
-    startMock(port, httpResponseString(body))
+    port := startMock(0, httpResponseString(body))
     llm.SetBackend(mockURL(port))
     llm.SetModel("gen-model")
     text, err := llm.GenerateText("once upon a", 16)
@@ -396,9 +421,8 @@ pub fn TestGenerateTextHappyPath() {
 // negative and exponent-form numbers.
 pub fn TestEmbeddingsHappyPath() {
     resetConfig()
-    port := 18105
     body := "{\"object\":\"list\",\"data\":[{\"index\":0,\"embedding\":[0.5,-1.25,3e2]}]}"
-    startMock(port, httpResponseString(body))
+    port := startMock(0, httpResponseString(body))
     llm.SetBackend(mockURL(port))
     embs, err := llm.Embed("embed me")
     <-mockDone
@@ -418,8 +442,7 @@ pub fn TestEmbeddingsHappyPath() {
 // the way out and UTF-8 decoding on the way back.
 pub fn TestUnicodeRoundTrip() {
     resetConfig()
-    port := 18106
-    startMock(port, chatResponseJSON("\"héllo ☃ — \""))
+    port := startMock(0, chatResponseJSON("\"héllo ☃ — \""))
     llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "say héllo ☃"})
@@ -435,8 +458,7 @@ pub fn TestUnicodeRoundTrip() {
 // when an API key is configured.
 pub fn TestAuthHeader() {
     resetConfig()
-    port := 18107
-    startMock(port, chatResponseJSON("\"authed\""))
+    port := startMock(0, chatResponseJSON("\"authed\""))
     llm.SetBackend(mockURL(port))
     llm.SetAPIKey("secret-key-123")
     var msgs []llm.ChatMessage
@@ -452,8 +474,7 @@ pub fn TestAuthHeader() {
 // the API key is empty.
 pub fn TestNoAuthHeaderByDefault() {
     resetConfig()
-    port := 18108
-    startMock(port, chatResponseJSON("\"anon\""))
+    port := startMock(0, chatResponseJSON("\"anon\""))
     llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
@@ -470,7 +491,7 @@ pub fn TestNoAuthHeaderByDefault() {
 // de-framed before JSON parsing.
 pub fn TestChunkedResponse() {
     resetConfig()
-    port := 18109
+    port := 0
     body := chatResponseJSON("\"chunked-reply\"")
     // Strip the identity framing and re-frame as two chunks.
     bodyStart := str.IndexOf(body, "\r\n\r\n") + 4
@@ -487,7 +508,7 @@ pub fn TestChunkedResponse() {
     resp = str.Concat(resp, "\r\n")
     resp = str.Concat(resp, part2)
     resp = str.Concat(resp, "\r\n0\r\n\r\n")
-    startMock(port, resp)
+    port = startMock(0, resp)
     llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
@@ -527,9 +548,9 @@ fn hexHelper(n: int) -> string {
 // chatErrorFor drives one chat request against a one-shot mock and returns
 // the client error message. It keeps the shape-error tests compact while
 // still exercising the full network/request/response path.
-fn chatErrorFor(port: int, response: string) -> string {
-    startMock(port, response)
-    llm.SetBackend(mockURL(port))
+fn chatErrorFor(response: string) -> string {
+    p := startMock(0, response)
+    llm.SetBackend(mockURL(p))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
     _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
@@ -539,9 +560,9 @@ fn chatErrorFor(port: int, response: string) -> string {
 }
 
 // generateErrorFor is the completions-endpoint analogue of chatErrorFor.
-fn generateErrorFor(port: int, response: string) -> string {
-    startMock(port, response)
-    llm.SetBackend(mockURL(port))
+fn generateErrorFor(response: string) -> string {
+    p := startMock(0, response)
+    llm.SetBackend(mockURL(p))
     _, err := llm.GenerateText("hello", 5)
     <-mockDone
     resetConfig()
@@ -549,9 +570,9 @@ fn generateErrorFor(port: int, response: string) -> string {
 }
 
 // embedErrorFor is the embeddings-endpoint analogue of chatErrorFor.
-fn embedErrorFor(port: int, response: string) -> string {
-    startMock(port, response)
-    llm.SetBackend(mockURL(port))
+fn embedErrorFor(response: string) -> string {
+    p := startMock(0, response)
+    llm.SetBackend(mockURL(p))
     _, err := llm.Embed("hello")
     <-mockDone
     resetConfig()
@@ -564,13 +585,13 @@ fn embedErrorFor(port: int, response: string) -> string {
 // status code and a body snippet.
 pub fn TestHTTP401() {
     resetConfig()
-    port := 18110
+    port := 0
     body := "{\"error\":{\"message\":\"Incorrect API key\",\"type\":\"auth\"}}"
     resp := "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: "
     resp = str.Concat(resp, fmt.Itoa(str.Len(body)))
     resp = str.Concat(resp, "\r\n\r\n")
     resp = str.Concat(resp, body)
-    startMock(port, resp)
+    port = startMock(0, resp)
     llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
@@ -587,14 +608,14 @@ pub fn TestHTTP401() {
 // TestHTTP500 verifies a 500 response surfaces a clean error.
 pub fn TestHTTP500() {
     resetConfig()
-    port := 18111
-    llm.SetBackend("http://127.0.0.1:18111")
+    port := 0
     body := "internal server error"
     resp := "HTTP/1.1 500 Internal Server Error\r\nContent-Length: "
     resp = str.Concat(resp, fmt.Itoa(str.Len(body)))
     resp = str.Concat(resp, "\r\n\r\n")
     resp = str.Concat(resp, body)
-    startMock(port, resp)
+    port = startMock(0, resp)
+    llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
     _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
@@ -610,9 +631,8 @@ pub fn TestHTTP500() {
 // clean parse error, not a crash.
 pub fn TestMalformedJSON() {
     resetConfig()
-    port := 18112
-    llm.SetBackend("http://127.0.0.1:18112")
-    startMock(port, httpResponseString("this is not json at all"))
+    port := startMock(0, httpResponseString("this is not json at all"))
+    llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
     _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
@@ -628,11 +648,11 @@ pub fn TestMalformedJSON() {
 // clean error rather than a hang or crash.
 pub fn TestTruncatedResponse() {
     resetConfig()
-    port := 18113
-    llm.SetBackend("http://127.0.0.1:18113")
+    port := 0
     // Advertise a large Content-Length but close after a partial JSON body.
     resp := "HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"cut"
-    startMock(port, resp)
+    port = startMock(0, resp)
+    llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
     _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
@@ -670,9 +690,8 @@ pub fn TestConnectionRefused() {
 // configured timeout produces a clean error instead of hanging.
 pub fn TestSlowServerTimeout() {
     resetConfig()
-    port := 18114
-    llm.SetBackend("http://127.0.0.1:18114")
-    startMock(port, chatResponseJSON("\"too-late\""))
+    port := startMock(0, chatResponseJSON("\"too-late\""))
+    llm.SetBackend(mockURL(port))
     mockDelayMs = 2000
     llm.SetTimeoutMs(300)
     var msgs []llm.ChatMessage
@@ -708,9 +727,8 @@ pub fn TestEmptyInputs() {
 // array produces a clean shape error.
 pub fn TestMissingChoices() {
     resetConfig()
-    port := 18115
-    llm.SetBackend("http://127.0.0.1:18115")
-    startMock(port, httpResponseString("{\"unexpected\":true}"))
+    port := startMock(0, httpResponseString("{\"unexpected\":true}"))
+    llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "hi"})
     _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})
@@ -726,25 +744,25 @@ pub fn TestMissingChoices() {
 // response-shape branches that happy-path tests cannot reach.
 pub fn TestAPIErrorAndShapeBranches() {
     resetConfig()
-    msg := chatErrorFor(18120, httpResponseString("{\"error\":{\"message\":\"backend says no\"}}"))
+    msg := chatErrorFor(httpResponseString("{\"error\":{\"message\":\"backend says no\"}}"))
     testing.AssertEqualString("backend says no", msg, "OpenAI error object returned")
-    msg = chatErrorFor(18121, httpResponseString("{\"choices\":[{}]}"))
+    msg = chatErrorFor(httpResponseString("{\"choices\":[{}]}"))
     testing.AssertContains(msg, "choices[0].message", "missing message object rejected")
 
-    msg = generateErrorFor(18122, "HTTP/1.1 503 unavailable\r\nContent-Length: 4\r\n\r\nbusy")
+    msg = generateErrorFor("HTTP/1.1 503 unavailable\r\nContent-Length: 4\r\n\r\nbusy")
     testing.AssertContains(msg, "503", "completion status error")
-    msg = generateErrorFor(18123, httpResponseString("not-json"))
+    msg = generateErrorFor(httpResponseString("not-json"))
     testing.AssertContains(msg, "malformed JSON", "completion malformed json")
-    msg = generateErrorFor(18124, httpResponseString("{}"))
+    msg = generateErrorFor(httpResponseString("{}"))
     testing.AssertContains(msg, "choices", "completion missing choices")
 
-    msg = embedErrorFor(18125, "HTTP/1.1 502 bad gateway\r\nContent-Length: 3\r\n\r\nbad")
+    msg = embedErrorFor("HTTP/1.1 502 bad gateway\r\nContent-Length: 3\r\n\r\nbad")
     testing.AssertContains(msg, "502", "embedding status error")
-    msg = embedErrorFor(18126, httpResponseString("not-json"))
+    msg = embedErrorFor(httpResponseString("not-json"))
     testing.AssertContains(msg, "malformed JSON", "embedding malformed json")
-    msg = embedErrorFor(18127, httpResponseString("{}"))
+    msg = embedErrorFor(httpResponseString("{}"))
     testing.AssertContains(msg, "data", "embedding missing data")
-    msg = embedErrorFor(18128, httpResponseString("{\"data\":[{}]}"))
+    msg = embedErrorFor(httpResponseString("{\"data\":[{}]}"))
     testing.AssertContains(msg, "embedding", "embedding missing vector")
 }
 
@@ -753,15 +771,15 @@ pub fn TestAPIErrorAndShapeBranches() {
 // JSON shape errors.
 pub fn TestHTTPFramingErrorBranches() {
     resetConfig()
-    msg := chatErrorFor(18129, "garbage\r\n\r\n")
+    msg := chatErrorFor("garbage\r\n\r\n")
     testing.AssertContains(msg, "bad status line", "bad status line rejected")
-    msg = chatErrorFor(18130, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{}")
+    msg = chatErrorFor("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{}")
     testing.AssertContains(msg, "no header terminator", "missing header terminator rejected")
-    msg = chatErrorFor(18131, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")
+    msg = chatErrorFor("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")
     testing.AssertContains(msg, "bad chunked framing", "bad chunk length rejected")
     // Uppercase hex digits are valid chunk-length input; the decoded body is
     // deliberately not JSON, proving decoding reached the JSON layer.
-    msg = chatErrorFor(18132, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n")
+    msg = chatErrorFor("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n")
     testing.AssertContains(msg, "missing choices", "uppercase chunk hex decoded")
 }
 
@@ -775,7 +793,7 @@ pub fn TestLongErrorBodySnippetAndTLSConfig() {
     for i := 0; i < 24; i = i + 1 {
         longBody = str.Concat(longBody, "0123456789")
     }
-    msg := generateErrorFor(18133, str.Concat("HTTP/1.1 500 err\r\nContent-Length: 240\r\n\r\n", longBody))
+    msg := generateErrorFor(str.Concat("HTTP/1.1 500 err\r\nContent-Length: 240\r\n\r\n", longBody))
     testing.AssertContains(msg, "500", "long body status error")
     testing.AssertTrue(str.Len(msg) < 220, "error body snippet is truncated")
 
@@ -788,9 +806,8 @@ pub fn TestLongErrorBodySnippetAndTLSConfig() {
 // control characters in message content are correctly JSON-escaped.
 pub fn TestSpecialCharactersEscaping() {
     resetConfig()
-    port := 18116
-    llm.SetBackend("http://127.0.0.1:18116")
-    startMock(port, chatResponseJSON("\"escaped-ok\""))
+    port := startMock(0, chatResponseJSON("\"escaped-ok\""))
+    llm.SetBackend(mockURL(port))
     var msgs []llm.ChatMessage
     msgs = append(msgs, llm.ChatMessage{role: "user", content: "quote\"backslash\\newline\ntab\t"})
     _, err := llm.ChatCompletionEx(msgs, llm.ChatOptions{temperature: 0.0, maxTokens: 0, model: ""})

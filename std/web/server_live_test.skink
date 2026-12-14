@@ -110,6 +110,20 @@ struct liveClient {
     head:  int
 }
 
+// liveBoundPort polls the server's kernel-assigned ephemeral port —
+// every live test binds port 0 now, so concurrent suites cannot collide
+// (review 2026-12-14: server_live/llm overlapped on 18101-18116).
+fn liveBoundPort(s: *server.Server) -> int {
+    for i := 0; i < 500; i = i + 1 {
+        p := s.BoundPort()
+        if p > 0 {
+            return p
+        }
+        time.SleepMs(10)
+    }
+    return 0
+}
+
 // liveClientInit allocates a client reader for conn.
 fn liveClientInit(conn: net.Connection) -> liveClient {
     return liveClient{conn: conn, buf: libc.malloc(65536), total: 0, head: 0}
@@ -200,10 +214,10 @@ fn liveRespBody(resp: string) -> string {
 pub fn TestLiveKeepAliveRequests() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.NewServer(18101, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18101)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -227,10 +241,10 @@ pub fn TestLiveKeepAliveRequests() {
 pub fn TestLivePostContentLength() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18102, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18102)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -250,10 +264,10 @@ pub fn TestLivePostContentLength() {
 pub fn TestLiveConnectionClose() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.NewServer(18103, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18103)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -275,10 +289,10 @@ pub fn TestLiveConnectionClose() {
 pub fn TestLivePipelined() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.NewServer(18104, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18104)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -300,10 +314,10 @@ pub fn TestLivePanic500() {
     r := router.NewRouter()
     r.Get("/panic", livePanic)
     r.Get("/hello", liveHello)
-    s := server.NewServer(18105, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18105)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -314,7 +328,7 @@ pub fn TestLivePanic500() {
     conn.Close()
 
     // The server must still be alive and serving on a new connection.
-    conn2, ok2 := liveDial(18105)
+    conn2, ok2 := liveDial(liveBoundPort(&s))
     cl2 := liveClientInit(conn2)
     if !ok2 {
         testing.FailNow()
@@ -330,10 +344,10 @@ pub fn TestLivePanic500() {
 pub fn TestLiveOversized413() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.Server{port: 18106, handler: &r, tls: nil, maxRequestBytes: 256, readTimeoutMs: 5000, writeTimeoutMs: 5000}
+    s := server.Server{port: 0, handler: &r, tls: nil, maxRequestBytes: 256, readTimeoutMs: 5000, writeTimeoutMs: 5000}
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18106)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -349,10 +363,10 @@ pub fn TestLiveOversized413() {
 pub fn TestLiveReadTimeout() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.Server{port: 18107, handler: &r, tls: nil, maxRequestBytes: 1048576, readTimeoutMs: 400, writeTimeoutMs: 5000}
+    s := server.Server{port: 0, handler: &r, tls: nil, maxRequestBytes: 1048576, readTimeoutMs: 400, writeTimeoutMs: 5000}
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18107)
+    conn, ok := liveDial(liveBoundPort(&s))
     if !ok {
         testing.FailNow()
     }
@@ -371,10 +385,10 @@ pub fn TestLiveReadTimeout() {
 pub fn TestLiveHead() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.NewServer(18108, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18108)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -393,10 +407,10 @@ pub fn TestLiveHead() {
 pub fn TestLiveLowercaseHeaders() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18109, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18109)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -414,10 +428,10 @@ pub fn TestLiveURLDecode() {
     r := router.NewRouter()
     r.Get("/q", liveQuery)
     r.Get("/p/*", livePath)
-    s := server.NewServer(18110, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18110)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -437,10 +451,10 @@ pub fn TestLiveURLDecode() {
 pub fn TestLiveHeaderInjection() {
     r := router.NewRouter()
     r.Get("/inj", liveInject)
-    s := server.NewServer(18111, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18111)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -458,10 +472,10 @@ pub fn TestLiveHeaderInjection() {
 pub fn TestLiveExpect100() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18112, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18112)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -481,10 +495,10 @@ pub fn TestLiveExpect100() {
 pub fn TestLiveChunked() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18113, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18113)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -501,10 +515,10 @@ pub fn TestLiveChunked() {
 pub fn TestLiveURLParam() {
     r := router.NewRouter()
     r.Get("/user/:id", liveParam)
-    s := server.NewServer(18114, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18114)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -520,10 +534,10 @@ pub fn TestLiveURLParam() {
 pub fn TestLiveStatusText() {
     r := router.NewRouter()
     r.Get("/teapot", liveTeapot)
-    s := server.NewServer(18115, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18115)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -556,10 +570,10 @@ pub fn TestLiveStaticBinary() {
 
     r := router.NewRouter()
     r.Get("/*", static.FileServer("/tmp/skink_live_static"))
-    s := server.NewServer(18116, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18116)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -591,10 +605,10 @@ pub fn TestLiveMultiRootFileServer() {
     r := router.NewRouter()
     r.Get("/a/*", static.FileServer("/tmp/skink_root_a"))
     r.Get("/b/*", static.FileServer("/tmp/skink_root_b"))
-    s := server.NewServer(18117, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18117)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -620,10 +634,10 @@ pub fn TestLiveMultiRootFileServer() {
 pub fn TestLiveShutdown() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.NewServer(18118, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18118)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -636,7 +650,7 @@ pub fn TestLiveShutdown() {
     s.Shutdown()
     time.SleepMs(300)
     // The listener must be closed: new connects are refused.
-    conn2, ok2 := liveDial(18118)
+    conn2, ok2 := liveDial(liveBoundPort(&s))
     if ok2 {
         // A refused connect is the expected outcome; an accepted one may
         // also occur briefly while the OS drains the backlog — either
@@ -656,10 +670,10 @@ pub fn TestLiveShutdown() {
 pub fn TestLiveMaxConns() {
     r := router.NewRouter()
     r.Get("/hello", liveHello)
-    s := server.Server{port: 18119, handler: &r, tls: nil, maxRequestBytes: 1048576, readTimeoutMs: 600, writeTimeoutMs: 5000, maxConns: 1}
+    s := server.Server{port: 0, handler: &r, tls: nil, maxRequestBytes: 1048576, readTimeoutMs: 600, writeTimeoutMs: 5000, maxConns: 1}
     spawn liveServe(&s)
 
-    conn1, ok := liveDial(18119)
+    conn1, ok := liveDial(liveBoundPort(&s))
     if !ok {
         testing.FailNow()
     }
@@ -667,7 +681,7 @@ pub fn TestLiveMaxConns() {
     // holds it until the 600ms read timeout fires.
     conn1.Send("GET /hel")
 
-    conn2, ok2 := liveDial(18119)
+    conn2, ok2 := liveDial(liveBoundPort(&s))
     if !ok2 {
         testing.FailNow()
     }
@@ -698,10 +712,10 @@ pub fn TestLiveMaxConns() {
 pub fn TestLiveContentLengthOverflow() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18130, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18130)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -718,10 +732,10 @@ pub fn TestLiveContentLengthOverflow() {
 pub fn TestLiveContentLengthHuge() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18131, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18131)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -737,10 +751,10 @@ pub fn TestLiveContentLengthHuge() {
 pub fn TestLiveContentLengthMalformed() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18132, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18132)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -757,10 +771,10 @@ pub fn TestLiveContentLengthMalformed() {
 pub fn TestLiveCLAndTE() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18133, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18133)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -779,10 +793,10 @@ pub fn TestLiveCLAndTE() {
 pub fn TestLiveChunkedPowerOfTwo() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18134, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18134)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
@@ -835,10 +849,10 @@ fn liveHijack(req: types.Request, w: *types.ResponseWriter) {
 pub fn TestLiveHijack() {
     r := router.NewRouter()
     r.Get("/ws", liveHijack)
-    s := server.NewServer(18135, &r)
+    s := server.NewServer(0, &r)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18135)
+    conn, ok := liveDial(liveBoundPort(&s))
     if !ok {
         testing.FailNow()
     }
@@ -880,11 +894,11 @@ pub fn TestLiveHijack() {
 pub fn TestLiveSetLimits() {
     r := router.NewRouter()
     r.Post("/echo", liveEcho)
-    s := server.NewServer(18136, &r)
+    s := server.NewServer(0, &r)
     s.SetLimits(64, 5000, 5000, 0)
     spawn liveServe(&s)
 
-    conn, ok := liveDial(18136)
+    conn, ok := liveDial(liveBoundPort(&s))
     cl := liveClientInit(conn)
     if !ok {
         testing.FailNow()
