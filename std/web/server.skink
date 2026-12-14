@@ -169,7 +169,11 @@ pub struct Server {
         buf := libc.calloc(16, 1)
         alen := 16
         if getsockname(self.listenFd, buf, &alen) == 0 {
-            self.boundPort = (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3))
+            // Atomic store: the accept thread writes this once while test
+            // threads poll it — a benign 0→port transition in practice,
+            // but a data race by the letter without the atomic (review
+            // followup 2026-12-14 nit).
+            sync.AtomicStore(&self.boundPort, (Skink_mem_byte(buf, int64(2)) << 8) | Skink_mem_byte(buf, int64(3)))
         }
         libc.free(buf)
     }
@@ -180,7 +184,7 @@ pub struct Server {
     // should poll BoundPort until it turns non-zero rather than sleeping
     // or hard-coding ports (review 2026-12-14 port-collision follow-up).
     pub fn BoundPort(self: *Server) -> int {
-        return self.boundPort
+        return sync.AtomicLoad(&self.boundPort)
     }
 
     // ListenAndServe starts the HTTP server on the configured port,
