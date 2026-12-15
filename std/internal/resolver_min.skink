@@ -4,10 +4,16 @@
 //          targeting LLVM IR, designed for systems programming with
 //          modern ergonomics and a Go-inspired syntax.
 //
-// File:    std/resolver_min.skink
+// File:    std/internal/resolver_min.skink
 // Purpose: Minimal stub of the module resolver that always succeeds,
 //          used during early bootstrap stages before the full resolver
 //          is available.
+//
+//          INTERNAL USE ONLY — not public API. This bootstrap stub always
+//          succeeds regardless of input; as public API it would invite
+//          silent wrongness. Use std/resolver instead. It carries no
+//          stability promise and is explicitly outside the 1.0 ten-year
+//          stability lock.
 // Author:  Mark Oxley
 // Created: 2026
 //

@@ -4,9 +4,15 @@
 //          targeting LLVM IR, designed for systems programming with
 //          modern ergonomics and a Go-inspired syntax.
 //
-// File:    std/stridx.skink
+// File:    std/internal/stridx.skink
 // Purpose: Shared string→int open-addressing index used to build
 //          concrete string-keyed hash tables.
+//
+//          INTERNAL USE ONLY — not public API. This is an implementation
+//          detail of the compiler and concrete hash-table modules; use
+//          std/hashmap or std/sets instead. It carries no stability
+//          promise and is explicitly outside the 1.0 ten-year
+//          stability lock.
 // Author:  Mark Oxley
 // Created: 2026
 //

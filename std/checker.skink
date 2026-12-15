@@ -30,7 +30,7 @@ module checker
 
 import "std/str"
 import "std/ast"
-import "std/stridx"
+import "std/internal/stridx"
 import "std/io"
 
 // realpath canonicalizes a filesystem path (POSIX realpath; _fullpath on

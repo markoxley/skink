@@ -5,7 +5,9 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/nlp.skink
-// Purpose: Skink module for nlp.
+// Purpose: Lightweight natural-language processing: tokenisation,
+//          sentence segmentation, part-of-speech tagging and word
+//          extraction over plain text.
 // Author:  Mark Oxley
 // Created: 2026
 //

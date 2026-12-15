@@ -16,7 +16,7 @@
 
 module stridx_test
 
-import "std/stridx"
+import "std/internal/stridx"
 import "std/strconv"
 import "std/str"
 import "testing"

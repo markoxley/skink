@@ -5,7 +5,9 @@
 //          modern ergonomics and a Go-inspired syntax.
 //
 // File:    std/mcp.skink
-// Purpose: Skink module for mcp.
+// Purpose: Model Context Protocol (MCP) server implementation: tool
+//          registration and JSON-RPC serving over stdio, HTTP or raw
+//          TCP transports.
 // Author:  Mark Oxley
 // Created: 2026
 //
