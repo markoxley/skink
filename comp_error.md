@@ -384,3 +384,119 @@ intVal had been verified.
 - **Suspected root cause:** module-qualified lookup in the checker or emitter strips the qualifier and falls back to a bare global (`MajorVersion` from `gnome`) after the exact `adwaita.MajorVersion` lookup misses. The emitter then treats the module constant/global `@adwaita` as a callable/argument pair and emits invalid IR. This needs source analysis before trusting the details; the exact resolution path was not audited when the reproducer was recorded.
 - **Reproduction context:** discovered with a temporary scales-cache package layout because the reproducer imported both `mod/markoxley/skink-gnome` and `mod/markoxley/skink-gnome/adwaita`. It is worth first checking whether plain neighboring imports reproduce the same behavior with two small fixture modules: one exporting `MajorVersion`, one not exporting it, both imported by `main`.
 - **Required regression test when fixed:** a compile-fail fixture importing two modules where `a.MajorVersion()` exists and `b.MajorVersion()` does not; `b.MajorVersion()` must produce the missing-export diagnostic and must never reach emitter/clang. Include a positive control that `a.MajorVersion()` still resolves normally.
+
+## #175 — global `[]struct` slice literal emits invalid IR (undefined element alloca) — OPEN
+
+- **Severity:** medium — compilation fails in clang; workaround exists.
+- **Symptom:** a package-level slice literal whose elements are struct literals produces IR where the per-element store destination is never defined:
+
+  ```skink
+  module main
+
+  struct rec {
+      V: int
+      Name: string
+  }
+
+  var table = []rec{
+      rec{V: 1, Name: "one"},
+      rec{V: 2, Name: "two"},
+  }
+
+  fn main() {
+      println(len(table))
+  }
+  ```
+
+  emits:
+
+  ```text
+  error: use of undefined value '%r17'
+    store %struct.rec %r16, %struct.rec* %r17
+  ```
+
+  Global `[]string` literals (e.g. `var keys = []string{"a","b"}`) work; only struct elements fail.
+- **Root cause (unaudited):** the global-initializer emission path for composite literals appears to allocate the element destination registers in a scope that is not emitted for struct literals — the value `%r16` is materialized but the alloca `%r17` is missing. Likely the same slice-literal path function-local code emits correctly, so this is specific to `var` initializers.
+- **Workaround:** declare `var table []rec` and populate it lazily inside a function with `append` — function-scope struct literals emit correctly.
+- **Found via:** `var retentionSettings = []retentionSetting{...}` in the Keyhole Skink port (`cmd/keyhole_web/routes/admin/admin.skink`); moved to lazy init as the workaround. Repro above confirmed 2026-12-18 on the installed toolchain.
+- **Required regression test when fixed:** a `std/` fixture with a global `[]struct` literal (2+ elements, mixed field types) that compiles, runs, and reads back element fields.
+
+## #176 — `map[string]map[string]T` with struct `T` emits invalid IR map type name — OPEN
+
+- **Severity:** medium — clang rejects the emitted IR; no diagnostic from the checker.
+- **Symptom:** any operation that loads a nested map value whose element type is a struct produces a malformed LLVM type spelling:
+
+  ```skink
+  module main
+
+  struct provider {
+      Name: string
+  }
+
+  var cache = make(map[string]map[string]provider)
+
+  fn main() {
+      inner := make(map[string]provider)
+      inner["a"] = provider{Name: "a"}
+      cache["t"] = inner
+      println(len(cache))
+  }
+  ```
+
+  emits:
+
+  ```text
+  error: expected comma after load's type
+    %r179 = load %map_i8*__struct_provider**, %map_i8*__struct_provider*** %r178
+  ```
+
+  The nested map's LLVM type name `map_i8*__struct_provider*` contains `*` characters, so embedding it as an element type yields the unparseable `%map_i8*__struct_provider**`.
+- **Suspected root cause:** map type-name generation (`namedLLType`/map-struct naming in `std/emitter.skink`) reuses the inner map's mangled type name verbatim when composing the outer map's struct type; pointer stars in the inner name are not escaped/peeled before the outer `*` is appended, producing `map_...**` in `load`/`store` positions.
+- **Workaround:** none clean — restructure to `map[string]*map` handle or a wrapper struct containing the inner map.
+- **Found via:** `var providerCache = make(map[string]map[string]IdentityProvider)` in the Keyhole port (`internal/providers/providers.skink`) triggered this during integration builds; minimal repro above still fails on the installed toolchain as of 2026-12-18.
+- **Required regression test when fixed:** a `std/` fixture that builds, inserts, and looks up entries in `map[string]map[string]S` for a struct `S`, plus a `map[int]map[string]int` control.
+
+## #177 — `std/web` response headers are single-valued; multiple `Set-Cookie` cannot be sent — LIMITATION
+
+- **Severity:** medium — real HTTP semantics gap; responses that must set several cookies (login flows commonly emit 3–4) cannot express it.
+- **Symptom:** `types.ResponseWriter` stores headers in `map[string]string`, so a second `Header("Set-Cookie", ...)` overwrites the first; only the last cookie reaches the wire.
+- **Workaround used in the Keyhole port:** `webutil.SetCookieMulti` writes successive cookies under capitalization variants (`Set-Cookie`, `SET-COOKIE`, `Set-cookie`, `set-cookie`) — HTTP field names are case-insensitive, so clients see distinct map keys as separate headers. Verified on the wire (all four headers emitted) but fragile: it breaks the moment a response needs more distinct header lines than capitalization permutations, and any header normalization in a future proxy would collapse them.
+- **Proper fix direction:** store headers as `map[string][]string` (or an ordered pair list) in `ResponseWriter` and emit one header line per value in `server`'s response serialization.
+- **Also affects:** `Vary`, `Warning`, `WWW-Authenticate`, `Link`, and any spec-defined multi-value response header.
+
+## #178 — `time.Format` silently echoes unrecognized (Go-style) layouts — LIMITATION/FOOTGUN
+
+- **Severity:** low-medium — silent wrong output, no diagnostic.
+- **Symptom:** `time.Format` implements the `yyyy-MM-dd HH:mm:ss` token family. Porting Go code that passes reference-time layouts — `.Format("2006-01-02T15:04:05Z")` — compiles and returns the layout text verbatim (`"2006-01-02T15:04:05Z"` as the formatted result) instead of a timestamp.
+- **Found via:** `samlTime`/`samlIssueInstant` in the Keyhole port produced `validUntil="2006-01-02T15:04:05Z"` in SAML metadata.
+- **Fix direction (optional):** detect the Go reference-time signature tokens (`2006`, `Jan`, `MST`, `15:04`) in `formatDateTime` and either translate them to the native tokens or panic with a clear message — silent pass-through is the worst of both.
+
+## #179 — `app.UseWeb` middleware does not run for unmatched requests — LIMITATION
+
+- **Severity:** low — observability gap only.
+- **Symptom:** route middleware registered via `app.UseWeb` wraps matched route adapters after routing; a request that hits no route returns the router's own 404 without passing through the middleware chain — so a request-logging middleware installed this way never sees 404s.
+- **Found via:** the Keyhole port logs every request (`request` log entries) like the Go service; unmatched requests currently produce no log entry.
+- **Fix direction:** run `UseWeb` wrappers around the router's not-found fallback as well, or expose a not-found-handler hook that participates in the middleware chain.
+
+## #180 — `std/web/static.FileServer` cannot serve embedded `int:` assets — LIMITATION
+
+- **Severity:** low — forces re-implementing static file serving for embedded-asset binaries.
+- **Symptom:** `static.FileServer` resolves paths on the real filesystem only; `fs`-embedded assets under `int:` cannot be served through it, so embedded deployments must hand-roll a handler (the Keyhole port does, including gzip and MIME tables).
+- **Fix direction:** let `FileServer` accept `int:` roots (fs.Stat/ReadAll already understand the scheme) or expose a second constructor for embedded trees.
+
+## #181 — `${...}` placeholder literals collide with `{expr}` string interpolation — FOOTGUN
+
+- **Severity:** low — confusing diagnostic, easy workaround.
+- **Symptom:** `lit := "${user.name}"` fails with `undefined variable: user` — the `{expr}` interpolation scanner treats `{user.name}` as an embedded expression; there is no escape sequence for a literal `}`-terminated brace expression, and no `$$`/`{{` escape convention documented.
+- **Workaround:** build such literals by concatenation (`"${" + "user.name}"`) — used in the Keyhole port for SAML `${...}` placeholder resolution.
+- **Fix direction:** document the collision in the string-interpolation docs, or add a recognized escape (`\${` / `{{`) that emits a literal brace run.
+
+## #182 — `[link]` manifest discovery bound can hide the project root `skink.toml` — OPEN
+
+- **Severity:** medium — missing link flags surface as confusing `undefined reference` linker failures, not a diagnostic.
+- **Symptom:** compiling an entry file nested two or more directories below the project root silently drops the root manifest's `[link]` section. In the Keyhole project (`skink.toml` declares `libs = ["crypt"]`), `skink -o bin/keyhole cmd/keyhole/main.skink` links `libcrypt.so.2` correctly, but `skink -o m internal/models/x.skink` (and the `__skink_test_main` files `skink -t` generates beside `internal/models/models_test.skink`) fails at link time with `undefined reference to 'crypt'`.
+- **Root cause:** `ArgsForDecls` in `std/linkspec.skink` computes `entryBound := dirName(entryDir)` and `findManifest` returns "" the moment the upward walk *reaches* `boundDir`. For entry `internal/models/x.skink` the bound is `internal`, so a decl under `internal/models/` walks `internal/models` → `internal` → stop, never reaching `.`. For entry `cmd/keyhole/main.skink` the bound is `cmd`; decls under `internal/**` happen to walk `internal/...` → `.` without ever equalling `cmd`, which is why the main build finds the root manifest "by accident" while nested entries do not.
+- **The bound intent** ("walk no further than the parent of the entry directory") assumes the entry file sits one level under the root. Any deeper entry layout — nested `internal/` entries, or test mains generated beside `internal/<pkg>/<pkg>_test.skink` — puts the bound inside the project tree and hides the root manifest.
+- **Workaround used in Keyhole:** place `*_test.skink` files in a top-level `tests/` directory. The imported `internal/*` decls' own upward walks reach `./skink.toml` without crossing the `tests` bound, so `-lcrypt` applies regardless of test-file depth.
+- **Fix direction:** bound the walk at the parent of the *deepest* decl directory (or the filesystem root) rather than `dirName(entryDir)`, or make `findManifest` check `IsFile(d + "/skink.toml")` before the bound comparison — the check already runs first, so a manifest *at* the bound is honoured; the gap is only that the bound may be a strict descendant of the real project root.
+- **Required regression test when fixed:** a fixture `proj/skink.toml` with `[link] libs=["m"]` (or any lib), entry at `proj/a/b/c_test.skink`-style depth importing a module under `proj/internal/`, asserting `-l` reaches the clang argv — e.g. link an extern declared in the module against the lib and run it.
