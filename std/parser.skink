@@ -2400,11 +2400,19 @@ fn parsePrefix(p: *Parser) -> ast.Expr {
 // hasInterpolation returns true if the string literal contains a
 // potential interpolation "{expr}" where expr is non-empty and does
 // not start with characters that indicate non-expression content
-// (quotes, colons for JSON, or another brace for template syntax).
+// (quotes, colons for JSON, or another brace for template syntax) — or
+// a backslash-brace escape (\{ / \}) that the splitter must collapse
+// uniformly even in the absence of real interpolation (#181).
 fn hasInterpolation(literal: string) -> bool {
     n := str.Len(literal)
     i := 0
     for i < n {
+        // Backslash-brace escapes (\{, \}) must route through the
+        // splitter so they collapse uniformly — even when the string has
+        // no real interpolation (comp_error.md #181).
+        if literal[i] == 92 && i + 1 < n && (literal[i+1] == 123 || literal[i+1] == 125) {
+            return true
+        }
         if literal[i] == 123 { // '{'
             // Skip "{{" (template syntax or escaped brace)
             if i + 1 < n && literal[i+1] == 123 {
@@ -2446,6 +2454,21 @@ fn parseInterpolatedString(p: *Parser, tok: lexer.Token) -> ast.Expr {
     strSeg := ""
     i := 0
     for i < n {
+        // \{ and \} are brace escapes (comp_error.md #181): collapse to
+        // the bare brace in output and never open an interpolation. This
+        // is the only way to write literals like "${user.name}" (SAML/
+        // template placeholders) — bare {user.name} would sub-parse as a
+        // field-access expression and fail with an undefined-variable
+        // error. Known limitation: a genuine backslash byte immediately
+        // followed by a brace (written "\\{" in source) is
+        // indistinguishable from the escape after \\ collapsing, so
+        // that sequence cannot express backslash + interpolation —
+        // build it by concatenation instead.
+        if literal[i] == 92 && i + 1 < n && (literal[i+1] == 123 || literal[i+1] == 125) {
+            strSeg = str.Concat(strSeg, str.Substr(literal, i + 1, 1))
+            i = i + 2
+            continue
+        }
         if literal[i] == 123 {
             // Skip "{{" — literal braces, not interpolation
             if i + 1 < n && literal[i+1] == 123 {

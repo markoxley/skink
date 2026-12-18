@@ -109,3 +109,34 @@ pub fn TestNewRequestBytesBinaryBody() {
     r2 := types.NewRequest("POST", "/upload", "", headers, "ab")
     testing.AssertEqualInt(2, r2.BodyLen(), "text constructor still strlen-derived")
 }
+
+// TestMultiValueSetCookieSerialization guards comp_error.md #177: response
+// headers are ordered multi-value lines — repeated AddHeader calls for the
+// same key must ALL reach the wire, since Set-Cookie/Vary/WWW-Authenticate/
+// Link are spec-defined multi-value headers and login flows commonly set
+// three or four cookies in one response.
+pub fn TestMultiValueSetCookieSerialization() {
+    w := types.NewResponseWriter()
+    w.AddHeader("Set-Cookie", "a=1; Path=/")
+    w.AddHeader("Set-Cookie", "b=2; Path=/")
+    w.AddHeader("Set-Cookie", "c=3; Path=/")
+    w.WriteHeader(200)
+    w.Write("ok")
+    wire := SerializeResponse(*w)
+    testing.AssertTrue(str.Contains(wire, "Set-Cookie: a=1; Path=/\r\n"), "first cookie line on wire")
+    testing.AssertTrue(str.Contains(wire, "Set-Cookie: b=2; Path=/\r\n"), "second cookie line on wire")
+    testing.AssertTrue(str.Contains(wire, "Set-Cookie: c=3; Path=/\r\n"), "third cookie line on wire")
+}
+
+// TestHeaderSetSemanticsReplaceMulti is the #177 control: Header() keeps
+// its original set semantics — later calls REPLACE earlier lines for the
+// same key, so only the last value reaches the wire.
+pub fn TestHeaderSetSemanticsReplaceMulti() {
+    w := types.NewResponseWriter()
+    w.Header("X-Test", "first")
+    w.Header("X-Test", "second")
+    w.WriteHeader(200)
+    wire := SerializeResponse(*w)
+    testing.AssertTrue(str.Contains(wire, "X-Test: second\r\n"), "replacement value present")
+    testing.AssertTrue(!str.Contains(wire, "first"), "replaced value absent")
+}

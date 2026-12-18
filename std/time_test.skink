@@ -16,6 +16,7 @@
 module time_test
 
 import "std/time"
+import "std/str"
 import "testing"
 
 // TestTimestamp verifies that the current Unix timestamp is positive.
@@ -298,4 +299,38 @@ pub fn TestTickerResetAndDoubleStop() {
     tk.Stop()
     tk.Stop() // double stop must not crash or panic
     testing.AssertTrue(true, "double stop survived")
+}
+
+// goLayoutProbe calls time.Format with a Go reference-time layout; the
+// panic it must raise (comp_error.md #178) is captured by the deferred
+// recover in TestFormatGoLayoutPanics.
+var goLayoutPanicked = false
+
+fn goLayoutProbe(dt: time.DateTime) {
+    defer fn() {
+        r := recover()
+        if r != nil {
+            goLayoutPanicked = true
+        }
+    }()
+    dt.Format("2006-01-02T15:04:05Z")
+}
+
+// TestFormatGoLayoutPanics guards comp_error.md #178: Go reference-time
+// layouts must fail loudly instead of echoing the layout text into output
+// verbatim (the pre-fix behavior produced validUntil="2006-01-02T15:04:05Z"
+// in generated SAML metadata — silent garbage in a security token).
+pub fn TestFormatGoLayoutPanics() {
+    goLayoutPanicked = false
+    dt := time.Now()
+    goLayoutProbe(dt)
+    testing.AssertTrue(goLayoutPanicked, "Go reference-time layout must panic")
+}
+
+// TestFormatNativeUnaffected is the positive control for #178: native
+// alphabetic layouts format normally and never panic.
+pub fn TestFormatNativeUnaffected() {
+    dt := time.Now()
+    out := dt.Format("yyyy-MM-dd HH:mm:ss")
+    testing.AssertEqualInt(19, str.Len(out), "native layout produces a formatted timestamp")
 }

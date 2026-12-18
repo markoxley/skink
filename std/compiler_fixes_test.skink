@@ -2212,3 +2212,56 @@ pub fn TestGlobalGenericMethodReceiver() {
     testing.AssertTrue(!genfix_emot.Is("missing"), "absent key not found")
     testing.AssertEqualInt(3, genfix_emot.Count(), "exactly the inserted keys")
 }
+
+// ---- comp_error.md #175/#176 fixtures ----------------------------------------
+//
+// compfix175rec is the element type for the global slice-literal regression
+// fixture: two elements with mixed field types, read back by the test.
+
+struct compfix175rec {
+    V: int
+    Name: string
+}
+
+// compfix175table is a package-level []struct literal — before the
+// _skink_global_init alloca-hoisting fix this emitted stores to an undefined
+// register and clang rejected the IR (comp_error.md #175). This file
+// compiling at all is half the regression; the test reads fields back.
+var compfix175table = []compfix175rec{
+    compfix175rec{V: 1, Name: "one"},
+    compfix175rec{V: 2, Name: "two"},
+}
+
+// TestGlobalStructSliceLiteral guards comp_error.md #175: global []struct
+// literals must materialize their element-copy allocas inside
+// _skink_global_init's entry block like every other function.
+pub fn TestGlobalStructSliceLiteral() {
+    testing.AssertEqualInt(2, len(compfix175table), "global []struct literal length")
+    testing.AssertEqualInt(1, compfix175table[0].V, "first element int field")
+    testing.AssertEqualString("two", compfix175table[1].Name, "second element string field")
+}
+
+// TestNestedMapStructValues guards comp_error.md #176: nested map type names
+// are compositional — a map whose value is itself a struct-valued map must
+// desanitize to valid LLVM type spellings in load/store position.
+pub fn TestNestedMapStructValues() {
+    cache := make(map[string]map[string]compfix175rec)
+    inner := make(map[string]compfix175rec)
+    inner["a"] = compfix175rec{V: 7, Name: "seven"}
+    cache["t"] = inner
+    got := cache["t"]
+    rec := got["a"]
+    testing.AssertEqualInt(7, rec.V, "nested struct int field round-trips")
+    testing.AssertEqualString("seven", rec.Name, "nested struct string field round-trips")
+    testing.AssertEqualInt(1, len(cache), "outer map length")
+}
+
+// TestNestedMapIntControl is the #176 positive control: nested maps over
+// plain scalar values kept working and must keep working.
+pub fn TestNestedMapIntControl() {
+    m := make(map[int]map[string]int)
+    inner := make(map[string]int)
+    inner["x"] = 42
+    m[3] = inner
+    testing.AssertEqualInt(42, m[3]["x"], "map[int]map[string]int lookup")
+}

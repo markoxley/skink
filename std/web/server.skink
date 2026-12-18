@@ -1091,13 +1091,14 @@ fn serializeHeaders(w: types.ResponseWriter, keepAlive: bool) -> string {
         response = str.Concat(response, "Connection: close\r\n")
     }
 
-    // Custom headers — emit all headers set by the handler (e.g.
-    // Content-Type set by ResponseWriter.JSON() or ResponseWriter.HTML()),
-    // with CR/LF stripped to prevent header injection (#55).
-    // Note: map iteration order is not guaranteed in Skink.
-    for key := range w.headers {
-        value := w.headers[key]
-        response = str.Concat(response, stripCRLF(key) + ": " + stripCRLF(value) + "\r\n")
+    // Custom headers — emit every header LINE in registration order.
+    // The ordered pair list carries repeated keys as repeated lines, so
+    // multi-value headers (Set-Cookie, Vary, WWW-Authenticate, Link)
+    // all reach the wire (comp_error.md #177); CR/LF stripping still
+    // prevents header injection (#55). Headers set before the pair-list
+    // API existed flow through Header()/AddHeader() identically.
+    for hi := 0; hi < len(w.headerKeys); hi = hi + 1 {
+        response = str.Concat(response, stripCRLF(w.headerKeys[hi]) + ": " + stripCRLF(w.headerVals[hi]) + "\r\n")
     }
 
     // Blank line separates headers from body.

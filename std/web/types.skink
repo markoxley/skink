@@ -237,7 +237,11 @@ pub type HijackFunc = fn(net.Connection, int64, string, int)
 // followed by the buffered bytes.
 pub struct ResponseWriter {
     status:  int  // the status
-    headers: map[string]string  // the headers
+    headers: map[string]string  // first value per key (legacy single-value view)
+    headerKeys: []string  // ordered header keys — one entry per header LINE
+    headerVals: []string  // parallel values; repeated keys repeat here so
+                          // Set-Cookie/Vary/WWW-Authenticate/Link multi-value
+                          // headers reach the wire (comp_error.md #177)
     body:    string  // the body
     bodyBuf: string  // the body buffer
     bodyLen: int  // the body length
@@ -283,9 +287,38 @@ pub struct ResponseWriter {
         self.bodyLen = self.bodyLen + n
     }
 
-    // Header sets a response header key-value pair.
+    // Header sets a response header key-value pair, REPLACING any
+    // existing lines for that exact key — set semantics, unchanged from
+    // the original single-value behavior.
     pub fn Header(self: *ResponseWriter, key: string, value: string) {
         self.headers[key] = value
+        // Rebuild the ordered pair list without this key, then append.
+        var nk []string
+        var nv []string
+        for i := 0; i < len(self.headerKeys); i = i + 1 {
+            if !str.Equal(self.headerKeys[i], key) {
+                nk = append(nk, self.headerKeys[i])
+                nv = append(nv, self.headerVals[i])
+            }
+        }
+        nk = append(nk, key)
+        nv = append(nv, value)
+        self.headerKeys = nk
+        self.headerVals = nv
+    }
+
+    // AddHeader appends a response header line WITHOUT replacing existing
+    // ones for the same key — required for spec-defined multi-value
+    // headers (Set-Cookie, Vary, Warning, WWW-Authenticate, Link) where
+    // each value must reach the wire on its own line (comp_error.md #177).
+    // The single-value map view records the first value for the key.
+    pub fn AddHeader(self: *ResponseWriter, key: string, value: string) {
+        _, exists := self.headers[key]
+        if !exists {
+            self.headers[key] = value
+        }
+        self.headerKeys = append(self.headerKeys, key)
+        self.headerVals = append(self.headerVals, value)
     }
 
     // resetBody implements the "set" semantics of the convenience methods:
@@ -300,7 +333,7 @@ pub struct ResponseWriter {
     // and the body to the provided JSON string.
     pub fn JSON(self: *ResponseWriter, status: int, data: string) {
         self.status = status
-        self.headers["Content-Type"] = "application/json"
+        self.Header("Content-Type", "application/json")
         self.resetBody(data)
     }
 
@@ -308,21 +341,21 @@ pub struct ResponseWriter {
     // body to the provided string.
     pub fn Text(self: *ResponseWriter, status: int, data: string) {
         self.status = status
-        self.headers["Content-Type"] = "text/plain"
+        self.Header("Content-Type", "text/plain")
         self.resetBody(data)
     }
 
     // JSONValue marshals a json.Value and writes it as a JSON response.
     pub fn JSONValue(self: *ResponseWriter, status: int, v: json.Value) {
         self.status = status
-        self.headers["Content-Type"] = "application/json"
+        self.Header("Content-Type", "application/json")
         self.resetBody(json.MarshalValue(v))
     }
 
     // HTML sets the response status, Content-Type to text/html, and the body.
     pub fn HTML(self: *ResponseWriter, status: int, data: string) {
         self.status = status
-        self.headers["Content-Type"] = "text/html; charset=utf-8"
+        self.Header("Content-Type", "text/html; charset=utf-8")
         self.resetBody(data)
     }
 

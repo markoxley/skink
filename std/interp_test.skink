@@ -480,3 +480,28 @@ pub fn TestInterpModuloExpr() {
         testing.Errorf("Interp modulo: expected 'Remainder: 2', got '" + result + "'")
     }
 }
+
+// TestEscapedBraceLiteral guards comp_error.md #181: \{ and \} are brace
+// escapes — the interpolation splitter collapses them to bare braces and
+// never treats them as expression openers. This is the only way to write
+// literals like SAML "${user.name}" placeholders inside interpolated
+// strings; before the escape existed the braces sub-parsed as a field
+// access and compilation failed with "undefined variable: user".
+pub fn TestEscapedBraceLiteral() {
+    lit := "$\{user.name}"
+    testing.AssertEqualString("${" + "user.name}", lit, "escaped braces render as literal placeholders")
+}
+
+// TestEscapedCloseBrace covers the \} half of the #181 escape pair.
+pub fn TestEscapedCloseBrace() {
+    lit := "a\}b"
+    testing.AssertEqualString("a" + "}" + "b", lit, "escaped close brace renders literally")
+}
+
+// TestEscapeDoesNotBreakInterpolation is the #181 positive control: real
+// interpolation in the same string as escaped braces still evaluates.
+pub fn TestEscapeDoesNotBreakInterpolation() {
+    name := "world"
+    lit := "$\{template} hello {name}"
+    testing.AssertEqualString("${" + "template} hello world", lit, "escapes and interpolation coexist")
+}

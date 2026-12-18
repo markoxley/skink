@@ -233,10 +233,9 @@ pub fn Cookie(c: *Ctx, name: string) -> string {
     return ""
 }
 
-// SetCookie sets a response cookie (append-style Set-Cookie header —
-// repeated Set-Cookie headers are supported by the writer's Header
-// map only for a single value, so multiple cookies must use distinct
-// calls carefully; most apps set one session cookie).
+// SetCookie adds a response cookie. Since the writer gained ordered
+// multi-value headers (comp_error.md #177), every SetCookie call emits
+// its own Set-Cookie line — several cookies per response simply work.
 pub fn SetCookie(c: *Ctx, name: string, value: string, maxAgeSecs: int, path: string, httpOnly: bool) {
     v := str.Concat(name, str.Concat("=", value))
     if str.Len(path) > 0 {
@@ -249,13 +248,13 @@ pub fn SetCookie(c: *Ctx, name: string, value: string, maxAgeSecs: int, path: st
         v = str.Concat(v, "; HttpOnly")
     }
     v = str.Concat(v, "; SameSite=Lax")
-    c.Res.Header("Set-Cookie", v)
+    c.Res.AddHeader("Set-Cookie", v)
 }
 
 // ClearCookie expires a cookie.
 pub fn ClearCookie(c: *Ctx, name: string, path: string) {
     v := str.Concat(name, str.Concat("=; Path=", str.Concat(path, "; Max-Age=0")))
-    c.Res.Header("Set-Cookie", v)
+    c.Res.AddHeader("Set-Cookie", v)
 }
 
 // ---- locals ----------------------------------------------------------------------

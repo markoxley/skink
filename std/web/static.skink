@@ -96,12 +96,18 @@ fn serveFile(rootDir: string, req: types.Request, w: *types.ResponseWriter) {
 
     // Defense in depth: realpath the joined path and require it to stay
     // inside the canonical root — catches symlink escapes that lexical
-    // checks miss.
-    absTarget := path.Abs(filePath)
-    if absTarget != rootDir && !str.StartsWith(absTarget, str.Concat(rootDir, "/")) {
-        w.WriteHeader(403)
-        w.Write("Forbidden")
-        return
+    // checks miss. Embedded int: roots skip this entirely: the embedded
+    // table has no symlinks, path.Abs would mangle the scheme, and the
+    // lexical ".." rejection above is already total (comp_error.md #180).
+    isInt := str.StartsWith(rootDir, "int:")
+    absTarget := filePath
+    if !isInt {
+        absTarget = path.Abs(filePath)
+        if absTarget != rootDir && !str.StartsWith(absTarget, str.Concat(rootDir, "/")) {
+            w.WriteHeader(403)
+            w.Write("Forbidden")
+            return
+        }
     }
     filePath = absTarget
 
@@ -123,12 +129,16 @@ fn serveFile(rootDir: string, req: types.Request, w: *types.ResponseWriter) {
         }
         indexPath = str.Concat(indexPath, "index.html")
         // index.html may itself be a symlink escaping root — recheck
-        // containment on the canonical fallback target.
-        idxAbs := path.Abs(indexPath)
-        if idxAbs != rootDir && !str.StartsWith(idxAbs, str.Concat(rootDir, "/")) {
-            w.WriteHeader(403)
-            w.Write("Forbidden")
-            return
+        // containment on the canonical fallback target. Embedded roots
+        // skip realpath for the same reason as the main target.
+        idxAbs := indexPath
+        if !isInt {
+            idxAbs = path.Abs(indexPath)
+            if idxAbs != rootDir && !str.StartsWith(idxAbs, str.Concat(rootDir, "/")) {
+                w.WriteHeader(403)
+                w.Write("Forbidden")
+                return
+            }
         }
         f, openErr = fs.Open(idxAbs, "rb")
         if openErr.message != "" {
@@ -173,12 +183,25 @@ fn serveFile(rootDir: string, req: types.Request, w: *types.ResponseWriter) {
 // different roots can be mounted on one router (comp_error.md #60).
 // rootDir is canonicalized once here (realpath; "" maps to the cwd) —
 // request paths that escape it via "..", "//", or symlinks get 403.
+// An "int:"-prefixed root instead serves the binary's embedded table
+// (comp_error.md #180), so single-binary deployments can ship their
+// assets with `embed` declarations and need no hand-rolled handler;
+// traversal rejection is identical (the embed table has no symlinks).
 pub fn FileServer(rootDir: string) -> types.Handler {
     root := rootDir
     if str.Len(root) == 0 {
         root = "."
     }
-    root = path.Abs(root)
+    if str.StartsWith(root, "int:") {
+        // Embedded root: serve from the binary's embedded table. No
+        // realpath — the scheme is not a filesystem path; trailing
+        // slashes are dropped so key joining stays exact.
+        for str.Len(root) > 4 && str.EndsWith(root, "/") {
+            root = str.Substr(root, 0, str.Len(root) - 1)
+        }
+    } else {
+        root = path.Abs(root)
+    }
     return fn(req: types.Request, w: *types.ResponseWriter) {
         serveFile(root, req, w)
     }

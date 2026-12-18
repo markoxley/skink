@@ -84,3 +84,28 @@ pub fn TestVerbHelpers() {
         testing.AssertEqualInt(200, w.Status(), str.Concat(methods[i], " route matched"))
     }
 }
+
+// mw404Ran records whether the middleware chain executed for the
+// unmatched request in TestUseWebMiddlewareSees404.
+var mw404Ran = false
+
+// TestUseWebMiddlewareSees404 guards comp_error.md #179: middleware
+// registered via UseWeb must run for UNMATCHED requests too — a request
+// logger that misses 404s is an observability hole, and auth middleware
+// must not be bypassable by guessing unregistered paths. The probe header
+// proves the chain executed; the body proves the 404 handler ran inside it.
+pub fn TestUseWebMiddlewareSees404() {
+    mw404Ran = false
+    a := app.New(0)
+    app.Get(&a, "/exists", echoH)
+    app.UseWeb(&a, fn(next: fn(*ctx.Ctx)) -> fn(*ctx.Ctx) {
+        return fn(c: *ctx.Ctx) {
+            mw404Ran = true
+            next(c)
+        }
+    })
+    w := types.NewResponseWriter()
+    a.R.ServeHTTP(types.NewRequest("GET", "/definitely-not-registered", "", make(map[string]string), ""), w)
+    testing.AssertEqualInt(404, w.Status(), "unmatched request still 404s")
+    testing.AssertTrue(mw404Ran, "middleware observed the 404")
+}

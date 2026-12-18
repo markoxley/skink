@@ -173,3 +173,45 @@ pub fn TestArgsForDeclsBadSpec() {
     _, errs := linkspec.ArgsForDecls(root + "/proj", decls)
     testing.AssertTrue(len(errs) > 0, "missing source is an error")
 }
+
+// TestArgsForDeclsNestedEntry guards comp_error.md #182: with the project
+// root skink.toml two or more directories above the entry file, the root
+// manifest's [link] flags must still reach the clang argv. The pre-fix
+// bound (dirName(entryDir)) sat INSIDE the project tree for nested entries
+// and the upward walk stopped before reaching the root manifest, silently
+// dropping -l flags into undefined-reference link failures — exactly what
+// the Keyhole port hit with `skink -t` test mains beside internal packages.
+pub fn TestArgsForDeclsNestedEntry() {
+    root := "/tmp/skink_linkspec_nested"
+    mkdirs(root + "/proj/internal/models")
+    fs.WriteAll(root + "/proj/skink.toml",
+        "[package]\nname=\"proj\"\n\n[link]\nlibs=[\"crypt\"]\n")
+
+    var decls []ast.Stmt
+    // Entry is <root>/proj/internal/models — two levels below the root.
+    // The decl lives in the same tree, as generated test mains do.
+    decls = append(decls, ast.Stmt{filePath: root + "/proj/internal/models/models.skink"})
+
+    args, errs := linkspec.ArgsForDecls(root + "/proj/internal/models", decls)
+    testing.AssertEqualInt(0, len(errs), "no errors")
+    joined := str.Join(args, "|")
+    testing.AssertContains(joined, "-lcrypt", "root manifest lib reaches argv from nested entry")
+}
+
+// TestArgsForDeclsShallowEntryUnchanged is the #182 control: the classic
+// shallow layout (entry directly under the project root) behaves exactly
+// as before — the root manifest applies.
+pub fn TestArgsForDeclsShallowEntryUnchanged() {
+    root := "/tmp/skink_linkspec_shallow"
+    mkdirs(root + "/proj/lib")
+    fs.WriteAll(root + "/proj/skink.toml",
+        "[package]\nname=\"proj\"\n\n[link]\nlibs=[\"m\"]\n")
+
+    var decls []ast.Stmt
+    decls = append(decls, ast.Stmt{filePath: root + "/proj/lib/lib.skink"})
+
+    args, errs := linkspec.ArgsForDecls(root + "/proj", decls)
+    testing.AssertEqualInt(0, len(errs), "no errors")
+    joined := str.Join(args, "|")
+    testing.AssertContains(joined, "-lm", "root manifest lib still applies for shallow entries")
+}

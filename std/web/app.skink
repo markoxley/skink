@@ -42,6 +42,7 @@ pub struct App {
     Port:   int
     srv:    server.Server
     webMws: []fn(fn(*ctx.Ctx)) -> fn(*ctx.Ctx)
+    nfInstalled: bool  // whether the not-found middleware adapter is installed
 }
 
 // New creates an App on the given port.
@@ -50,10 +51,47 @@ pub fn New(port: int) -> App {
     return App{R: router.NewRouter(), Port: port, webMws: mws}
 }
 
+// EnableNotFoundMiddleware routes unmatched requests through the web
+// middleware chain: the router invokes this adapter for 404s, and the
+// adapter composes a.webMws around the plain 404 exactly like a matched
+// route — logging middleware observes every request and auth middleware
+// cannot be bypassed by guessing unregistered paths (comp_error.md #179).
+// Installed automatically on the first route registration; explicit
+// calls are harmless (idempotent semantics).
+pub fn EnableNotFoundMiddleware(a: *App) {
+    if a.nfInstalled {
+        return
+    }
+    a.nfInstalled = true
+    // Build the adapter inline rather than via mkAdapter — mkAdapter
+    // calls back into this installer for user routes, and the recursion
+    // must terminate here.
+    h := fn(c: *ctx.Ctx) {
+        ctx.SendStatus(c, 404)
+    }
+    a.R.SetNotFound(fn(req: types.Request, res: *types.ResponseWriter) {
+        c := ctx.NewCtx(req, res)
+        var chain fn(*ctx.Ctx)
+        chain = h
+        for i := len(a.webMws) - 1; i >= 0; i = i - 1 {
+            chain = a.webMws[i](chain)
+        }
+        chain(&c)
+    })
+}
+
 // mkAdapter wraps a web handler as a std/web types.Handler. The
 // returned closure reads a.webMws at request time so middleware order
 // is registration order regardless of route registration.
+//
+// The first registration also installs the not-found adapter: unmatched
+// requests then flow through the same web middleware chain as matched
+// ones — a request logger observes 404s and auth middleware cannot be
+// bypassed by guessing unregistered paths (comp_error.md #179). This is
+// the earliest point the user's App pointer exists (New returns by
+// value, so capturing there would dangle).
 fn mkAdapter(a: *App, h: fn(*ctx.Ctx)) -> types.Handler {
+    EnableNotFoundMiddleware(a)
     return fn(req: types.Request, res: *types.ResponseWriter) {
         ctx := ctx.NewCtx(req, res)
         var cur fn(*ctx.Ctx)

@@ -137,3 +137,40 @@ pub fn TestFileServerRejectsNestedTraversal() {
         Errorf("FileServer leaked /etc/passwd via nested traversal")
     }
 }
+
+embed "static_testdata"
+
+fn getEmbedded(root: string, path: string) -> *types.ResponseWriter {
+    var h types.Handler
+    h = static.FileServer(root)
+    headers := make(map[string]string)
+    req := types.NewRequest("GET", path, "", headers, "")
+    w := types.NewResponseWriter()
+    h(req, w)
+    return w
+}
+
+// TestFileServerEmbeddedRoot guards comp_error.md #180: FileServer accepts
+// "int:" embedded roots, so single-binary deployments serve embedded assets
+// without hand-rolled handlers. static_testdata/hello.txt contains
+// "hello embedded world" (fixture in std/web/static_testdata).
+pub fn TestFileServerEmbeddedRoot() {
+    w := getEmbedded("int:static_testdata", "/hello.txt")
+    testing.AssertEqualInt(200, w.Status(), "embedded file serves 200")
+    testing.AssertEqualString("hello embedded static", w.ResponseBody(), "embedded body matches")
+}
+
+// TestFileServerEmbeddedMissing is the #180 negative case: absent embedded
+// keys return 404, not a crash or an empty 200.
+pub fn TestFileServerEmbeddedMissing() {
+    w := getEmbedded("int:static_testdata", "/no-such-file.bin")
+    testing.AssertEqualInt(404, w.Status(), "missing embedded key returns 404")
+}
+
+// TestFileServerEmbeddedTraversal guards that the int: support did not
+// weaken the traversal rules: embedded tables may not have symlinks, but
+// ".." components are still refused outright.
+pub fn TestFileServerEmbeddedTraversal() {
+    w := getEmbedded("int:static_testdata", "/../hello.txt")
+    testing.AssertEqualInt(403, w.Status(), "traversal attempt refused")
+}

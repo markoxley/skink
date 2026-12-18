@@ -31,6 +31,8 @@ pub struct Route {
 pub struct Router {
     routes: []Route  // the routes
     middlewares: []types.Middleware  // the middlewares
+    notFound: types.Handler  // custom not-found handler; zero value = plain 404
+    hasNotFound: bool  // whether a custom not-found handler is installed
 
     // Handle registers a handler for the given HTTP method and URL pattern.
     pub fn Handle(self: *Router, method: string, pattern: string, handler: types.Handler) {
@@ -120,14 +122,29 @@ pub struct Router {
         return empty, false
     }
 
+    // SetNotFound installs a custom handler for unmatched requests. The
+    // handler runs through the same middleware chain as matched routes.
+    pub fn SetNotFound(self: *Router, handler: types.Handler) {
+        self.notFound = handler
+        self.hasNotFound = true
+    }
+
     // ServeHTTP matches a request and applies the middleware chain before
-    // invoking the final handler. Returns 404 if no route matches.
+    // invoking the final handler. Unmatched requests run the not-found
+    // handler (custom, or the plain 404 default) THROUGH the same
+    // middleware chain — middleware that observes or logs requests must
+    // see 404s too (comp_error.md #179).
     pub fn ServeHTTP(self: *Router, req: types.Request, w: *types.ResponseWriter) {
         handler, found := self.matchRoute(&req)
         if !found {
-            w.WriteHeader(404)
-            w.Write("Not Found")
-            return
+            if self.hasNotFound {
+                handler = self.notFound
+            } else {
+                handler = fn(req2: types.Request, w2: *types.ResponseWriter) {
+                    w2.WriteHeader(404)
+                    w2.Write("Not Found")
+                }
+            }
         }
 
         // Apply middleware chain (innermost last).

@@ -538,7 +538,17 @@ fn computeWeekNumber(year: int, month: int, day: int) -> int {
 }
 
 // formatDateTime formats a DateTime according to the layout string.
+//
+// Go reference-time layouts are rejected LOUDLY: Go layouts always carry
+// the reference year "2006" (plus tokens like 01/02/15:04), none of which
+// are native tokens — native layouts are alphabetic (yyyy-MM-dd HH:mm:ss).
+// Before this guard a Go layout silently echoed verbatim into output —
+// e.g. validUntil="2006-01-02T15:04:05Z" in generated SAML metadata —
+// the worst possible failure mode for a timestamp (comp_error.md #178).
 fn formatDateTime(dt: DateTime, layout: string) -> string {
+    if str.Contains(layout, "2006") {
+        panic("time.Format: layout looks like a Go reference-time layout (contains \"2006\"); use native tokens like yyyy-MM-dd HH:mm:ss")
+    }
     result := ""
     i := 0
     for i < str.Len(layout) {

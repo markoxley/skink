@@ -421,16 +421,32 @@ fn findManifest(startDir: string, boundDir: string) -> string {
 // ArgsForDecls collects the clang arguments implied by the [link]
 // sections governing every resolved source file in decls. For cached
 // module files the search walks up to the scales package root (covering
-// subpath manifests); for all other files it walks up no further than
-// the parent of the entry directory, which locates the project's own
-// manifest and in-repo module manifests without leaking into unrelated
-// ancestor directories. Each manifest is parsed and validated once.
+// subpath manifests); for project files the search is anchored at the
+// PROJECT ROOT — the nearest manifest discovered walking up from the
+// entry directory itself, the same project-root discovery every build
+// tool uses — so nested entry layouts (internal/x/y_test.skink, test
+// mains generated beside internal packages) find the root manifest
+// exactly like the top-level build does. The pre-#182 bound
+// (dirName(entryDir)) assumed the entry sat one level under the root;
+// any deeper entry put the bound INSIDE the project tree and the walk
+// stopped before reaching the root manifest, silently dropping [link]
+// flags into confusing undefined-reference link failures
+// (comp_error.md #182). Each manifest is parsed and validated once.
 // Returns (args, errors); non-empty errors should fail the build.
 pub fn ArgsForDecls(entryDir: string, decls: []ast.Stmt) -> ([]string, []string) {
     var args []string
     var errs []string
     seen := make(map[string]bool)
-    entryBound := dirName(entryDir)
+    // Project-root discovery: the nearest skink.toml at or above the
+    // entry directory. "" as the bound means walk to the filesystem
+    // root; the first manifest found ends the walk by definition, so
+    // unrelated ancestors are never consulted beyond the first hit —
+    // matching how cargo/go discover project roots.
+    entryManifest := findManifest(entryDir, "")
+    projectRoot := ""
+    if str.Len(entryManifest) > 0 {
+        projectRoot = dirName(entryManifest)
+    }
 
     for i := 0; i < len(decls); i = i + 1 {
         fp := decls[i].filePath
@@ -438,9 +454,16 @@ pub fn ArgsForDecls(entryDir: string, decls: []ast.Stmt) -> ([]string, []string)
             continue
         }
         pkgRoot := pkgRootFor(fp)
-        bound := entryBound
+        bound := ""
         if str.Len(pkgRoot) > 0 {
             bound = pkgRoot
+        } else if str.Len(projectRoot) > 0 {
+            // In-project decls walk no further than the project root —
+            // inclusive, so the root manifest itself is found. Decls
+            // outside the project tree (std library, unrelated paths)
+            // are unaffected: their upward walk simply finds no
+            // manifest unless their own tree provides one.
+            bound = projectRoot
         }
         manifestPath := findManifest(dirName(fp), bound)
         if str.Len(manifestPath) == 0 || seen[manifestPath] {

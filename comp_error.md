@@ -385,7 +385,7 @@ intVal had been verified.
 - **Reproduction context:** discovered with a temporary scales-cache package layout because the reproducer imported both `mod/markoxley/skink-gnome` and `mod/markoxley/skink-gnome/adwaita`. It is worth first checking whether plain neighboring imports reproduce the same behavior with two small fixture modules: one exporting `MajorVersion`, one not exporting it, both imported by `main`.
 - **Required regression test when fixed:** a compile-fail fixture importing two modules where `a.MajorVersion()` exists and `b.MajorVersion()` does not; `b.MajorVersion()` must produce the missing-export diagnostic and must never reach emitter/clang. Include a positive control that `a.MajorVersion()` still resolves normally.
 
-## #175 — global `[]struct` slice literal emits invalid IR (undefined element alloca) — OPEN
+## #175 — global `[]struct` slice literal emits invalid IR (undefined element alloca) — FIXED 2026-12-18
 
 - **Severity:** medium — compilation fails in clang; workaround exists.
 - **Symptom:** a package-level slice literal whose elements are struct literals produces IR where the per-element store destination is never defined:
@@ -421,7 +421,9 @@ intVal had been verified.
 - **Found via:** `var retentionSettings = []retentionSetting{...}` in the Keyhole Skink port (`cmd/keyhole_web/routes/admin/admin.skink`); moved to lazy init as the workaround. Repro above confirmed 2026-12-18 on the installed toolchain.
 - **Required regression test when fixed:** a `std/` fixture with a global `[]struct` literal (2+ elements, mixed field types) that compiles, runs, and reads back element fields.
 
-## #176 — `map[string]map[string]T` with struct `T` emits invalid IR map type name — OPEN
+- **Fix applied (2026-12-18):** `_skink_global_init` now buffers its body and hoists entry-block allocas ahead of it — the same discipline every other function emission follows. Previously `emitAlloca` wrote to `allocaBuffer`, which the hand-emitted init function never flushed, so struct-element copies stored to registers that were never defined. Regression: `std/compiler_fixes_test.skink` `TestGlobalStructSliceLiteral` (2-element mixed-field global struct slice read back at runtime).
+
+## #176 — `map[string]map[string]T` with struct `T` emits invalid IR map type name — FIXED 2026-12-18
 
 - **Severity:** medium — clang rejects the emitted IR; no diagnostic from the checker.
 - **Symptom:** any operation that loads a nested map value whose element type is a struct produces a malformed LLVM type spelling:
@@ -456,7 +458,9 @@ intVal had been verified.
 - **Found via:** `var providerCache = make(map[string]map[string]IdentityProvider)` in the Keyhole port (`internal/providers/providers.skink`) triggered this during integration builds; minimal repro above still fails on the installed toolchain as of 2026-12-18.
 - **Required regression test when fixed:** a `std/` fixture that builds, inserts, and looks up entries in `map[string]map[string]S` for a struct `S`, plus a `map[int]map[string]int` control.
 
-## #177 — `std/web` response headers are single-valued; multiple `Set-Cookie` cannot be sent — LIMITATION
+- **Fix applied (2026-12-18):** `desanitizeLLTypeName` now decodes only the TRAILING `Ptr` for `map_`-prefixed names (same rule struct/set names already used). Nested map type names are compositional — inner `Ptr` tokens belong to the inner encoding — and replace-all corrupted them into the unparseable `map_i8*__struct_provider*`. Regression: `std/compiler_fixes_test.skink` `TestNestedMapStructValues` + `TestNestedMapIntControl`.
+
+## #177 — `std/web` response headers are single-valued; multiple `Set-Cookie` cannot be sent — FIXED 2026-12-18
 
 - **Severity:** medium — real HTTP semantics gap; responses that must set several cookies (login flows commonly emit 3–4) cannot express it.
 - **Symptom:** `types.ResponseWriter` stores headers in `map[string]string`, so a second `Header("Set-Cookie", ...)` overwrites the first; only the last cookie reaches the wire.
@@ -464,34 +468,44 @@ intVal had been verified.
 - **Proper fix direction:** store headers as `map[string][]string` (or an ordered pair list) in `ResponseWriter` and emit one header line per value in `server`'s response serialization.
 - **Also affects:** `Vary`, `Warning`, `WWW-Authenticate`, `Link`, and any spec-defined multi-value response header.
 
-## #178 — `time.Format` silently echoes unrecognized (Go-style) layouts — LIMITATION/FOOTGUN
+- **Fix applied (2026-12-18):** `ResponseWriter` now carries an ordered `headerKeys`/`headerVals` pair list — one entry per header LINE. `Header()` keeps set semantics (replaces existing lines for the key); new `AddHeader()` appends additional lines. Serialization emits every line in registration order; `ctx.SetCookie`/`ClearCookie` use `AddHeader`, so login flows can set several cookies. The capitalization-permutation workaround is no longer needed. Regression: `std/web/server_test.skink` `TestMultiValueSetCookieSerialization` + `TestHeaderSetSemanticsReplaceMulti`.
+
+## #178 — `time.Format` silently echoes unrecognized (Go-style) layouts — FIXED 2026-12-18
 
 - **Severity:** low-medium — silent wrong output, no diagnostic.
 - **Symptom:** `time.Format` implements the `yyyy-MM-dd HH:mm:ss` token family. Porting Go code that passes reference-time layouts — `.Format("2006-01-02T15:04:05Z")` — compiles and returns the layout text verbatim (`"2006-01-02T15:04:05Z"` as the formatted result) instead of a timestamp.
 - **Found via:** `samlTime`/`samlIssueInstant` in the Keyhole port produced `validUntil="2006-01-02T15:04:05Z"` in SAML metadata.
 - **Fix direction (optional):** detect the Go reference-time signature tokens (`2006`, `Jan`, `MST`, `15:04`) in `formatDateTime` and either translate them to the native tokens or panic with a clear message — silent pass-through is the worst of both.
 
-## #179 — `app.UseWeb` middleware does not run for unmatched requests — LIMITATION
+- **Fix applied (2026-12-18):** `formatDateTime` panics with a clear message when the layout contains `2006` — the Go reference year never appears in native alphabetic layouts, so this is unambiguous. Loud failure beats silent timestamp garbage in security tokens. Regression: `std/time_test.skink` `TestFormatGoLayoutPanics` + `TestFormatNativeUnaffected`.
+
+## #179 — `app.UseWeb` middleware does not run for unmatched requests — FIXED 2026-12-18
 
 - **Severity:** low — observability gap only.
 - **Symptom:** route middleware registered via `app.UseWeb` wraps matched route adapters after routing; a request that hits no route returns the router's own 404 without passing through the middleware chain — so a request-logging middleware installed this way never sees 404s.
 - **Found via:** the Keyhole port logs every request (`request` log entries) like the Go service; unmatched requests currently produce no log entry.
 - **Fix direction:** run `UseWeb` wrappers around the router's not-found fallback as well, or expose a not-found-handler hook that participates in the middleware chain.
 
-## #180 — `std/web/static.FileServer` cannot serve embedded `int:` assets — LIMITATION
+- **Fix applied (2026-12-18):** the router gained a `SetNotFound` hook and unmatched requests now run through the standard middleware chain; the app layer auto-installs a ctx-aware not-found adapter on first route registration, composed through `webMws` at request time exactly like matched routes. Logging middleware observes 404s; auth middleware cannot be bypassed by guessing unregistered paths. Regression: `std/web/app_test.skink` `TestUseWebMiddlewareSees404`.
+
+## #180 — `std/web/static.FileServer` cannot serve embedded `int:` assets — FIXED 2026-12-18
 
 - **Severity:** low — forces re-implementing static file serving for embedded-asset binaries.
 - **Symptom:** `static.FileServer` resolves paths on the real filesystem only; `fs`-embedded assets under `int:` cannot be served through it, so embedded deployments must hand-roll a handler (the Keyhole port does, including gzip and MIME tables).
 - **Fix direction:** let `FileServer` accept `int:` roots (fs.Stat/ReadAll already understand the scheme) or expose a second constructor for embedded trees.
 
-## #181 — `${...}` placeholder literals collide with `{expr}` string interpolation — FOOTGUN
+- **Fix applied (2026-12-18):** `FileServer` accepts `int:`-prefixed roots and serves them from the binary's embedded table (fs.Open/Stat already understand the scheme). Realpath containment is skipped for embedded roots — the table has no symlinks and the lexical `..` rejection is total — while `index.html` fallback, MIME detection and traversal refusal behave identically. Regression: `std/web/static_test.skink` `TestFileServerEmbeddedRoot`/`Missing`/`Traversal` with the `std/web/static_testdata` fixture.
+
+## #181 — `${...}` placeholder literals collide with `{expr}` string interpolation — FIXED 2026-12-18
 
 - **Severity:** low — confusing diagnostic, easy workaround.
 - **Symptom:** `lit := "${user.name}"` fails with `undefined variable: user` — the `{expr}` interpolation scanner treats `{user.name}` as an embedded expression; there is no escape sequence for a literal `}`-terminated brace expression, and no `$$`/`{{` escape convention documented.
 - **Workaround:** build such literals by concatenation (`"${" + "user.name}"`) — used in the Keyhole port for SAML `${...}` placeholder resolution.
 - **Fix direction:** document the collision in the string-interpolation docs, or add a recognized escape (`\${` / `{{`) that emits a literal brace run.
 
-## #182 — `[link]` manifest discovery bound can hide the project root `skink.toml` — OPEN
+- **Fix applied (2026-12-18):** `\{` and `\}` are now brace escapes: the interpolation splitter collapses them to bare braces and never treats them as expression openers, so `"$\{user.name}"` yields `${user.name}`. Strings containing the escapes always route through the splitter so collapsing is uniform. Known limitation (documented in `std/parser.skink`): a genuine backslash byte immediately followed by a brace cannot express backslash + interpolation after `\\` collapsing — build that sequence by concatenation.
+
+## #182 — `[link]` manifest discovery bound can hide the project root `skink.toml` — FIXED 2026-12-18
 
 - **Severity:** medium — missing link flags surface as confusing `undefined reference` linker failures, not a diagnostic.
 - **Symptom:** compiling an entry file nested two or more directories below the project root silently drops the root manifest's `[link]` section. In the Keyhole project (`skink.toml` declares `libs = ["crypt"]`), `skink -o bin/keyhole cmd/keyhole/main.skink` links `libcrypt.so.2` correctly, but `skink -o m internal/models/x.skink` (and the `__skink_test_main` files `skink -t` generates beside `internal/models/models_test.skink`) fails at link time with `undefined reference to 'crypt'`.
@@ -500,3 +514,4 @@ intVal had been verified.
 - **Workaround used in Keyhole:** place `*_test.skink` files in a top-level `tests/` directory. The imported `internal/*` decls' own upward walks reach `./skink.toml` without crossing the `tests` bound, so `-lcrypt` applies regardless of test-file depth.
 - **Fix direction:** bound the walk at the parent of the *deepest* decl directory (or the filesystem root) rather than `dirName(entryDir)`, or make `findManifest` check `IsFile(d + "/skink.toml")` before the bound comparison — the check already runs first, so a manifest *at* the bound is honoured; the gap is only that the bound may be a strict descendant of the real project root.
 - **Required regression test when fixed:** a fixture `proj/skink.toml` with `[link] libs=["m"]` (or any lib), entry at `proj/a/b/c_test.skink`-style depth importing a module under `proj/internal/`, asserting `-l` reaches the clang argv — e.g. link an extern declared in the module against the lib and run it.
+- **Fix applied (2026-12-18):** `ArgsForDecls` now discovers the project root first — the nearest `skink.toml` walking up from the entry directory, matching standard build-tool discovery — and uses it as the inclusive walk bound for in-project decls. Nested entries (`internal/models/x_test` depth) find the root manifest exactly like the top-level build. Regression: `std/linkspec_test.skink` `TestArgsForDeclsNestedEntry` + `TestArgsForDeclsShallowEntryUnchanged`.

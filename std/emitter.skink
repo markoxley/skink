@@ -3258,7 +3258,14 @@ fn parseMapTypeLL(llType: string) -> (string, string, bool) {
 // desanitizeLLTypeName reverses the sanitizeLLTypeName encoding.
 fn desanitizeLLTypeName(s: string) -> string {
     isStructType := str.StartsWith(s, "struct_") || str.StartsWith(s, "set_")
-    if isStructType {
+    isMapType := str.StartsWith(s, "map_")
+    if isStructType || isMapType {
+        // Suffix-only Ptr decoding: struct/set/map names are compositional
+        // — a nested map type embeds its own already-encoded name
+        // (map_i8Ptr__struct_providerPtr), where every inner "Ptr" is part
+        // of the inner encoding and only the TRAILING one is this level's
+        // pointer star. Replace-all corrupted nested maps into
+        // "map_i8*__struct_provider*" — unparseable IR (comp_error.md #176).
         if str.EndsWith(s, "Ptr") {
             s = str.Concat(str.Substr(s, 0, str.Len(s) - 3), "*")
         }
@@ -17637,8 +17644,15 @@ fn emitRuntimeMain(cg: *CodeGen, decls: []ast.Stmt) {
 
     // Emit global init function (initializes module-level vars with initializers)
     if len(cg.globalInits) > 0 {
-        emitln(cg, "define void @_skink_global_init() {\n")
-        emitln(cg, "entry:\n")
+        // The body must be buffered separately and the entry-block
+        // allocas hoisted ahead of it — the same discipline every other
+        // function emission follows. Struct-literal initializers copy
+        // through alloca-backed temporaries (emitRetainStructHeapFields),
+        // and emitAlloca writes to allocaBuffer rather than inline, so
+        // emitting the body inline produced stores to registers that
+        // were never defined (comp_error.md #175).
+        savedOut := cg.out
+        cg.out = str.NewBuilder(4096)
         savedCgMod := cg.currentModule
         savedCheckerMod := cg.checker.currentModule
         savedFile := cg.currentFilePath
@@ -17673,6 +17687,23 @@ fn emitRuntimeMain(cg: *CodeGen, decls: []ast.Stmt) {
         cg.currentModule = savedCgMod
         cg.checker.currentModule = savedCheckerMod
         cg.currentFilePath = savedFile
+        bodyText := str.BuilderValue(cg.out)
+        bodyLen := str.LenBuilder(cg.out)
+        cg.out = savedOut
+        emitln(cg, "define void @_skink_global_init() {\n")
+        emitln(cg, "entry:\n")
+        allocaText := str.BuilderValue(cg.allocaBuffer)
+        if str.LenBuilder(cg.allocaBuffer) > 0 {
+            cg.out.Write(allocaText)
+            cg.out.WriteByte(10)
+        }
+        // The buffer is per-function: reset it so nothing leaks into
+        // whatever is emitted after the init function.
+        cg.allocaBuffer = str.NewBuilder(4096)
+        if bodyLen > 0 {
+            cg.out.Write(bodyText)
+            cg.out.WriteByte(10)
+        }
         emitln(cg, "  ret void\n")
         emitln(cg, "}\n")
     }
