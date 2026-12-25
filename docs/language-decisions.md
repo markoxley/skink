@@ -93,6 +93,16 @@ entropy on first use and serialised for thread safety. `rand.Bytes` is
 OS-entropy backed. Anything security-sensitive must use
 `crypto.RandomBytes` instead.
 
+## Binary data is `[]uint8`, not string
+
+Skink strings are NUL-terminated text carriers. Embedded NUL bytes are
+rejected in string literals and string builders because every text
+operation treats NUL as the end of the value. Binary data must use
+`[]uint8` and the explicit-length APIs in `std/binary`, `std/fs`, and
+`std/io` (`ReadAllBytes`, `WriteAllBytes`, Reader/Writer byte variants).
+`binary.RawString` exists only as a carrier pointer for explicit-length
+C/file APIs; its string length is not meaningful for binary data.
+
 ## Memory management: RC, cycles, and weak references
 
 Heap objects are reference-counted. Reference cycles are reclaimable
@@ -131,10 +141,13 @@ so neither users nor reviewers rediscover them by accident:
 - **No prebuilt macOS (darwin) assets.** Published releases ship Linux and
   Windows archives only; macOS builds require a cross-built stage-0 and
   `make STAGE0=/path/to/skink` (see the README macOS note).
-- **`any` map/set keys use conservative type-erasure heuristics** —
-  `reflect_equals`/`reflect_hash` treat two distinct but byte-identical
-  mapped structures as equal; inherent to type erasure and documented in
-  `std/reflect.skink`.
+- **`any` equality is raw erased-word identity unless the concrete type is
+  supplied.** `reflect.Hash`/`reflect.Equals` never infer string-ness from
+  memory layout. The concrete string type compares and hashes content;
+  unknown/non-string type names compare the erased word itself. Generic
+  containers should therefore use `reflect.HashOf<T>`/`EqualsOf<T>` or
+  checker-proven concrete types, not an untyped `any` key, when value
+  equality matters.
 
 ## 2026-12-14 branch-review decisions — PROPOSED, pending Mark's ratification
 

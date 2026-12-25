@@ -393,19 +393,39 @@ pub fn FieldAddr(structPtr: int64, f: Field) -> int64 {
     return structPtr + f.offset
 }
 
-// Hash computes a hash of the given value and its type name, used for
-// hash map keying of generic values. The value arrives as `any` (i8*)
-// because generic type params monomorphize to real types — ints are
-// inttoptr'd and pointers pass through, matching the C ABI.
+// Hash computes a hash of the given value using the supplied type name,
+// used for hash map keying of generic values. Only the concrete type name
+// "string" hashes string content; every other type name hashes the raw
+// erased word without dereferencing it. The value arrives as `any` (i8*),
+// so integers are inttoptr'd and pointers pass through, matching the C ABI.
 pub fn Hash(val: any, typeName: string) -> int {
     return reflect_hash(val, typeName)
 }
 
 // Equals compares two generic values based on their type name.
-// For strings, it uses strcmp; for integers, it uses pointer equality
-// (since inttoptr values are compared as pointers).
+// For strings, it uses content equality; for integers, floats, bools, and
+// pointers, it compares the raw erased word without dereferencing it.
 pub fn Equals(a: any, b: any, typeName: string) -> bool {
     return reflect_equals(a, b, typeName)
+}
+
+// HashOf hashes val using the concrete type parameter T recovered by
+// monomorphization. Prefer this over Hash: the type name cannot disagree
+// with the value, so scalar keys are never mistaken for string pointers.
+// T must be a scalar, string, or pointer-like key type; by-value composite
+// structural hashing is not supported.
+pub fn HashOf<T>(val: T) -> int {
+    t := TypeOf<T>(val)
+    return reflect_hash(val, t.name)
+}
+
+// EqualsOf compares a and b using the concrete type parameter T recovered
+// by monomorphization. Strings compare by content; scalar bit patterns and
+// pointers compare by raw erased-word equality. By-value composite
+// structural equality is not supported.
+pub fn EqualsOf<T>(a: T, b: T) -> bool {
+    t := TypeOf<T>(a)
+    return reflect_equals(a, b, t.name)
 }
 
 extern fn reflect_get_bool(addr: int64, offset: int) -> bool

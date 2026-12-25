@@ -4,11 +4,9 @@
 //          the recognizer's per-token features, so a linear scan would cost
 //          850 string comparisons per token.
 //
-//          Uses a builtin map, not std/hashmap — generic HashMap<K,V>
-//          lookups hash erased i8* keys through a mapped-memory heuristic
-//          that has been observed to misclassify string literals
-//          depending on module import layout (comp_error.md), making
-//          membership tests nondeterministic across binaries.
+//          Uses a builtin map rather than std/hashmap because the native
+//          map already provides the exact string-key membership operation
+//          needed here without an additional container layer.
 module wordlist
 
 import "std/vox/internal/wordlist_data"

@@ -16,6 +16,7 @@
 module writer
 
 import "std/libc"
+import "std/binary"
 
 // Writer is a template interface for anything that can write bytes.
 template Writer {
@@ -26,4 +27,12 @@ template Writer {
 pub fn WriteString(w: Writer, s: string) -> int {
     n := libc.strlen(s)
     return w.Write(s, n)
+}
+
+// WriteBytes writes exactly len(data) bytes to a Writer. Unlike
+// WriteString, embedded NUL bytes do not truncate the write because the
+// slice length is explicit.
+pub fn WriteBytes(w: Writer, data: []uint8) -> int {
+    raw := binary.RawString(data)
+    return w.Write(raw, len(data))
 }

@@ -16,6 +16,7 @@
 module fs_test
 
 import "std/fs"
+import "std/binary"
 import "std/io"
 import "std/str"
 import "std/strconv"
@@ -190,5 +191,47 @@ pub fn TestWriteFileAlias() {
     data, rerr := io.ReadFile(path)
     testing.AssertEqualString("", rerr.Error(), "read ok")
     testing.AssertEqualString("alias-content", data, "round trip")
+    fs.Remove(path)
+}
+
+// binaryFixture returns bytes [65, 0, 66, 255] for filesystem binary tests.
+fn binaryFixture() -> []uint8 {
+    b := make([]uint8, 4)
+    b[0] = uint8(65)
+    b[1] = uint8(0)
+    b[2] = uint8(66)
+    b[3] = uint8(255)
+    return b
+}
+
+// TestReadWriteAllBytes guards comp_error.md #184: file I/O must support
+// explicit-length binary data without treating an embedded NUL as the end.
+pub fn TestReadWriteAllBytes() {
+    path := "/tmp/skink_fs_binary_test.bin"
+    fs.Remove(path)
+    data := binaryFixture()
+    err := fs.WriteAllBytes(path, data)
+    testing.AssertEqualString("", err.message, "binary write succeeds")
+    out, rerr := fs.ReadAllBytes(path)
+    testing.AssertEqualString("", rerr.message, "binary read succeeds")
+    testing.AssertEqualInt(4, len(out), "binary length is explicit, not strlen")
+    testing.AssertTrue(binary.Equal(data, out), "binary file round trip preserves bytes")
+    fs.Remove(path)
+}
+
+// TestAppendAllBytes verifies binary append writes every byte after an
+// existing binary prefix, including embedded NULs in both operations.
+pub fn TestAppendAllBytes() {
+    path := "/tmp/skink_fs_binary_append_test.bin"
+    fs.Remove(path)
+    data := binaryFixture()
+    err := fs.WriteFileBytes(path, data)
+    testing.AssertEqualString("", err.message, "initial binary write succeeds")
+    err2 := fs.AppendAllBytes(path, data)
+    testing.AssertEqualString("", err2.message, "binary append succeeds")
+    out, rerr := fs.ReadFileBytes(path)
+    testing.AssertEqualString("", rerr.message, "binary alias read succeeds")
+    testing.AssertEqualInt(8, len(out), "append length includes NUL-containing parts")
+    testing.AssertTrue(binary.Equal(binary.Concat(data, data), out), "binary append round trip preserves bytes")
     fs.Remove(path)
 }

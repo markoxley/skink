@@ -3531,6 +3531,10 @@ fn emitSetLiteral(cg: *CodeGen, e: ast.Expr) -> string {
     emitfmt(cg, "  %s = alloca i32\n", []string{countAlloca})
     emitfmt(cg, "  store i32 0, i32* %s\n", []string{countAlloca})
 
+    // All literal elements share the checker's element type; recover the
+    // string/non-string hint once for duplicate comparisons.
+    setElemReflectName := reflectNameForExpr(cg, e.setElems[0])
+
     // Process each element, skipping duplicates.
     i := 0
     for i < n {
@@ -3570,7 +3574,7 @@ fn emitSetLiteral(cg: *CodeGen, e: ast.Expr) -> string {
         emitfmt(cg, "  %s = load i8*, i8** %s\n", []string{existingReg, existingGep})
         existingReg = emitSetElemUnbox(cg, existingReg, elemLL)
         // Compare.
-        isDup := emitSetElemCompare(cg, elemReg, existingReg, elemLL)
+        isDup := emitSetElemCompare(cg, elemReg, existingReg, elemLL, setElemReflectName)
         foundReg := nextReg(cg)
         emitfmt(cg, "  %s = load i1, i1* %s\n", []string{foundReg, foundAlloca})
         // OR the new duplicate finding with the existing found state.
@@ -3679,16 +3683,28 @@ fn emitSetElemBox(cg: *CodeGen, reg: string, elemLL: string) -> string {
         return r
     }
     // By-value composites (e.g. a %struct.X value element) spill to an
-    // RC-managed heap copy so the boxed pointer outlives this frame.
+    // RC-managed heap copy so the boxed pointer outlives this frame. The
+    // copy owns the struct's heap fields: retain them before the shallow
+    // store, and attach the type-specific box destructor so those retained
+    // fields are released when the box itself is freed.
+    copyReg := reg
+    if isCompositeType(elemLL) && !str.EndsWith(elemLL, "*") {
+        copyReg = emitRetainStructHeapFields(cg, reg, elemLL)
+    }
     sizePtr := nextReg(cg)
     emitfmt(cg, "  %s = getelementptr %s, %s* null, i32 1\n", []string{sizePtr, elemLL, elemLL})
     sizeReg := nextReg(cg)
     emitfmt(cg, "  %s = ptrtoint %s* %s to i64\n", []string{sizeReg, elemLL, sizePtr})
     raw := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{raw, sizeReg})
+    dtor := getOrCreateBoxDtor(cg, elemLL)
+    if str.Len(dtor) > 0 {
+        emitfmt(cg, "  %s = call i8* @Skink_rc_alloc_typed(i64 %s, i8* bitcast (void (i8*)* @%s to i8*))\n", []string{raw, sizeReg, dtor})
+    } else {
+        emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{raw, sizeReg})
+    }
     typed := nextReg(cg)
     emitfmt(cg, "  %s = bitcast i8* %s to %s*\n", []string{typed, raw, elemLL})
-    emitStore(cg, elemLL, reg, elemLL, typed)
+    emitStore(cg, elemLL, copyReg, elemLL, typed)
     return raw
 }
 
@@ -3775,18 +3791,27 @@ fn receiverIsGenericInstance(cg: *CodeGen, e: ast.Expr) -> bool {
     return false
 }
 
+// reflectNameForExpr returns the concrete type-name hint used by
+// reflect_equals for an i8* value. Only builtin string needs a content
+// comparison; every other type is safely handled as raw erased-word bits.
+fn reflectNameForExpr(cg: *CodeGen, e: ast.Expr) -> string {
+    if exprIsBuiltinString(cg, e) {
+        return "string"
+    }
+    return ""
+}
+
 // emitSetElemCompare compares two set elements of the given LLVM type
 // and returns an i1 register that is true when they are equal.
-fn emitSetElemCompare(cg: *CodeGen, a: string, b: string, elemLL: string) -> string {
+fn emitSetElemCompare(cg: *CodeGen, a: string, b: string, elemLL: string, typeName: string) -> string {
     if str.Equal(elemLL, "i8*") {
-        // Erased generic elements also lower to i8* — a raw strcmp crashes
-        // on non-string elements (comp_error.md #141). reflect_equals uses
-        // a mapped-memory heuristic instead: mapped pointers compare by
-        // string content, unmapped values by raw bits — correct for real
-        // strings and for erased int/bool/float/pointer elements alike.
-        emptyStr := emitStringLiteral(cg, "")
+        // i8* is both the string representation and the erased `any` word.
+        // reflect_equals is strictly type-directed: it dereferences operands
+        // only when the checker proved the concrete element type is string,
+        // and otherwise compares the raw scalar/pointer bits.
+        tnReg := emitStringLiteral(cg, typeName)
         cmp := nextReg(cg)
-        emitfmt(cg, "  %s = call i32 @reflect_equals(i8* %s, i8* %s, i8* %s)\n", []string{cmp, a, b, emptyStr})
+        emitfmt(cg, "  %s = call i32 @reflect_equals(i8* %s, i8* %s, i8* %s)\n", []string{cmp, a, b, tnReg})
         r := nextReg(cg)
         emitfmt(cg, "  %s = icmp ne i32 %s, 0\n", []string{r, cmp})
         return r
@@ -3859,7 +3884,7 @@ fn emitSetInOp(cg: *CodeGen, e: ast.Expr) -> string {
     elemRaw := nextReg(cg)
     emitfmt(cg, "  %s = load i8*, i8** %s\n", []string{elemRaw, elemGep})
     elemReg := emitSetElemUnbox(cg, elemRaw, elemLL)
-    isMatch := emitSetElemCompare(cg, leftReg, elemReg, elemLL)
+    isMatch := emitSetElemCompare(cg, leftReg, elemReg, elemLL, reflectNameForExpr(cg, e.infixLeft[0]))
     // If match, set result to true.
     emitfmt(cg, "  store i1 %s, i1* %s\n", []string{isMatch, resultAlloca})
     // If match, break out of loop.
@@ -3889,10 +3914,8 @@ fn emitSetInOp(cg: *CodeGen, e: ast.Expr) -> string {
 // reflect_hash/reflect_equals for the keys of the given map expression
 // (comp_error.md #141): "string" when the checker's semantic key type is
 // the builtin string (reflect_hash then delegates to Skink_str_hash —
-// identical hash values, no heuristic syscall), "" for anything else —
-// including erased generic keys — so the mapped-memory heuristic kicks
-// in. An unresolved type also yields "", which stays correct because the
-// heuristic hashes real string pointers by content anyway.
+// identical hash values), "" for anything else. Non-string erased
+// words are hashed as raw bits and are never probed or dereferenced.
 fn mapKeyReflectName(cg: *CodeGen, mapExpr: ast.Expr) -> string {
     t := checker.exprTypeLookup(cg.checker, cg.currentFilePath, cg.exprCtx, mapExpr.line, mapExpr.col)
     if t.kind == checker.TK_MAP && len(t.keyType) > 0 {
@@ -3914,8 +3937,8 @@ fn exprIsBuiltinString(cg: *CodeGen, e: ast.Expr) -> bool {
 // i8StarEqTypeName returns the type-name hint for a `==`/`!=` between
 // two i8* operands (comp_error.md #141): "string" only when BOTH
 // operands are provably builtin string — the explicit-string path in
-// reflect_equals dereferences both pointers as C strings, so a mixed
-// string/erased pair must use the "" heuristic instead.
+// reflect_equals dereferences both pointers as C strings, so any other
+// pair intentionally falls back to raw erased-word equality.
 fn i8StarEqTypeName(cg: *CodeGen, e: ast.Expr) -> string {
     if exprIsBuiltinString(cg, e.infixLeft[0]) && exprIsBuiltinString(cg, e.infixRight[0]) {
         return "string"
@@ -5819,15 +5842,24 @@ fn coerceArgToParamType(cg: *CodeGen, argReg: string, argType: string, paramType
     if str.StartsWith(paramType, "%template.") && str.Equal(argType, "i8*") {
         return argReg
     }
-    // Generic type erasure: integer/bool → i8* via inttoptr.
-    // This allows passing concrete values to functions with generic type
-    // params that are erased to i8* in the LLVM IR.
+    // Concrete value → i8* packing for the `any` ABI. This uses the same
+    // representation as erased set elements: integers/bools pack their bit
+    // pattern into the pointer word, floats bitcast through the equally
+    // sized integer type first, and by-value composites are copied into
+    // RC-managed memory so the boxed value remains valid after this frame.
     if str.Equal(paramType, "i8*") && !str.Equal(argType, "i8*") && !str.EndsWith(argType, "*") {
-        if str.StartsWith(argType, "i") {
-            reg := nextReg(cg)
-            emitfmt(cg, "  %s = inttoptr %s %s to i8*\n", []string{reg, argType, argReg})
-            return reg
+        boxed := emitSetElemBox(cg, argReg, argType)
+        // Composite boxing allocates a fresh RC object. It is not part of
+        // the source expression's own result, so exprProducesOwned never
+        // tracks it; register the box explicitly or direct calls such as
+        // reflect.HashOf<Struct>(v) would leak one box per invocation.
+        // Assignments and returns still retain the coerced i8* value, so
+        // this temporary reference is balanced independently of the
+        // reference stored by the destination.
+        if isCompositeType(argType) {
+            recordTemp(cg, boxed, "i8*")
         }
+        return boxed
     }
     // Bitcast any pointer type (including function pointers) to i8*.
     // This allows passing struct pointers and function pointers to extern
@@ -8183,6 +8215,12 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
 
     // Handle direct function name calls
     if fnExpr.kind == ast.EX_IDENT {
+        // reflect.HashOf/EqualsOf live inside module reflect and therefore
+        // spell TypeOf unqualified. Apply the same compile-time metadata
+        // injection as reflect.TypeOf<T> at external call sites.
+        if str.Equal(fnExpr.ident, "TypeOf") && len(e.genericArgs) > 0 && str.Equal(cg.currentModule, "reflect") {
+            return emitReflectTypeOf(cg, e)
+        }
         fnName := resolveDirectFnName(cg, fnExpr.ident)
 
         // Monomorphized generic call: the checker recorded the concrete

@@ -180,9 +180,11 @@ pub const T_BYTES_TYPE = 181  // bytes type token kind
 // Token represents a single lexical unit.
 struct Token {
     kind: int       // token kind (T_* constant)
-    literal: string // raw text from source
+    literal: string // decoded text (or raw text for operators/identifiers)
     line: int       // 1-based line number
     col: int        // 1-based column number
+    rawLiteral: string // unescaped interior for string literals
+    rawString: bool    // true for backtick strings, whose backslashes are literal
 }
 
 // KindName returns a human-readable name for a token kind.
@@ -856,6 +858,7 @@ fn readNumber(self: *Lexer, line: int, col: int) -> Token {
 fn readString(self: *Lexer, quote: int, line: int, col: int) -> Token {
     self.readChar() // consume opening quote
     builder := str.NewBuilder(64)
+    rawBuilder := str.NewBuilder(64)
     hasNul := false
     // Backtick strings are raw: no escape processing, may span lines.
     // (A raw NUL byte in the source exits this loop; the byte itself is
@@ -871,16 +874,22 @@ fn readString(self: *Lexer, quote: int, line: int, col: int) -> Token {
             self.readChar() // consume closing backtick
         }
         if hasNul {
-            return Token{kind: T_ILLEGAL, literal: rawLiteral, line: line, col: col}
+            return Token{kind: T_ILLEGAL, literal: rawLiteral, line: line, col: col, rawLiteral: rawLiteral, rawString: true}
         }
-        return Token{kind: T_STRING, literal: rawLiteral, line: line, col: col}
+        return Token{kind: T_STRING, literal: rawLiteral, line: line, col: col, rawLiteral: rawLiteral, rawString: true}
     }
     for self.ch != quote && self.ch != 0 {
+        // Preserve the exact source spelling in rawBuilder while producing
+        // the decoded literal in builder. Interpolation needs both views:
+        // after decoding, a doubled backslash before a brace and a single
+        // backslash-brace escape are otherwise indistinguishable.
         if self.ch == 92 { // '\' escape
+            str.WriteByte(&rawBuilder, 92)
             self.readChar()
             if self.ch == 0 {
                 break
             }
+            str.WriteByte(&rawBuilder, self.ch)
             if self.ch == 110 { // 'n' -> newline
                 str.WriteByte(&builder, 10)
             } else if self.ch == 116 { // 't' -> tab
@@ -904,18 +913,20 @@ fn readString(self: *Lexer, quote: int, line: int, col: int) -> Token {
                 str.WriteByte(&builder, self.ch)
             }
         } else {
+            str.WriteByte(&rawBuilder, self.ch)
             str.WriteByte(&builder, self.ch)
         }
         self.readChar()
     }
     literal := str.String(builder)
+    rawLiteral := str.String(rawBuilder)
     if self.ch == quote {
         self.readChar() // consume closing quote
     }
     if hasNul {
-        return Token{kind: T_ILLEGAL, literal: literal, line: line, col: col}
+        return Token{kind: T_ILLEGAL, literal: literal, line: line, col: col, rawLiteral: rawLiteral, rawString: false}
     }
-    return Token{kind: T_STRING, literal: literal, line: line, col: col}
+    return Token{kind: T_STRING, literal: literal, line: line, col: col, rawLiteral: rawLiteral, rawString: false}
 }
 
 // readLineComment consumes a // comment.

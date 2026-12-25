@@ -100,6 +100,18 @@ content, and checks deletion.
 3. Update `HashMap<K,V>` so that hash/equality use the real type of `K`.
 4. Add tests for `HashMap<int,int>`, `HashMap<string,int>`, and `HashMap<*T,int>`.
 
+**Status — FIXED 2026-12-25.** Generics are AST-monomorphized, and the
+runtime memory-shape heuristic has been removed entirely. `reflect_hash` and
+`reflect_equals` dereference only an explicit concrete `string` type; all
+other erased words are raw scalar bits or pointer identities. `HashMap<K,V>`
+and `std/sets` use `reflect.HashOf<K>`/`EqualsOf<K>`, which recover the
+concrete key type inside each monomorphized instantiation. Concrete scalar
+and composite values crossing the `any` ABI are boxed with the same rules
+as erased set elements, so floats and structs no longer produce invalid IR.
+Regressions: `std/hashmap_test.skink` string/int/float key coverage,
+`std/sets_test.skink`, and `std/reflect_test.skink` type-directed scalar,
+float, and composite ABI tests (comp_error.md #183/#186).
+
 ### 6. Fix the RC retain lock to use a read lock
 **Where:** `std/runtime/rc_rt.c` lines 294-306
 

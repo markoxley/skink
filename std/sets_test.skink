@@ -27,6 +27,7 @@
 module sets_test
 
 import "std/sets"
+import "std/str"
 import "std/testing"
 
 // mkIntSet builds a Set<int> from a concrete slice. A concrete []int
@@ -272,4 +273,16 @@ pub fn TestNullNativeSetOps() {
 // TestNullNativeSetOps and TestFromSetEmpty.
 struct NullSetHolder {
     s: set<int>
+}
+
+// TestNativeStringSetContentEquality guards the type-directed reflect
+// equality change: native set membership must pass the concrete string type
+// to reflect.Equals rather than treating string elements as untagged erased
+// words. Distinct allocations with equal content are the same element.
+pub fn TestNativeStringSetContentEquality() {
+    s := set{"hello"}
+    lookup := str.Concat("he", "llo")
+    testing.AssertTrue(lookup in s, "string set membership uses content equality")
+    withDup := set{"hello", lookup}
+    testing.AssertEqualInt(1, len(withDup), "string set literal filters content-equal duplicate")
 }

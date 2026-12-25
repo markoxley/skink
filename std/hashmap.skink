@@ -47,9 +47,7 @@ pub struct HashMap<K, V> {
         }
 
         // Compute the hash and map it to a bucket index.
-        kAddr := key
-        t := reflect.TypeOf<K>(key)
-        h := reflect.Hash(kAddr, t.name)
+        h := reflect.HashOf<K>(key)
         idx := h % self.capacity
         // Ensure the index is non-negative (modulo can yield negatives).
         if idx < 0 {
@@ -59,7 +57,7 @@ pub struct HashMap<K, V> {
         // Linear probe until we find the key or an empty slot.
         startIdx := idx
         while self.entries[idx].occupied {
-            if reflect.Equals(self.entries[idx].key, key, t.name) {
+            if reflect.EqualsOf<K>(self.entries[idx].key, key) {
                 // Key found: update in place and return.
                 self.entries[idx].value = val
                 return
@@ -87,9 +85,7 @@ pub struct HashMap<K, V> {
         }
 
         // Compute hash and bucket index.
-        kAddr := key
-        t := reflect.TypeOf<K>(key)
-        h := reflect.Hash(kAddr, t.name)
+        h := reflect.HashOf<K>(key)
         idx := h % self.capacity
         if idx < 0 {
             idx = -idx
@@ -98,7 +94,7 @@ pub struct HashMap<K, V> {
         // Linear probe to find the matching key.
         startIdx := idx
         while self.entries[idx].occupied {
-            if reflect.Equals(self.entries[idx].key, key, t.name) {
+            if reflect.EqualsOf<K>(self.entries[idx].key, key) {
                 return self.entries[idx].value, errors.None()
             }
             idx = (idx + 1) % self.capacity
@@ -119,9 +115,7 @@ pub struct HashMap<K, V> {
         }
 
         // Compute hash and bucket index.
-        kAddr := key
-        t := reflect.TypeOf<K>(key)
-        h := reflect.Hash(kAddr, t.name)
+        h := reflect.HashOf<K>(key)
         idx := h % self.capacity
         if idx < 0 {
             idx = -idx
@@ -130,7 +124,7 @@ pub struct HashMap<K, V> {
         // Linear probe to find the matching key.
         startIdx := idx
         while self.entries[idx].occupied {
-            if reflect.Equals(self.entries[idx].key, key, t.name) {
+            if reflect.EqualsOf<K>(self.entries[idx].key, key) {
                 return true
             }
             idx = (idx + 1) % self.capacity
@@ -151,9 +145,7 @@ pub struct HashMap<K, V> {
         }
 
         // Compute hash and bucket index.
-        kAddr := key
-        t := reflect.TypeOf<K>(key)
-        h := reflect.Hash(kAddr, t.name)
+        h := reflect.HashOf<K>(key)
         idx := h % self.capacity
         if idx < 0 {
             idx = -idx
@@ -163,7 +155,7 @@ pub struct HashMap<K, V> {
         startIdx := idx
         found := false
         while self.entries[idx].occupied {
-            if reflect.Equals(self.entries[idx].key, key, t.name) {
+            if reflect.EqualsOf<K>(self.entries[idx].key, key) {
                 found = true
                 break
             }
@@ -186,9 +178,7 @@ pub struct HashMap<K, V> {
         j := (idx + 1) % self.capacity
         while self.entries[j].occupied {
             // Recompute the ideal bucket for the entry at j.
-            jAddr := self.entries[j].key
-            jt := reflect.TypeOf<K>(jAddr)
-            jh := reflect.Hash(jAddr, jt.name)
+            jh := reflect.HashOf<K>(self.entries[j].key)
             k := jh % self.capacity
             if k < 0 {
                 k = -k
@@ -242,9 +232,7 @@ pub struct HashMap<K, V> {
         for i := 0; i < oldCap; i = i + 1 {
             if oldEntries[i].occupied {
                 // Recompute hash for the new capacity.
-                kAddr := oldEntries[i].key
-                t := reflect.TypeOf<K>(kAddr)
-                h := reflect.Hash(kAddr, t.name)
+                h := reflect.HashOf<K>(oldEntries[i].key)
                 idx := h % newCap
                 if idx < 0 {
                     idx = -idx

@@ -1,0 +1,102 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/binary_test.skink
+// Purpose: Regression tests for explicit-length binary byte-slice APIs.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module binary_test
+
+import "std/binary"
+import "std/libc"
+import "testing"
+
+// testBytes returns the canonical binary fixture [65, 0, 66, 255].
+fn testBytes() -> []uint8 {
+    b := make([]uint8, 4)
+    b[0] = uint8(65)
+    b[1] = uint8(0)
+    b[2] = uint8(66)
+    b[3] = uint8(255)
+    return b
+}
+
+// TestRawRoundTrip guards comp_error.md #184: embedded NUL bytes must not
+// terminate or truncate binary data when it crosses a raw string pointer.
+pub fn TestRawRoundTrip() {
+    b := testBytes()
+    raw := binary.RawString(b)
+    out := binary.FromRaw(raw, len(b))
+    testing.AssertTrue(binary.Equal(b, out), "raw binary round trip preserves NUL bytes")
+    testing.AssertEqualInt(4, len(out), "explicit length survives embedded NUL")
+    testing.AssertEqualInt(0, int(out[1]), "embedded NUL byte preserved")
+    testing.AssertEqualInt(255, int(out[3]), "high byte preserved")
+}
+
+// TestForeignMemoryRoundTrip verifies explicit-length reads and writes on
+// memory allocated outside the RC/string runtime.
+pub fn TestForeignMemoryRoundTrip() {
+    b := testBytes()
+    raw := libc.malloc(len(b))
+    written := binary.WriteRaw(raw, b)
+    testing.AssertEqualInt(len(b), written, "WriteRaw writes every byte")
+    out := binary.FromRaw(raw, len(b))
+    testing.AssertTrue(binary.Equal(b, out), "foreign memory round trip preserves binary data")
+    libc.free(raw)
+}
+
+// TestCloneAndCopy verifies independent copies and partial copies.
+pub fn TestCloneAndCopy() {
+    b := testBytes()
+    c := binary.Clone(b)
+    testing.AssertTrue(binary.Equal(b, c), "clone starts equal")
+    c[0] = uint8(90)
+    testing.AssertEqualInt(65, int(b[0]), "clone is independent")
+    dst := make([]uint8, 2)
+    n := binary.Copy(dst, b)
+    testing.AssertEqualInt(2, n, "Copy copies the shorter length")
+    testing.AssertEqualInt(65, int(dst[0]), "Copy first byte")
+    testing.AssertEqualInt(0, int(dst[1]), "Copy embedded NUL byte")
+}
+
+// TestConcat verifies concatenation keeps interior NUL and high bytes.
+pub fn TestConcat() {
+    a := testBytes()
+    b := binary.FromString("xy")
+    c := binary.Concat(a, b)
+    testing.AssertEqualInt(6, len(c), "Concat length")
+    testing.AssertEqualInt(0, int(c[1]), "Concat preserves embedded NUL")
+    testing.AssertEqualInt(255, int(c[3]), "Concat preserves high byte")
+    testing.AssertEqualInt(120, int(c[4]), "Concat right operand first byte")
+}
+
+// TestCompareAndSearch covers lexicographic comparison and byte/subslice search.
+pub fn TestCompareAndSearch() {
+    b := testBytes()
+    testing.AssertEqualInt(0, binary.Compare(b, binary.Clone(b)), "Equal slices compare equal")
+    testing.AssertEqualInt(2, binary.IndexByte(b, uint8(66)), "IndexByte finds byte after NUL")
+    testing.AssertEqualInt(-1, binary.IndexByte(b, uint8(67)), "IndexByte missing")
+    testing.AssertTrue(binary.ContainsByte(b, uint8(0)), "ContainsByte finds NUL")
+    needle := make([]uint8, 2)
+    needle[0] = uint8(0)
+    needle[1] = uint8(66)
+    testing.AssertEqualInt(1, binary.Index(b, needle), "Index finds subslice across NUL")
+    testing.AssertEqualInt(6, binary.LastIndexByte(binary.Concat(b, b), uint8(66)), "LastIndexByte finds later occurrence")
+}
+
+// TestFillAndZero verifies bulk byte mutation.
+pub fn TestFillAndZero() {
+    b := testBytes()
+    binary.Fill(b, uint8(7))
+    testing.AssertEqualInt(7, int(b[3]), "Fill writes every byte")
+    binary.Zero(b)
+    testing.AssertTrue(binary.Equal(b, make([]uint8, len(b))), "Zero clears every byte")
+}

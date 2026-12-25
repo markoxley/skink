@@ -505,3 +505,35 @@ pub fn TestEscapeDoesNotBreakInterpolation() {
     lit := "$\{template} hello {name}"
     testing.AssertEqualString("${" + "template} hello world", lit, "escapes and interpolation coexist")
 }
+
+// TestEscapedBackslashBeforeInterpolation closes the residual #181 escape
+// ambiguity: two source backslashes produce one output backslash, so the
+// following brace must remain an interpolation opener rather than being
+// mistaken for the \{ literal-brace escape.
+pub fn TestEscapedBackslashBeforeInterpolation() {
+    name := "world"
+    lit := "\\{name}"
+    testing.AssertEqualString("\\world", lit, "escaped backslash plus interpolation")
+}
+
+// TestEscapedBackslashBeforeLiteralBrace pairs the positive case above with
+// the odd-backslash case: three source backslashes are one output backslash
+// followed by a literal brace escape.
+pub fn TestEscapedBackslashBeforeLiteralBrace() {
+    name := "world"
+    lit := "\\\{name}"
+    // Build the expectation by concatenation: spelling it as one string
+    // literal would exercise the same parity-sensitive escape grammar being
+    // tested here.
+    _ = name
+    testing.AssertEqualString("\\" + "\{name}", lit, "escaped backslash plus literal brace")
+}
+
+// TestRawStringBackslashDoesNotEscapeBrace verifies raw backtick strings
+// keep backslashes literal: a backslash before {name} is output text, not a
+// literal-brace escape, so the brace still interpolates.
+pub fn TestRawStringBackslashDoesNotEscapeBrace() {
+    name := "world"
+    lit := `\{name}`
+    testing.AssertEqualString("\\" + "world", lit, "raw backslash plus interpolation")
+}

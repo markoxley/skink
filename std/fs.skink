@@ -16,6 +16,7 @@
 module fs
 
 import "std/libc"
+import "std/binary"
 import "std/errors"
 import "std/str"
 
@@ -236,16 +237,16 @@ pub fn Open(path: string, mode: string) -> (File, errors.Error) {
     return File{handle: h}, errors.New("")
 }
 
-// ReadAll reads the entire contents of a file into a string.
-// Text-only contract: the result is NUL-terminated, so a binary file
-// containing NUL bytes is truncated at the first one — binary readers
-// must use explicit-length APIs (comp_error.md #151).
-pub fn ReadAll(path: string) -> (string, errors.Error) {
+// readAllRaw reads an entire file into an RC-managed NUL-terminated raw
+// buffer and returns the explicit number of bytes read. The byte count is
+// authoritative for binary data: the buffer may contain embedded NULs, so
+// strlen/len are not meaningful measures of the file contents.
+fn readAllRaw(path: string) -> (string, int, errors.Error) {
     if isIntPath(path) {
         key := intKey(path)
         size := Skink_embed_size(key)
         if size < 0 {
-            return "", errors.New("open failed")
+            return "", 0, errors.New("open failed")
         }
         count := int(size)
         // RC-managed so ordinary reference release reclaims the buffer
@@ -257,28 +258,28 @@ pub fn ReadAll(path: string) -> (string, errors.Error) {
         }
         // Terminator byte (raw write — index == allocation size - 1).
         Skink_mem_write_byte(buf, int64(count), 0)
-        return buf, errors.New("")
+        return buf, count, errors.New("")
     }
-    fp := fopen(path, "r")
+    fp := fopen(path, "rb")
     if fp == 0 {
-        return "", errors.New("open failed")
+        return "", 0, errors.New("open failed")
     }
     // Seek to end to determine size.
     rc := Skink_fs_seek64(fp, int64(0), 2) // SEEK_END = 2
     if rc != 0 {
         fclose(fp)
-        return "", errors.New("seek failed")
+        return "", 0, errors.New("seek failed")
     }
     size := Skink_fs_tell64(fp)
     if size < 0 {
         fclose(fp)
-        return "", errors.New("tell failed")
+        return "", 0, errors.New("tell failed")
     }
-    // Reject files too large for the int32 string length model rather
+    // Reject files too large for the int32 slice/string index model rather
     // than truncating the read (comp_error.md #153).
     if size > int64(2147483646) {
         fclose(fp)
-        return "", errors.New("file too large")
+        return "", 0, errors.New("file too large")
     }
     // Seek back to the beginning before reading.
     Skink_fs_seek64(fp, int64(0), 0) // SEEK_SET = 0
@@ -288,7 +289,33 @@ pub fn ReadAll(path: string) -> (string, errors.Error) {
     // Null-terminate the buffer at the actual read count (raw write).
     Skink_mem_write_byte(buf, int64(n), 0)
     fclose(fp)
-    return buf, errors.New("")
+    return buf, n, errors.New("")
+}
+
+// ReadAll reads the entire contents of a file into a string.
+// Text-only contract: the result is NUL-terminated, so a binary file
+// containing NUL bytes is truncated by len/strlen-style text operations.
+// Use ReadAllBytes for binary data (comp_error.md #151/#161).
+pub fn ReadAll(path: string) -> (string, errors.Error) {
+    buf, _, err := readAllRaw(path)
+    return buf, err
+}
+
+// ReadAllBytes reads the entire contents of a file into an explicit-length
+// byte slice. Embedded NUL and non-text bytes are preserved, and len(result)
+// is the authoritative byte count even when the file contains NULs.
+pub fn ReadAllBytes(path: string) -> ([]uint8, errors.Error) {
+    buf, n, err := readAllRaw(path)
+    if err.message != "" {
+        return make([]uint8, 0), err
+    }
+    return binary.FromRaw(buf, n), errors.None()
+}
+
+// ReadFileBytes is a convenience alias for ReadAllBytes using the
+// io.ReadFile naming porters expect.
+pub fn ReadFileBytes(path: string) -> ([]uint8, errors.Error) {
+    return ReadAllBytes(path)
 }
 
 // WriteFile writes data to path — a convenience alias for WriteAll using
@@ -308,6 +335,53 @@ pub fn WriteAll(path: string, data: string) -> errors.Error {
     }
     n := libc.strlen(data)
     written := fwrite(data, 1, n, fp)
+    fclose(fp)
+    if written != n {
+        return errors.New("write failed")
+    }
+    return errors.New("")
+}
+
+// WriteAllBytes writes explicit-length binary data to path, replacing any
+// existing contents. Unlike WriteAll, embedded NUL bytes do not truncate
+// the output because len(data), not strlen, is the write length.
+pub fn WriteAllBytes(path: string, data: []uint8) -> errors.Error {
+    if isIntPath(path) {
+        return readonlyErr()
+    }
+    fp := fopen(path, "wb")
+    if fp == 0 {
+        return errors.New("open failed")
+    }
+    raw := binary.RawString(data)
+    n := len(data)
+    written := fwrite(raw, 1, n, fp)
+    fclose(fp)
+    if written != n {
+        return errors.New("write failed")
+    }
+    return errors.New("")
+}
+
+// WriteFileBytes writes explicit-length binary data to path — a convenience
+// alias for WriteAllBytes using the io.WriteFile naming porters expect.
+pub fn WriteFileBytes(path: string, data: []uint8) -> errors.Error {
+    return WriteAllBytes(path, data)
+}
+
+// AppendAllBytes appends explicit-length binary data to the end of a file.
+// Embedded NUL bytes are preserved because len(data) is authoritative.
+pub fn AppendAllBytes(path: string, data: []uint8) -> errors.Error {
+    if isIntPath(path) {
+        return readonlyErr()
+    }
+    fp := fopen(path, "ab")
+    if fp == 0 {
+        return errors.New("open failed")
+    }
+    raw := binary.RawString(data)
+    n := len(data)
+    written := fwrite(raw, 1, n, fp)
     fclose(fp)
     if written != n {
         return errors.New("write failed")

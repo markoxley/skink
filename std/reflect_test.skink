@@ -21,6 +21,10 @@ import "testing"
 
 extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
 
+// Skink_rc_live_objects returns the number of RC-managed blocks currently
+// live. The composite-box ownership regression uses it as an exact leak counter.
+extern fn Skink_rc_live_objects() -> int64
+
 // FieldAddrStruct is a fixture with two int64 fields for field-address reflection tests.
 struct FieldAddrStruct {
     a: int64
@@ -422,34 +426,111 @@ pub fn TestSliceVsPointerFields() {
     }
 }
 
-// --- VULN-17 security regression ---
+// --- type-directed equality security regression ---
 
 var rtInt = 12345
 
-// TestErasedGenericHeuristic guards VULN-17: when the type name is an
-// erased generic parameter ("K" — as inside HashMap<K,V>), reflect
-// used to guess "string vs int" by probing whether the i8* value
-// pointed into mapped memory and then strcmp'ing it — crashing on
-// PROT_NONE pages and misclassifying integer-valued pointers. The
-// heuristic is now fault-probed and RC-registry checked. An
-// address-valued "string" must be treated as an integer (pointer
-// identity), not dereferenced.
-pub fn TestErasedGenericHeuristic() {
-    // &rtInt is a mapped address — under the old heuristic it was
-    // treated as a C string and strcmp'd over arbitrary bytes.
+// TestErasedWordsAreNeverStringProbed guards VULN-17 and the residual
+// comp_error.md #143/#148 hazard: reflect no longer guesses whether an
+// erased i8* word points to memory. Unknown or non-string type names use
+// raw-word equality, so neither addresses nor inttoptr'd scalar bits are
+// ever dereferenced as C strings.
+pub fn TestErasedWordsAreNeverStringProbed() {
     fakeStr := string(int64(&rtInt))
-    // Pointer identity: equal addresses are equal, differing ones are
-    // not — even if the addressed bytes were identical text.
-    testing.AssertTrue(reflect.Equals(fakeStr, fakeStr, "K"), "same address equals under generic")
+    testing.AssertTrue(reflect.Equals(fakeStr, fakeStr, "K"), "same erased word equals itself")
     other := string(int64(&rtInt) + int64(8))
-    testing.AssertTrue(!reflect.Equals(fakeStr, other, "K"), "different addresses differ under generic")
-    // Hashing an address-valued key must be deterministic and must not
-    // dereference the pointer.
+    testing.AssertFalse(reflect.Equals(fakeStr, other, "K"), "different erased words differ")
     h1 := reflect.Hash(fakeStr, "K")
     h2 := reflect.Hash(fakeStr, "K")
-    testing.AssertEqualInt(h1, h2, "generic hash deterministic")
-    // Genuine strings still compare by content under erased generics.
+    testing.AssertEqualInt(h1, h2, "erased-word hash is deterministic")
+}
+
+// TestHashOfEqualsOfConcreteStrings verifies the type-safe generic helpers:
+// inside a monomorphized instantiation they recover the concrete string type
+// and therefore compare distinct allocations by content. The float assertions
+// also guard the scalar-to-any bit-packing coercion (previously invalid IR).
+pub fn TestHashOfEqualsOfConcreteStrings() {
     a := "same"
     b := str.Concat("sa", "me")
-    testing.AssertTrue(reflect.Equals(a, b, "K"), "string content equality under generic")
+    testing.AssertTrue(reflect.EqualsOf<string>(a, b), "EqualsOf string content equality")
+    testing.AssertEqualInt(reflect.HashOf<string>(a), reflect.HashOf<string>(b), "HashOf string content hash")
+    testing.AssertTrue(reflect.EqualsOf<int>(42, 42), "EqualsOf int equality")
+    testing.AssertFalse(reflect.EqualsOf<int>(42, 43), "EqualsOf int inequality")
+    testing.AssertTrue(reflect.EqualsOf<float>(1.5, 1.5), "EqualsOf float bit equality")
+    testing.AssertFalse(reflect.EqualsOf<float>(1.5, 2.5), "EqualsOf float bit inequality")
+    testing.AssertEqualInt(reflect.HashOf<float>(1.5), reflect.HashOf<float>(1.5), "HashOf float deterministic")
+}
+
+
+// ReflectAnyPair is a by-value composite fixture for the `any` ABI.
+struct ReflectAnyPair {
+    a: int
+    b: int
+}
+
+// ReflectAnyOwned is a composite fixture whose heap field must be retained
+// when the value is boxed for the `any` ABI.
+struct ReflectAnyOwned {
+    text: string
+}
+
+// TestHashOfEqualsOfCompositeABICompiles guards the concrete-composite edge
+// of comp_error.md #186: a struct value passed to a generic reflect helper
+// must be boxed into the erased i8* representation rather than emitted as a
+// raw %struct argument. The owned-string case additionally exercises the
+// box's heap-field retain/destructor path. This is an ABI/compile regression
+// only; structural composite hashing/equality remains explicitly unsupported.
+pub fn TestHashOfEqualsOfCompositeABICompiles() {
+    p := ReflectAnyPair{a: 1, b: 2}
+    _ = reflect.HashOf<ReflectAnyPair>(p)
+    _ = reflect.EqualsOf<ReflectAnyPair>(p, p)
+    owned := ReflectAnyOwned{text: str.Concat("owned", "-text")}
+    _ = reflect.HashOf<ReflectAnyOwned>(owned)
+    _ = reflect.EqualsOf<ReflectAnyOwned>(owned, owned)
+}
+
+// rtCompositeAnyBoxLoop exercises repeated composite-to-any boxing inside
+// its own frame. It calls reflect.Hash directly rather than HashOf so the
+// measurement is not conflated with reflect.TypeOf metadata ownership: a
+// missing temporary release leaks one RC box per iteration even though
+// every source-level local is correctly released at return.
+fn rtCompositeAnyBoxLoop() {
+    p := ReflectAnyPair{a: 1, b: 2}
+    i := 0
+    for i < 64 {
+        _ = reflect.Hash(p, "ReflectAnyPair")
+        i = i + 1
+    }
+}
+
+// TestCompositeAnyBoxIsReleased guards the ownership half of comp_error.md
+// #186: the RC allocation introduced by composite-to-any coercion is not
+// the source expression's own result, so it must be registered as an
+// expression temporary. Before that tracking, every iteration of
+// rtCompositeAnyBoxLoop leaked its box; now the live-object count returns
+// exactly to its warmed-up baseline.
+pub fn TestCompositeAnyBoxIsReleased() {
+    rtCompositeAnyBoxLoop()
+    before := Skink_rc_live_objects()
+    rtCompositeAnyBoxLoop()
+    leaked := Skink_rc_live_objects() - before
+    testing.AssertTrue(leaked == 0, "composite any coercion leaked rc objects")
+}
+
+// --- concrete scalar keys must never be memory-probed ---
+
+var rtScalarKeyA = 12345
+var rtScalarKeyB = 12345
+
+// TestConcreteScalarKeyIsNotStringProbed guards the residual comp_error.md
+// #143/#148 hazard: two distinct integer-key bit patterns that happen to
+// equal the addresses of memory containing the same NUL-terminated bytes
+// must still compare as distinct integers. The pre-fix heuristic probed
+// the addressed memory, saw equal text, and reported the keys equal even
+// when the caller supplied the concrete type name "int".
+pub fn TestConcreteScalarKeyIsNotStringProbed() {
+    a := string(int64(&rtScalarKeyA))
+    b := string(int64(&rtScalarKeyB))
+    testing.AssertFalse(reflect.Equals(a, b, "int"), "distinct int key bits must remain distinct")
+    testing.AssertTrue(reflect.Hash(a, "int") != reflect.Hash(b, "int"), "distinct int key bits must hash as raw values")
 }

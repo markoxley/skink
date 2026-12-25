@@ -105,6 +105,10 @@ regression test per the AGENTS.md policy.
 
 ### M13 — reflect erased-value scan walked past registered non-strings
 - **comp_error.md #153.** Bounded to the registered allocation size.
+- **2026-12-25 strengthening (comp_error.md #183):** the erased-value memory
+  scan was removed entirely. Reflect hashing/equality dereference only a
+  concrete `string` type; all other words are raw scalar/pointer bits, so
+  there is no memory-shape probe left to escape an allocation boundary.
 
 ---
 
@@ -129,7 +133,8 @@ regression test per the AGENTS.md policy.
   buffer + precision clamp — fixed.
 - **L12** binary-file NUL — Skink strings reject embedded NULs (M2), and
   file I/O uses explicit-length `fread`/`fwrite`/`Skink_mem_byte` paths —
-  covered.
+  covered. **2026-12-25:** `std/binary` plus `fs`/`io` `*Bytes` APIs provide
+  the supported explicit-length `[]uint8` surface (comp_error.md #184).
 
 ## ASan gate findings (second pass — all fixed)
 

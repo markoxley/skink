@@ -19,16 +19,12 @@
 //
 // Implementation notes:
 //
-// - Elements are compared via reflect.Equals / reflect.Hash (through
-//   std/hashmap) rather than `==` or `in`: under type erasure T lowers to
-//   i8* and the built-in comparison paths would treat erased integers as
-//   string pointers (comp_error.md #141).
+// - Elements are compared through reflect.EqualsOf / reflect.HashOf (and
+//   std/hashmap), which recover the concrete type inside each monomorphized
+//   instantiation. Scalar bit patterns are never dereferenced as strings.
 // - The module deliberately offers no []T-typed API (no ToSlice or
-//   FromSlice). Generic signatures instantiated with a scalar T cannot
-//   carry []T across the boundary — erased elements are pointer-sized
-//   while concrete slices of e.g. int use a smaller stride, which would
-//   silently corrupt values. Iterate with Each(fn(T)) instead, and let
-//   callers append into concrete slices themselves.
+//   FromSlice). Iterate with Each(fn(T)) instead, and let callers append
+//   into concrete slices themselves.
 module sets
 
 import "std/hashmap"
@@ -211,13 +207,11 @@ pub fn FromSet<T>(s: set<T>) -> Set<T> {
     return r
 }
 
-// Contains reports whether v is an element of the built-in set s. This
-// is the generic-safe equivalent of `v in s` (which under type erasure
-// compares elements as string pointers).
+// Contains reports whether v is an element of the built-in set s using
+// the concrete monomorphized element type for comparison.
 pub fn Contains<T>(s: set<T>, v: T) -> bool {
-    t := reflect.TypeOf<T>(v)
     for e in s {
-        if reflect.Equals(e, v, t.name) {
+        if reflect.EqualsOf<T>(e, v) {
             return true
         }
     }

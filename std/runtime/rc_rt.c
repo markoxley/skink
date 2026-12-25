@@ -877,8 +877,8 @@ void *Skink_rc_alloc_array(int64_t count, int64_t size) {
 }
 
 // Skink_rc_is_registered reports whether ptr is a live RC/registry block.
-// reflect_rt.c uses this to recognize heap-allocated string values under
-// type erasure instead of guessing from page mappings alone (VULN-17).
+// This is a runtime introspection helper; reflect hashing and equality are
+// type-directed and do not infer string-ness from registry membership.
 int Skink_rc_is_registered(const void *ptr) {
   if (!ptr)
     return 0;
@@ -890,10 +890,6 @@ int Skink_rc_is_registered(const void *ptr) {
 
 // Skink_rc_registered_size returns the tracked allocation size in bytes
 // for a registered kind-0/kind-1 block, or -1 for untracked pointers.
-// reflect_rt.c bounds its erased-value string scan to this size so a
-// registered non-string (a struct or other composite boxed into a
-// generic container) can never be scanned past its own allocation into
-// unmapped memory (comp_error.md #153).
 int64_t Skink_rc_registered_size(const void *ptr) {
   if (!ptr)
     return -1;

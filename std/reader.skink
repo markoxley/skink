@@ -16,6 +16,7 @@
 module reader
 
 import "std/libc"
+import "std/binary"
 
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 
@@ -56,6 +57,29 @@ pub fn ReadAll(r: Reader) -> string {
     // Null-terminate the accumulated data.
     Skink_mem_write_byte(result, int64(total), 0)
     return result
+}
+
+// ReadAllBytes reads until EOF and returns the full contents as an
+// explicit-length byte slice. Unlike ReadAll, the result length remains
+// authoritative when the stream contains embedded NUL bytes.
+pub fn ReadAllBytes(r: Reader) -> []uint8 {
+    var out []uint8
+    chunk := libc.malloc(256)
+    for {
+        n := r.Read(chunk, 256)
+        // n <= 0 signals EOF or error; stop reading.
+        if n <= 0 {
+            break
+        }
+        part := binary.FromRaw(chunk, n)
+        i := 0
+        for i < n {
+            out = append(out, part[i])
+            i = i + 1
+        }
+    }
+    libc.free(chunk)
+    return out
 }
 
 // ReadAtLeast reads at least min bytes or returns an error indicator.

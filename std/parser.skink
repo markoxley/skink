@@ -2184,7 +2184,7 @@ fn parsePrefix(p: *Parser) -> ast.Expr {
     if tok.kind == lexer.T_STRING {
         advance(p)
         // Check for string interpolation: unescaped { in the literal
-        if hasInterpolation(tok.literal) {
+        if hasInterpolation(tok) {
             return parseInterpolatedString(p, tok)
         }
         e := ast.newExpr(ast.EX_STRING, tok.line, tok.col)
@@ -2397,23 +2397,95 @@ fn parsePrefix(p: *Parser) -> ast.Expr {
     return ast.Expr{}
 }
 
-// hasInterpolation returns true if the string literal contains a
-// potential interpolation "{expr}" where expr is non-empty and does
-// not start with characters that indicate non-expression content
-// (quotes, colons for JSON, or another brace for template syntax) — or
-// a backslash-brace escape (\{ / \}) that the splitter must collapse
-// uniformly even in the absence of real interpolation (#181).
-fn hasInterpolation(literal: string) -> bool {
+// interpTokenLiteral returns the source spelling used by interpolation
+// scanning. Tokens produced by the lexer carry rawLiteral; synthetic or
+// legacy tokens fall back to their already-decoded literal.
+fn interpTokenLiteral(tok: lexer.Token) -> string {
+    if tok.rawString || str.Len(tok.rawLiteral) > 0 {
+        return tok.rawLiteral
+    }
+    return tok.literal
+}
+
+// decodedByteAt decodes one source character or backslash escape for an
+// interpolated string. It returns the decoded byte value and the number of
+// source bytes consumed. Unknown escapes return a single backslash byte;
+// the following source byte is then processed normally, preserving both
+// characters exactly as the lexer does. Raw backtick strings never decode.
+fn decodedByteAt(literal: string, pos: int, rawMode: bool) -> (int, int) {
+    n := str.Len(literal)
+    if pos >= n {
+        return 0, 1
+    }
+    ch := literal[pos]
+    if rawMode || ch != 92 || pos + 1 >= n {
+        return ch, 1
+    }
+    nextCh := literal[pos + 1]
+    if nextCh == 110 { // 'n'
+        return 10, 2
+    }
+    if nextCh == 116 { // 't'
+        return 9, 2
+    }
+    if nextCh == 114 { // 'r'
+        return 13, 2
+    }
+    if nextCh == 34 { // '"'
+        return 34, 2
+    }
+    if nextCh == 39 { // '\''
+        return 39, 2
+    }
+    if nextCh == 92 { // '\\'
+        return 92, 2
+    }
+    if nextCh == 123 { // '{' — literal-brace escape
+        return 123, 2
+    }
+    if nextCh == 125 { // '}' — literal-brace escape
+        return 125, 2
+    }
+    if nextCh == 48 { // '0' — rejected by the lexer before parsing
+        return 0, 2
+    }
+    return 92, 1
+}
+
+// appendDecodedRange appends the decoded form of literal[start:end] to a
+// string builder. It is used when an interpolation-looking brace sequence
+// turns out not to be a valid expression and must fall back to literal text.
+fn appendDecodedRange(builder: *str.Builder, literal: string, start: int, end: int, rawMode: bool) {
+    i := start
+    for i < end {
+        ch, width := decodedByteAt(literal, i, rawMode)
+        if ch != 0 {
+            str.WriteByte(builder, ch)
+        }
+        i = i + width
+    }
+}
+
+// hasInterpolation returns true if the string token contains a potential
+// interpolation "{expr}" where expr is non-empty and does not start with
+// characters that indicate non-expression content (quotes, colons for JSON,
+// or another brace for template syntax) — or a backslash-brace escape that
+// the splitter must collapse even in the absence of real interpolation.
+// Scanning the raw spelling preserves the crucial parity distinction:
+// an odd run of backslashes escapes the brace, while an even run leaves it
+// available as an interpolation opener (comp_error.md #181).
+fn hasInterpolation(tok: lexer.Token) -> bool {
+    literal := interpTokenLiteral(tok)
+    rawMode := tok.rawString
     n := str.Len(literal)
     i := 0
     for i < n {
-        // Backslash-brace escapes (\{, \}) must route through the
-        // splitter so they collapse uniformly — even when the string has
-        // no real interpolation (comp_error.md #181).
-        if literal[i] == 92 && i + 1 < n && (literal[i+1] == 123 || literal[i+1] == 125) {
+        if !rawMode && literal[i] == 92 && i + 1 < n &&
+        (literal[i + 1] == 123 || literal[i + 1] == 125) {
             return true
         }
-        if literal[i] == 123 { // '{'
+        ch, width := decodedByteAt(literal, i, rawMode)
+        if ch == 123 { // '{'
             // Skip "{{" (template syntax or escaped brace)
             if i + 1 < n && literal[i+1] == 123 {
                 i = i + 2
@@ -2425,76 +2497,82 @@ fn hasInterpolation(literal: string) -> bool {
                 continue
             }
             if i + 1 < n {
-                nextCh := literal[i+1]
+                nextCh, _ := decodedByteAt(literal, i + 1, rawMode)
                 // Skip if starts with quote, colon, or whitespace
                 // (likely JSON or other non-expression content)
                 if nextCh == 34 || nextCh == 39 || nextCh == 58 ||
                 nextCh == 32 || nextCh == 9 || nextCh == 10 {
-                    i = i + 1
+                    i = i + width
                     continue
                 }
                 return true
             }
         }
-        i = i + 1
+        i = i + width
     }
     return false
 }
 
-// parseInterpolatedString splits a string literal containing {expr}
-// segments into an EX_INTERP node. Each {expr} is sub-lexed and
-// sub-parsed into an AST expression. If an expression fails to parse,
-// the braces and content are treated as a literal string segment.
+// parseInterpolatedString splits a string token containing {expr} segments
+// into an EX_INTERP node. Each {expr} is sub-lexed and sub-parsed into an
+// AST expression. If an expression fails to parse, the braces and content
+// are decoded and treated as a literal string segment.
 fn parseInterpolatedString(p: *Parser, tok: lexer.Token) -> ast.Expr {
     e := ast.newExpr(ast.EX_INTERP, tok.line, tok.col)
-    literal := tok.literal
+    literal := interpTokenLiteral(tok)
+    rawMode := tok.rawString
     n := str.Len(literal)
     var parts []ast.InterpPart
 
-    strSeg := ""
+    segBuilder := str.NewBuilder(64)
     i := 0
     for i < n {
-        // \{ and \} are brace escapes (comp_error.md #181): collapse to
-        // the bare brace in output and never open an interpolation. This
-        // is the only way to write literals like "${user.name}" (SAML/
-        // template placeholders) — bare {user.name} would sub-parse as a
-        // field-access expression and fail with an undefined-variable
-        // error. Known limitation: a genuine backslash byte immediately
-        // followed by a brace (written "\\{" in source) is
-        // indistinguishable from the escape after \\ collapsing, so
-        // that sequence cannot express backslash + interpolation —
-        // build it by concatenation instead.
-        if literal[i] == 92 && i + 1 < n && (literal[i+1] == 123 || literal[i+1] == 125) {
-            strSeg = str.Concat(strSeg, str.Substr(literal, i + 1, 1))
-            i = i + 2
+        // Decode quoted-string escapes before considering interpolation.
+        // This single-pass treatment preserves backslash parity: "\\" in
+        // source writes one backslash and then the following "{" can open
+        // interpolation, while "\{" writes a literal brace and never opens
+        // one (comp_error.md #181). Raw backtick strings skip this branch:
+        // their backslashes are literal characters.
+        if !rawMode && literal[i] == 92 {
+            ch, width := decodedByteAt(literal, i, rawMode)
+            if ch != 0 {
+                str.WriteByte(&segBuilder, ch)
+            }
+            i = i + width
             continue
         }
         if literal[i] == 123 {
             // Skip "{{" — literal braces, not interpolation
             if i + 1 < n && literal[i+1] == 123 {
-                strSeg = str.Concat(strSeg, "{{")
+                str.WriteByte(&segBuilder, 123)
+                str.WriteByte(&segBuilder, 123)
                 i = i + 2
                 continue
             }
             // Skip "{}" — format placeholder
             if i + 1 < n && literal[i+1] == 125 {
-                strSeg = str.Concat(strSeg, "{}")
+                str.WriteByte(&segBuilder, 123)
+                str.WriteByte(&segBuilder, 125)
                 i = i + 2
                 continue
             }
-            // Check if this looks like interpolation
+            // Check if this looks like interpolation. The first byte is
+            // decoded so an escaped newline or quote has the same meaning
+            // here as it had in the lexer's decoded string view.
             if i + 1 < n {
-                nextCh := literal[i+1]
+                nextCh, _ := decodedByteAt(literal, i + 1, rawMode)
                 // Skip if starts with quote, colon, or whitespace
                 if nextCh == 34 || nextCh == 39 || nextCh == 58 ||
                 nextCh == 32 || nextCh == 9 || nextCh == 10 {
-                    strSeg = str.Concat(strSeg, str.Substr(literal, i, 1))
+                    str.WriteByte(&segBuilder, 123)
                     i = i + 1
                     continue
                 }
             }
 
-            // Find matching '}'
+            // Find matching '}'. Expression sources are raw source text;
+            // nested strings inside the expression still need their own
+            // backslash spelling when they are sub-lexed below.
             j := i + 1
             depth := 1
             for j < n && depth > 0 {
@@ -2510,16 +2588,16 @@ fn parseInterpolatedString(p: *Parser, tok: lexer.Token) -> ast.Expr {
             }
             if depth != 0 {
                 // No matching '}' — treat as literal
-                strSeg = str.Concat(strSeg, str.Substr(literal, i, 1))
+                str.WriteByte(&segBuilder, 123)
                 i = i + 1
                 continue
             }
             exprSource := str.Substr(literal, i + 1, j - i - 1)
 
             // Compute the source line and column of exprSource[0] (offset
-            // i + 1 inside literal, whose opening quote is at tok.line,
-            // tok.col) so sub-lexed tokens carry true file positions for
-            // diagnostics (comp_error.md #136).
+            // i + 1 inside the raw literal, whose opening quote is at
+            // tok.line, tok.col) so sub-lexed tokens carry true file
+            // positions for diagnostics (comp_error.md #136).
             baseLine := tok.line
             baseCol := tok.col + 1
             for k := 0; k <= i; k = k + 1 {
@@ -2548,17 +2626,17 @@ fn parseInterpolatedString(p: *Parser, tok: lexer.Token) -> ast.Expr {
 
             // Check if parsing succeeded (no errors and consumed all tokens)
             if len(subParser.errors) > 0 || !curIs(&subParser, lexer.T_EOF) {
-                // Parsing failed — treat braces and content as literal
-                strSeg = str.Concat(strSeg, str.Substr(literal, i, j - i + 1))
+                // Parsing failed — decode the braces and content as literal text.
+                appendDecodedRange(&segBuilder, literal, i, j + 1, rawMode)
                 i = j + 1
                 continue
             }
 
             // Flush any accumulated string segment
-            if str.Len(strSeg) > 0 {
-                part := ast.InterpPart{isExpr: false, strVal: strSeg}
+            if str.LenBuilder(segBuilder) > 0 {
+                part := ast.InterpPart{isExpr: false, strVal: str.String(segBuilder)}
                 parts = append(parts, part)
-                strSeg = ""
+                str.Reset(&segBuilder)
             }
 
             part := ast.InterpPart{isExpr: true}
@@ -2567,13 +2645,14 @@ fn parseInterpolatedString(p: *Parser, tok: lexer.Token) -> ast.Expr {
             i = j + 1
             continue
         }
-        // Regular character — append as single-char substring
-        strSeg = str.Concat(strSeg, str.Substr(literal, i, 1))
+        // Regular character — append it. Escapes were handled above, so
+        // this byte is literal source text in both quoted and raw strings.
+        str.WriteByte(&segBuilder, literal[i])
         i = i + 1
     }
     // Flush trailing string segment
-    if str.Len(strSeg) > 0 {
-        part := ast.InterpPart{isExpr: false, strVal: strSeg}
+    if str.LenBuilder(segBuilder) > 0 {
+        part := ast.InterpPart{isExpr: false, strVal: str.String(segBuilder)}
         parts = append(parts, part)
     }
     e.interpParts = parts

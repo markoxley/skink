@@ -17,6 +17,8 @@ module io_test
 
 import "std/io"
 import "std/buf"
+import "std/binary"
+import "std/fs"
 import "std/str"
 import "testing"
 
@@ -77,4 +79,52 @@ pub fn TestWriteAllBuffer() {
         Errorf("WriteAll should write all bytes")
     }
     b.Free()
+}
+
+// ioBinaryFixture returns bytes [65, 0, 66, 255] for stream binary tests.
+fn ioBinaryFixture() -> []uint8 {
+    b := make([]uint8, 4)
+    b[0] = uint8(65)
+    b[1] = uint8(0)
+    b[2] = uint8(66)
+    b[3] = uint8(255)
+    return b
+}
+
+// TestStreamReadWriteAllBytes guards comp_error.md #184 at the Reader /
+// Writer abstraction: byte streams must preserve embedded NULs when the
+// caller supplies an explicit length.
+pub fn TestStreamReadWriteAllBytes() {
+    path := "/tmp/skink_io_binary_stream_test.bin"
+    fs.Remove(path)
+    data := ioBinaryFixture()
+    wf, werr := fs.Open(path, "wb")
+    testing.AssertEqualString("", werr.message, "open binary writer")
+    err := io.WriteAllBytes(&wf, data)
+    testing.AssertEqualString("", err.message, "WriteAllBytes succeeds")
+    wf.Close()
+
+    rf, rerr := fs.Open(path, "rb")
+    testing.AssertEqualString("", rerr.message, "open binary reader")
+    out, readErr := io.ReadAllBytes(&rf)
+    testing.AssertEqualString("", readErr.message, "ReadAllBytes succeeds")
+    rf.Close()
+    testing.AssertEqualInt(len(data), len(out), "stream byte length is explicit")
+    testing.AssertTrue(binary.Equal(data, out), "stream binary round trip preserves NUL bytes")
+    fs.Remove(path)
+}
+
+// TestFileBytesConvenience verifies the io file-level binary aliases.
+pub fn TestFileBytesConvenience() {
+    path := "/tmp/skink_io_binary_file_test.bin"
+    fs.Remove(path)
+    data := ioBinaryFixture()
+    err := io.WriteFileBytes(path, data)
+    testing.AssertEqualString("", err.message, "WriteFileBytes succeeds")
+    err2 := io.AppendFileBytes(path, data)
+    testing.AssertEqualString("", err2.message, "AppendFileBytes succeeds")
+    out, rerr := io.ReadFileBytes(path)
+    testing.AssertEqualString("", rerr.message, "ReadFileBytes succeeds")
+    testing.AssertTrue(binary.Equal(binary.Concat(data, data), out), "file binary aliases preserve all bytes")
+    fs.Remove(path)
 }

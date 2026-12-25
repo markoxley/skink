@@ -82,6 +82,19 @@ pub fn TestStringKeys() {
     }
 }
 
+
+// TestFloatKeys verifies that float keys are bit-packed safely across the
+// any ABI used by reflect.HashOf/EqualsOf. Before the scalar-to-i8* coercion
+// handled doubles, instantiating HashMap<float, V> produced invalid LLVM IR.
+pub fn TestFloatKeys() {
+    m := hashmap.New<float, string>()
+    m.Put(1.5, "one-and-a-half")
+    val, err := m.Get(1.5)
+    testing.AssertEqualString("", err.message, "float key lookup succeeds")
+    testing.AssertEqualString("one-and-a-half", val, "float key retrieves value")
+    testing.AssertFalse(m.Has(2.5), "distinct float key absent")
+}
+
 // TestStringKeysContentEquality verifies that string keys are compared by
 // content, not pointer identity. Two distinct allocations of the same string
 // content must be treated as the same key.

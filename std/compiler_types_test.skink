@@ -178,10 +178,10 @@ pub fn TestTypeAlias() {
 }
 
 // === Generic Struct ===
-// Note: Generic structs with type parameters (e.g. Box<T>) have limitations
-// in the self-hosted compiler due to type erasure. The HashMap module works
-// because it uses reflect.TypeOf and runtime heuristics. Here we test
-// non-generic struct patterns instead.
+// Note: these legacy fixtures use non-generic IntBox/StringBox patterns.
+// Real generic structs are monomorphized, and reflective containers recover
+// concrete key types through reflect.HashOf/EqualsOf rather than runtime
+// memory heuristics.
 
 // TestGenericStructInt verifies generic struct with int field.
 pub fn TestGenericStructInt() {

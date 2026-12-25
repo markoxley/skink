@@ -23,6 +23,7 @@ import "std/writer"
 import "std/streams"
 import "std/libc"
 import "std/errors"
+import "std/binary"
 import "std/strconv"
 
 // Low-level POSIX wrappers (file descriptor based).
@@ -41,6 +42,22 @@ pub fn WriteAll(w: writer.Writer, data: string) -> errors.Error {
     written := writer.WriteString(w, data)
     // Partial writes are treated as failures.
     if written != n {
+        return errors.New("write failed")
+    }
+    return errors.New("")
+}
+
+// ReadAllBytes reads every byte from r until EOF and preserves embedded
+// NUL bytes in an explicit-length slice.
+pub fn ReadAllBytes(r: reader.Reader) -> ([]uint8, errors.Error) {
+    return reader.ReadAllBytes(r), errors.New("")
+}
+
+// WriteAllBytes writes exactly len(data) bytes to w. Partial writes are
+// treated as failures.
+pub fn WriteAllBytes(w: writer.Writer, data: []uint8) -> errors.Error {
+    written := writer.WriteBytes(w, data)
+    if written != len(data) {
         return errors.New("write failed")
     }
     return errors.New("")
@@ -67,6 +84,22 @@ pub fn WriteFile(path: string, data: string) -> errors.Error {
     result := WriteAll(&f, data)
     f.Close()
     return result
+}
+
+// ReadFileBytes reads an entire file into an explicit-length byte slice.
+pub fn ReadFileBytes(path: string) -> ([]uint8, errors.Error) {
+    return fs.ReadAllBytes(path)
+}
+
+// WriteFileBytes writes explicit-length binary data to a file, replacing
+// any existing contents.
+pub fn WriteFileBytes(path: string, data: []uint8) -> errors.Error {
+    return fs.WriteAllBytes(path, data)
+}
+
+// AppendFileBytes appends explicit-length binary data to the end of a file.
+pub fn AppendFileBytes(path: string, data: []uint8) -> errors.Error {
+    return fs.AppendAllBytes(path, data)
 }
 
 // AppendFile appends data to the end of a file.
