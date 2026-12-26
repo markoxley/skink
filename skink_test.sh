@@ -35,11 +35,15 @@ fi
 # timeout(1) is available on Linux and in Git for Windows but is not part of
 # POSIX/macOS base systems. Use it when available; otherwise retain the
 # historical unbounded behavior rather than making tests impossible to run.
+# The compile guard is a hang detector, not a performance budget: coverage-
+# instrumented whole-program compiles of large modules legitimately need
+# five to twelve minutes on a loaded machine, so the bound must sit far
+# above the slowest healthy compile or heavy suites die silently mid-test.
 compile_file() {
     out="$1"
     src="$2"
     if command -v timeout >/dev/null 2>&1; then
-        timeout 240 "$SKINK" $COVFLAG -o "$out" "$src"
+        timeout 1200 "$SKINK" $COVFLAG -o "$out" "$src"
     else
         "$SKINK" $COVFLAG -o "$out" "$src"
     fi

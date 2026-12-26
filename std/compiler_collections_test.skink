@@ -124,6 +124,22 @@ pub fn TestSliceForIndex() {
 
 // === Nested Slices ===
 
+// nestedGlobalStrings exercises module-global nested-slice indexing in
+// nested expressions.
+var nestedGlobalStrings [][]string
+
+// TestNestedGlobalSliceLenInMake verifies that len() of a module-global
+// nested slice element uses the element slice length when nested in a
+// make() length argument (comp_error.md #187). The checker's make() length
+// expression must be fully checked so the emitter can distinguish a slice
+// header from raw element storage.
+pub fn TestNestedGlobalSliceLenInMake() {
+    nestedGlobalStrings = make([][]string, 1)
+    nestedGlobalStrings[0] = []string{"T1", "T2", "T3", "T4"}
+    inner := make([]string, len(nestedGlobalStrings[0]))
+    testing.AssertEqualInt(4, len(inner), "make length uses nested element length")
+}
+
 // TestNestedSliceBasic verifies nested slice (2D array) access.
 pub fn TestNestedSliceBasic() {
     matrix := [][]int{

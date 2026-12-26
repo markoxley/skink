@@ -1,0 +1,7 @@
+// expect: make size must be integer
+module main
+// main exercises rejection of a non-integer make() size (comp_error.md #187).
+fn main() -> int {
+    xs := make([]int, 1.5)
+    return len(xs)
+}

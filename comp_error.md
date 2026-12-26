@@ -551,3 +551,35 @@ intVal had been verified.
 - **Root cause:** `coerceArgToParamType` packed integer and boolean scalars into the pointer-sized `any` word with `inttoptr` but had no floating-point or by-value-composite case. Monomorphization makes the `reflect.HashOf<T>` instantiation concrete, so the mismatch became visible as soon as `T=float` or a struct type was used.
 - **Fix:** concrete-to-`i8*` coercion now delegates to the same erased-word boxing used for set elements. Integers/bools use `inttoptr`; `double`/`float` bitcast to their equally-sized integer representation first, preserving exact scalar bits; by-value composites are copied into RC-managed memory with their heap fields retained and a type-specific destructor, so the boxed representation remains valid after the frame. Such box allocations are registered as expression temporaries so direct calls do not leak one box per invocation. No scalar bit pattern is treated as a memory pointer.
 - **Regression:** `std/reflect_test.skink` `TestHashOfEqualsOfConcreteStrings` float assertions, `TestHashOfEqualsOfCompositeABICompiles`, and `TestCompositeAnyBoxIsReleased`; `std/hashmap_test.skink` `TestFloatKeys`.
+
+## #187 — `len()` of a module-global nested slice element miscompiles in length-argument position — FIXED 2026-12-26
+
+- **Severity:** high — silent wrong behavior; compiles cleanly and runs without any diagnostic while producing incorrect values.
+- **Symptom:** `len(suiteFuncs[0])` where `suiteFuncs` is a module-global `[][]string` evaluates to the OUTER slice's length (1) instead of the element's length (4) when used as a `make([]string, ...)` length argument. The same expression through a local intermediate (`x := suiteFuncs[0]; len(x)`) is correct.
+- **Minimal repro** (prints `1`, correct is `4`):
+
+```skink
+module main
+
+var suiteFuncs [][]string
+
+fn main() -> int {
+    suiteFuncs = make([][]string, 1)
+    suiteFuncs[0] = []string{"T1", "T2", "T3", "T4"}
+    inner := make([]string, len(suiteFuncs[0]))
+    println(len(inner))
+    return 0
+}
+```
+
+- **Notes:** the IDE's AGENTS.md records the miscompile appearing in several positions (make length arguments, loop bounds) while direct reads and via-local reads are correct, suggesting the index expression's element load is dropped or mistyped specifically in nested-expression emission. The make-length case reproduced on the 2026-12-26 pre-fix toolchain; repro preserved at `/tmp/comprepro/repro_nestedlen.skink` and in the Skink Studio task notes.
+- **Workaround (no longer needed):** bind the element to a local first (`x := g[0]; len(x)`), as the IDE's testpanel does.
+- **Found via:** Skink Studio testpanel — test rows past index `len(tests)-1` were unreachable until the workaround landed; re-verified from the IDE session while auditing compiler workarounds.
+- **Root cause:** `checkMakeExpr` returned the constructed type without checking `makeSize` at all. Consequently nested expressions in a make length/capacity were absent from the checker's `exprTypes` table. When the emitter lowered `suiteFuncs[0]` in that position it could not recover the module global's `[][]string` semantic type, did not treat the outer value as a fat-slice header, skipped the bounds check, and indexed the header pointer as if it were the element backing store. The value passed to `len()` was therefore derived from the outer slice header rather than the element slice. Other positions already had their expressions checked, which is why direct reads and loop bounds did not reproduce in the 2026-12-26 verification.
+- **Fix:** `checkMakeExpr` now fully checks every size/capacity expression and requires an integer type. Checking the expression both diagnoses invalid sizes and records the nested index target types needed by the emitter; the emitted indexing path then unwraps the outer slice header with `Skink_slice_data` before loading the element.
+- **Regression:** `std/compiler_collections_test.skink` `TestNestedGlobalSliceLenInMake` (failed with `expected 4, got 1` before the fix); `std/compilefail/cf_make_size_type.skink` covers rejection of a floating-point make size.
+
+## Verification notes — two older IDE-documented bugs now FIXED (2026-12-26)
+
+- "Function values returning strings miscompile (invalid inttoptr from an already-pointer result)" — NO LONGER REPRODUCES: both direct `var f fn() -> string = give; f()` and pass-as-argument `runit(give)` compile and print correct results. The IDE's `fn()`-plus-setter workarounds in dbquery/dbpanel can be reverted whenever convenient.
+- "fn values returning bool miscompile (i1 result stored as i32)" — NO LONGER REPRODUCES in the same two shapes. Repros preserved at `/tmp/comprepro/repro_string*.skink`, `repro_bool*.skink`.

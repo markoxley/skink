@@ -6654,7 +6654,18 @@ fn blockLastExprType(c: *Checker, stmts: []ast.Stmt) -> TType {
 }
 
 // checkMakeExpr type-checks a make() expression, returning the constructed type.
+// Size/capacity expressions are checked as ordinary nested expressions rather
+// than skipped: besides rejecting non-integer sizes, the check records their
+// sub-expression types for the emitter. Without those entries a nested slice
+// index in length position can be mistaken for raw element storage instead of
+// a slice header (comp_error.md #187).
 fn checkMakeExpr(c: *Checker, e: ast.Expr) -> TType {
+    for i := 0; i < len(e.makeSize); i = i + 1 {
+        sizeType := checkExpr(c, e.makeSize[i])
+        if sizeType.kind != TK_UNKNOWN && !isInteger(sizeType) {
+            report(c, str.Concat("make size must be integer, got ", typeString(sizeType)))
+        }
+    }
     if len(e.makeType) > 0 {
         return astTypeToType(c, e.makeType[0])
     }
