@@ -523,12 +523,32 @@ def main(argv: list[str]) -> int:
     if args.warmups < 0:
         print("--warmups must be non-negative", file=sys.stderr)
         return 2
-    if args.out is None and args.compare is None and not args.force:
-        commit = git_commit()[:12]
-        default_out = ROOT / "bench" / "baselines" / f"baseline-{commit}.json"
-        if default_out.exists():
-            print(f"refusing to overwrite frozen baseline {default_out}; pass --force or choose --out", file=sys.stderr)
-            return 2
+    # Resolve the output artifact path before building or running anything so
+    # that protected-path refusals are fast and never execute the corpus.
+    # Default runs produce ephemeral evidence under bench/results/. Writing
+    # anything into bench/baselines/ — creating OR overwriting — always
+    # requires --force, so an accidental default or misdirected run can never
+    # freeze noise as a baseline. This protection is path-based and therefore
+    # independent of the current git commit: the previous commit-keyed guard
+    # silently stopped protecting every baseline as soon as HEAD advanced.
+    commit = git_commit()[:12]
+    out = args.out
+    if out is None:
+        out = ROOT / "bench" / "results" / f"current-{commit}.json"
+    if not out.is_absolute():
+        out = ROOT / out
+    baselines_dir = (ROOT / "bench" / "baselines").resolve()
+    try:
+        out.resolve().relative_to(baselines_dir)
+        in_baselines = True
+    except ValueError:
+        in_baselines = False
+    if in_baselines and not args.force:
+        print(
+            f"refusing to write frozen baseline {out}; pass --force to freeze or refreeze a baseline deliberately",
+            file=sys.stderr,
+        )
+        return 2
 
     executables = discover_executables(args.cc)
     samples = execute_round_robin(executables, args.reps, args.warmups)
@@ -560,20 +580,6 @@ def main(argv: list[str]) -> int:
     if errors:
         payload["validation_errors"] = errors
 
-    out = args.out
-    if out is None:
-        commit = str(payload["metadata"]["git_commit"])[:12]
-        if args.compare is None:
-            out = ROOT / "bench" / "baselines" / f"baseline-{commit}.json"
-        else:
-            # Comparison runs are ephemeral evidence, never a rewrite of the
-            # frozen baseline artifact being compared against.
-            out = ROOT / "bench" / "results" / f"current-{commit}.json"
-    if not out.is_absolute():
-        out = ROOT / out
-    if out.exists() and args.compare is None and not args.force:
-        print(f"refusing to overwrite frozen baseline {out}; pass --force or choose --out", file=sys.stderr)
-        return 2
     write_json(out, payload)
     if not args.quiet:
         print_summary(payload)

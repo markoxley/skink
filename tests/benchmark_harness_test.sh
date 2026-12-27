@@ -33,15 +33,36 @@ if [ -z "$baseline" ]; then
     exit 1
 fi
 
+# Frozen-baseline protection must be path-based and fail fast, before the
+# runner compiles or executes any benchmark. Two probes cover both failure
+# modes: overwriting an existing baseline, and creating a brand-new baseline
+# artifact without --force (the mode that fired after HEAD advanced past the
+# commit originally frozen into the baseline filename).
 guard_err=$(mktemp)
-if python3 bench/run_benchmarks.py --reps 1 >/dev/null 2>"$guard_err"; then
-    echo "FAIL benchmark harness: default run overwrote or ignored frozen baseline" >&2
+if python3 bench/run_benchmarks.py --reps 1 --out "$baseline" >/dev/null 2>"$guard_err"; then
+    echo "FAIL benchmark harness: overwrite of existing frozen baseline was not refused" >&2
     rm -f "$guard_err"
     exit 1
 fi
-if ! grep -q "refusing to overwrite frozen baseline" "$guard_err"; then
+if ! grep -q "refusing to write frozen baseline" "$guard_err"; then
     echo "FAIL benchmark harness: missing frozen-baseline refusal diagnostic" >&2
     cat "$guard_err" >&2
+    rm -f "$guard_err"
+    exit 1
+fi
+if python3 bench/run_benchmarks.py --reps 1 --out bench/baselines/baseline-probe-nonexistent.json >/dev/null 2>"$guard_err"; then
+    echo "FAIL benchmark harness: creation of a new baseline without --force was not refused" >&2
+    rm -f "$guard_err"
+    exit 1
+fi
+if ! grep -q "refusing to write frozen baseline" "$guard_err"; then
+    echo "FAIL benchmark harness: missing new-baseline refusal diagnostic" >&2
+    cat "$guard_err" >&2
+    rm -f "$guard_err"
+    exit 1
+fi
+if [ -e bench/baselines/baseline-probe-nonexistent.json ]; then
+    echo "FAIL benchmark harness: refused probe left a baseline artifact behind" >&2
     rm -f "$guard_err"
     exit 1
 fi
