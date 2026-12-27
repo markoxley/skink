@@ -24,6 +24,7 @@ void Skink_rc_release(void *ptr);
 void *Skink_mem_realloc(void *ptr, int64_t size);
 int64_t Skink_str_len(void *p);
 int Skink_str_set_len(void *p, int64_t len);
+int64_t Skink_rc_live_objects(void);
 
 // rc_rt.c references Skink_panic only on impossible/defensive paths. The
 // harness supplies a tiny implementation so the runtime object links alone.
@@ -102,6 +103,7 @@ int main(void) {
         fprintf(stderr, "logical-length initial publish failed\n");
         return 1;
     }
+    int64_t live_before_realloc = Skink_rc_live_objects();
     char *grown = (char *)Skink_mem_realloc(logical, 128);
     if (!grown || Skink_str_len(grown) != 3 || memcmp(grown, "abc", 4) != 0) {
         fprintf(stderr, "realloc growth did not preserve logical string length\n");
@@ -113,7 +115,70 @@ int main(void) {
         fprintf(stderr, "realloc shrink did not clamp and terminate logical string\n");
         return 1;
     }
+    if (Skink_rc_live_objects() != live_before_realloc) {
+        fprintf(stderr, "realloc changed live-object count for one allocation identity\n");
+        return 1;
+    }
     Skink_rc_release(shrunk);
+
+    // Small destructor-free allocations may use the thread-local reuse
+    // cache. Reuse must still present a zeroed, logically independent
+    // allocation and balanced live-object accounting (performance
+    // remediation regression coverage).
+    int64_t live_before_pool = Skink_rc_live_objects();
+    char *dirty = (char *)Skink_rc_alloc(8);
+    if (!dirty) {
+        fprintf(stderr, "pool first allocation failed\n");
+        return 1;
+    }
+    memset(dirty, 0x5a, 8);
+    Skink_rc_release(dirty);
+    for (int i = 0; i < 200; i++) {
+        unsigned char *p = (unsigned char *)Skink_rc_alloc(8);
+        if (!p) {
+            fprintf(stderr, "pool reuse allocation failed\n");
+            return 1;
+        }
+        for (int j = 0; j < 8; j++) {
+            if (p[j] != 0) {
+                fprintf(stderr, "pool reuse returned non-zeroed byte %d\n", j);
+                return 1;
+            }
+        }
+        p[0] = (unsigned char)i;
+        Skink_rc_release(p);
+    }
+    if (Skink_rc_live_objects() != live_before_pool) {
+        fprintf(stderr, "pool churn changed live-object accounting\n");
+        return 1;
+    }
+
+    // Medium exact-size blocks (notably 1201-byte base64 output buffers)
+    // exercise the extended exact reuse range, while 16384-byte blocks hit
+    // the final power-of-two slot. Both must remain zeroed and balanced.
+    int medium_sizes[] = {1201, 16384};
+    for (int s = 0; s < 2; s++) {
+        int64_t size = medium_sizes[s];
+        int64_t before = Skink_rc_live_objects();
+        for (int i = 0; i < 8; i++) {
+            unsigned char *p = (unsigned char *)Skink_rc_alloc(size);
+            if (!p) {
+                fprintf(stderr, "medium pool allocation failed\n");
+                return 1;
+            }
+            if (p[0] != 0 || p[size - 1] != 0) {
+                fprintf(stderr, "medium pool reuse returned non-zeroed memory\n");
+                return 1;
+            }
+            p[0] = 1;
+            p[size - 1] = 1;
+            Skink_rc_release(p);
+        }
+        if (Skink_rc_live_objects() != before) {
+            fprintf(stderr, "medium pool churn changed live-object accounting\n");
+            return 1;
+        }
+    }
 
     puts("runtime allocation failure checks passed");
     return 0;

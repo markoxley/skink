@@ -30,6 +30,9 @@ extern fn Skink_str_set_len(ptr: string, len: int64) -> int
 // string length, which the checked write path rejects; comp_error.md
 // #149). The caller guarantees the allocation covers idx+1 bytes.
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+extern fn Skink_str_split(s: string, sep: string) -> []string
+extern fn Skink_str_join(parts: []string, sep: string) -> string
+extern fn Skink_str_replace(s: string, old: string, new: string) -> string
 
 // managedAlloc allocates a GC-managed string of the given byte size.
 fn managedAlloc(size: int) -> string {
@@ -73,6 +76,26 @@ pub fn Write(self: *Builder, s: string) {
         libc.memcpy(string(int64(self.buf) + int64(self.len)), s, n)
     }
     self.len = self.len + n
+    // Terminator byte — index == the buffer's last byte (raw write).
+    Skink_mem_write_byte(self.buf, int64(self.len), 0)
+    setBuilderLogicalLen(self.buf, self.len)
+}
+
+// WriteRange appends length bytes from s starting at byte offset start.
+// Unlike Write(Substr(s, start, length)), the bytes are copied directly into
+// the builder without allocating an intermediate substring. Out-of-range
+// slices panic instead of reading outside the source string.
+pub fn WriteRange(self: *Builder, s: string, start: int, length: int) {
+    sourceLen := Len(s)
+    if start < 0 || length < 0 || start > sourceLen || length > sourceLen - start {
+        panic("str.Builder.WriteRange: range out of bounds")
+    }
+    if length == 0 {
+        return
+    }
+    self.ensure(length)
+    libc.memcpy(string(int64(self.buf) + int64(self.len)), string(int64(s) + int64(start)), int64(length))
+    self.len = self.len + length
     // Terminator byte — index == the buffer's last byte (raw write).
     Skink_mem_write_byte(self.buf, int64(self.len), 0)
     setBuilderLogicalLen(self.buf, self.len)
@@ -365,62 +388,21 @@ pub fn LastIndexOf(s: string, part: string) -> int {
 }
 
 // Split splits s on the separator sep and returns a slice of substrings.
+// The implementation is a bounded runtime primitive because separator scanning
+// and field copying are byte-oriented hot paths; doing them through per-byte
+// foreign calls costs orders of magnitude more than the copies themselves.
 pub fn Split(s: string, sep: string) -> []string {
-    var result []string
-    m := Len(sep)
-    // Empty separator: return the whole string as a single element.
-    if m == 0 {
-        result = append(result, s)
-        return result
-    }
-    start := 0
-    n := Len(s)
-    i := 0
-    for i <= n - m {
-        if matchesAt(s, i, sep) {
-            result = append(result, Substr(s, start, i - start))
-            start = i + m
-            i = start
-        } else {
-            i = i + 1
-        }
-    }
-    // Append the remaining text after the last separator.
-    result = append(result, Substr(s, start, n - start))
-    return result
+    return Skink_str_split(s, sep)
 }
 
 // Join concatenates the elements of parts, separated by sep.
 pub fn Join(parts: []string, sep: string) -> string {
-    result := ""
-    i := 0
-    while i < len(parts) {
-        // Insert the separator before every element except the first.
-        if i > 0 { result = Concat(result, sep) }
-        result = Concat(result, parts[i])
-        i = i + 1
-    }
-    return result
+    return Skink_str_join(parts, sep)
 }
 
 // Replace returns a copy of s with all occurrences of old replaced by new.
 pub fn Replace(s: string, old: string, new: string) -> string {
-    oldLen := Len(old)
-    if oldLen == 0 { return Concat(s, "") }
-    result := ""
-    i := 0
-    n := Len(s)
-    for i < n {
-        if matchesAt(s, i, old) {
-            result = Concat(result, new)
-            i = i + oldLen
-        } else {
-            // Copy one character at a time when no match is found.
-            result = Concat(result, Substr(s, i, 1))
-            i = i + 1
-        }
-    }
-    return result
+    return Skink_str_replace(s, old, new)
 }
 
 // ToLower returns a copy of s with all ASCII letters converted to lowercase.

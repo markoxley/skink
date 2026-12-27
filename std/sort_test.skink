@@ -105,3 +105,31 @@ pub fn TestSortStringsDuplicates() {
         Errorf("Duplicate sort last element should be c")
     }
 }
+
+// TestSortIntsManyDuplicates guards the three-way integer partition used
+// for duplicate-heavy input: every equal element must be excluded from the
+// recursive partitions exactly once while preserving a fully sorted result.
+pub fn TestSortIntsManyDuplicates() {
+    arr := [2, 1, 2, 0, 2, 1, 0, 2, 1, 0, 2, 2, 1, 0]
+    sort.SortInts(arr)
+    want := [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]
+    for i := 0; i < len(want); i = i + 1 {
+        if arr[i] != want[i] {
+            Errorf("duplicate-heavy integer sort mismatch")
+        }
+    }
+}
+
+// TestSortStringsSharedPrefix exercises the libc strcmp comparison path on
+// strings whose long common prefix made the former byte-at-a-time loop
+// dominate sorting time.
+pub fn TestSortStringsSharedPrefix() {
+    arr := ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad"]
+    sort.SortStrings(arr)
+    if !str.Equal(arr[0], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") {
+        Errorf("shared-prefix string sort first element mismatch")
+    }
+    if !str.Equal(arr[2], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad") {
+        Errorf("shared-prefix string sort last element mismatch")
+    }
+}

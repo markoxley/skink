@@ -30,6 +30,8 @@
 // ---------------------------------------------------------------------------
 
 extern void *Skink_rc_alloc(int64_t payload_size);
+extern void *Skink_rc_retain(void *ptr);
+extern void Skink_rc_release(void *ptr);
 
 // Returns 1 if typeName is exactly "string".
 static int skink_is_string_type(const char *typeName) {
@@ -38,15 +40,27 @@ static int skink_is_string_type(const char *typeName) {
          typeName[5] == 'g' && typeName[6] == '\0';
 }
 
-// Hash a NUL-terminated C string (djb2-like, matches the old algorithm).
+// Hash a NUL-terminated C string for open-addressed string-keyed tables.
 // Made public so the emitter can call it for hash-based map lookups.
 int Skink_str_hash(const char *s) {
   if (!s)
     return 0;
-  int hash = 0;
-  for (int i = 0; s[i]; i++)
-    hash = hash * 31 + s[i];
-  return hash;
+  // FNV-1a followed by a splitmix64 finalizer. Multiplicative 31-bit hashes
+  // cluster sequential decimal suffixes badly in power-of-two probing tables;
+  // the 64-bit avalanche costs only a few integer operations for short keys
+  // and substantially reduces probe-chain length.
+  uint64_t h = UINT64_C(1469598103934665603);
+  const unsigned char *p = (const unsigned char *)s;
+  while (*p) {
+    h ^= (uint64_t)*p++;
+    h *= UINT64_C(1099511628211);
+  }
+  h ^= h >> 30;
+  h *= UINT64_C(0xbf58476d1ce4e5b9);
+  h ^= h >> 27;
+  h *= UINT64_C(0x94d049bb133111eb);
+  h ^= h >> 31;
+  return (int)(h & 0x7fffffff);
 }
 
 static int skink_hash_string(const char *s) {
@@ -125,8 +139,18 @@ const char *reflect_get_string(uintptr_t addr, int offset) {
 }
 
 // reflect_set_string writes a string pointer at the given offset in a struct address.
+// The field becomes an owning reference: retain the incoming value before
+// publishing it, then release the overwritten value. Without this ownership
+// transfer, defaults or temporaries installed through reflection dangled as
+// soon as the loader frame released them; small-object reuse made that
+// latent bug deterministic by recycling the payload for unrelated text.
 void reflect_set_string(uintptr_t addr, int offset, const char *val) {
-  *(const char **)(addr + offset) = val;
+  const char **slot = (const char **)(addr + offset);
+  const char *old = *slot;
+  Skink_rc_retain((void *)val);
+  *slot = val;
+  if (old)
+    Skink_rc_release((void *)old);
 }
 
 // reflect_get_float reads a double value at the given offset from a struct address.

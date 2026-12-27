@@ -196,6 +196,17 @@ pub fn TestMapPutGet() {
     testing.AssertEqualInt(3, m["three"], "map[three]")
 }
 
+// TestMapSharedAndConstructedStringKeys verifies both the pointer-identical
+// lookup fast path and content equality for a reconstructed string key.
+pub fn TestMapSharedAndConstructedStringKeys() {
+    m := make(map[string]int)
+    key := "shared-key"
+    m[key] = 17
+    testing.AssertEqualInt(17, m[key], "shared string key lookup")
+    rebuilt := "shared-" + "key"
+    testing.AssertEqualInt(17, m[rebuilt], "constructed string key lookup")
+}
+
 // TestMapLen verifies map length after puts.
 pub fn TestMapLen() {
     m := make(map[string]int)
@@ -618,4 +629,26 @@ pub fn TestZeroSizeAllocLifecycle() {
     ccZeroSizeLifecycle()
     leaked := Skink_rc_live_objects() - before
     testing.AssertTrue(leaked == 0, "zero-size slice lifecycle leaked rc objects")
+}
+
+// ccMapBackingLifecycle creates and destroys a growing native map inside its
+// own frame. Growth leaves several generations of key/value/occupied backing
+// arrays behind only if the map object destructor fails to release them.
+fn ccMapBackingLifecycle() {
+    m := make(map[string]int)
+    for i := 0; i < 300; i = i + 1 {
+        m["k" + strconv.Itoa(i)] = i
+    }
+    testing.AssertEqualInt(299, m["k299"], "grown map lookup")
+}
+
+// TestMapBackingArraysReleased guards native-map object destruction: the
+// map owns its keys, values, and occupied backing arrays, so releasing the
+// final map reference must release those arrays (and their entries) rather
+// than orphaning three RC objects for every map.
+pub fn TestMapBackingArraysReleased() {
+    before := Skink_rc_live_objects()
+    ccMapBackingLifecycle()
+    leaked := Skink_rc_live_objects() - before
+    testing.AssertTrue(leaked == 0, "native map backing arrays leaked rc objects")
 }

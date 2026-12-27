@@ -436,6 +436,7 @@ pub fn TestStringByteLoopLenCodegen() {
     scanBody := str.Substr(scanRest, 0, scanEnd)
     testing.AssertFalse(str.Contains(scanBody, "call i64 @strlen"), "len(string) loop condition must not call strlen per iteration")
     testing.AssertTrue(str.Contains(scanBody, "call i64 @Skink_str_len"), "string indexing should use the runtime length operation")
+    testing.AssertTrue(str.Contains(scanBody, "icmp uge i32"), "string indexing should use one unsigned bounds comparison")
 
     // str.Len is the stdlib spelling of the same operation used throughout
     // scanners and parsers.
@@ -446,4 +447,32 @@ pub fn TestStringByteLoopLenCodegen() {
     testing.AssertTrue(end > 0, "str.Len body must be delimited")
     body := str.Substr(rest, 0, end)
     testing.AssertTrue(str.Contains(body, "call i64 @Skink_string_length"), "str.Len must use the constant-time runtime length operation for managed strings")
+}
+
+// TestConstantStringConcatFolding guards the compile-time concatenation
+// lowering for literal-only chains: the folded result must be one writable
+// string literal with no runtime concatenation call in the emitting function.
+pub fn TestConstantStringConcatFolding() {
+    path := "/tmp/compiler_regress_const_concat.skink"
+    src := "module main\n\n" +
+        "fn makeFolded() -> string {\n" +
+        "    return \"alpha\" + \"-\" + \"beta\"\n" +
+        "}\n\n" +
+        "pub fn main() -> int {\n" +
+        "    v := makeFolded()\n" +
+        "    if len(v) == 0 { return 1 }\n" +
+        "    return 0\n" +
+        "}\n"
+    io.WriteFile(path, src)
+    args := []string{crCompilerBin(), "-emit-ll", path}
+    ir, rc := os.ExecWithOutput(args)
+    testing.AssertEqualInt(0, rc, "emit LLVM IR for constant concat")
+    start := str.IndexOf(ir, "define i8* @makeFolded(")
+    testing.AssertTrue(start >= 0, "emitted IR must include makeFolded")
+    rest := str.Substr(ir, start, str.Len(ir) - start)
+    end := str.IndexOf(rest, "\ndefine ")
+    testing.AssertTrue(end > 0, "makeFolded body must be delimited")
+    body := str.Substr(rest, 0, end)
+    testing.AssertFalse(str.Contains(body, "Skink_str_concat"), "literal-only concat must not call runtime concatenation")
+    testing.AssertTrue(str.Contains(ir, "alpha-beta"), "folded literal bytes must be present")
 }

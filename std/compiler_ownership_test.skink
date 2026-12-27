@@ -1,0 +1,205 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    std/compiler_ownership_test.skink
+// Purpose: Ownership and destructor regression tests for compiler-emitted
+//          reference-counted temporaries.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+//
+// See the LICENSE file in the repository root for the full license text.
+
+module compiler_ownership_test
+
+import "std/strconv"
+import "testing"
+
+// Skink_rc_live_objects returns the number of RC-managed blocks currently
+// registered with the runtime, providing a deterministic leak oracle.
+extern fn Skink_rc_live_objects() -> int64
+
+// coExerciseCapture creates, calls, and drops a capturing closure inside
+// one frame so every owned temporary should be gone when it returns.
+fn coExerciseCapture() -> int {
+    x := 7
+    f := fn() -> int { return x }
+    return f()
+}
+
+// TestClosureCaptureTemporaryReleased guards the closure-handle temporary
+// ownership fix: constructing a capturing closure allocates the handle at
+// refcount one, and assigning it to a local must not leave that creation
+// reference orphaned after both the local and temporary go out of scope.
+pub fn TestClosureCaptureTemporaryReleased() {
+    before := Skink_rc_live_objects()
+    total := 0
+    for i := 0; i < 20; i = i + 1 {
+        total = total + coExerciseCapture()
+    }
+    leaked := int(Skink_rc_live_objects() - before)
+    testing.AssertEqualInt(140, total, "capturing closure result")
+    testing.AssertEqualInt(0, leaked, "capturing closure temporary leaked rc objects")
+}
+
+// COTemplate is the minimal method template used to exercise concrete
+// struct-to-template coercion ownership.
+template COTemplate {
+    fn Count(self: COTemplate) -> int
+}
+
+// COCounted is a concrete heap-allocatable implementation of COTemplate.
+struct COCounted {
+    n: int
+
+    // Count returns the stored value.
+    pub fn Count(self: *COCounted) -> int {
+        return self.n
+    }
+}
+
+// coAcceptTemplate borrows a template value for one dynamic call.
+fn coAcceptTemplate(c: COTemplate) -> int {
+    return c.Count()
+}
+
+// coExerciseTemplate boxes a concrete object as a template argument inside
+// one frame so the caller-side box should be completely released.
+fn coExerciseTemplate() -> int {
+    c := COCounted{n: 9}
+    return coAcceptTemplate(&c)
+}
+
+// TestTemplateCoercionTemporaryReleased guards the template-box temporary
+// ownership fix: the callee retains and releases its parameter, while the
+// caller must release the creation reference of the argument box. A
+// missing caller release also orphans the boxed concrete object.
+pub fn TestTemplateCoercionTemporaryReleased() {
+    before := Skink_rc_live_objects()
+    total := 0
+    for i := 0; i < 20; i = i + 1 {
+        total = total + coExerciseTemplate()
+    }
+    leaked := int(Skink_rc_live_objects() - before)
+    testing.AssertEqualInt(180, total, "template coercion result")
+    testing.AssertEqualInt(0, leaked, "template coercion temporary leaked rc objects")
+}
+
+// coFixedSet returns a small native integer set.
+fn coFixedSet() -> set<int> {
+    return set{0, 3, 6, 9, 12}
+}
+
+// coExerciseSet creates and drops a set value inside one frame.
+fn coExerciseSet() -> int {
+    s := coFixedSet()
+    if 3 in s {
+        return 1
+    }
+    return 0
+}
+
+// TestSetLiteralBackingReleased guards the native-set destructor fix: the
+// set object owns its backing allocation, so releasing the last set
+// reference must release that backing array rather than orphan it.
+pub fn TestSetLiteralBackingReleased() {
+    before := Skink_rc_live_objects()
+    hits := 0
+    for i := 0; i < 20; i = i + 1 {
+        hits = hits + coExerciseSet()
+    }
+    leaked := int(Skink_rc_live_objects() - before)
+    testing.AssertEqualInt(20, hits, "set membership result")
+    testing.AssertEqualInt(0, leaked, "set literal backing allocation leaked rc objects")
+}
+
+// coExerciseInterpolation builds and drops one multi-part interpolated
+// string inside a frame so conversion and intermediate concatenation
+// temporaries must all be balanced.
+fn coExerciseInterpolation(i: int) -> string {
+    return "alpha{i}beta{i + 1}gamma"
+}
+
+// TestInterpolationTemporariesReleased guards multi-part interpolation
+// ownership: integer conversions are freshly allocated strings and pairwise
+// concatenation used to allocate intermediate results. Neither may survive
+// after the final interpolated value is released.
+pub fn TestInterpolationTemporariesReleased() {
+    before := Skink_rc_live_objects()
+    total := 0
+    for i := 0; i < 20; i = i + 1 {
+        s := coExerciseInterpolation(i)
+        total = total + len(s)
+    }
+    leaked := int(Skink_rc_live_objects() - before)
+    testing.AssertEqualInt(341, total, "interpolated string lengths")
+    testing.AssertEqualInt(0, leaked, "interpolation temporaries leaked rc objects")
+}
+
+// COOwnedInner is a nested by-value struct owning an RC-managed slice.
+struct COOwnedInner {
+    data: []int
+}
+
+// COOwnedOuter exercises copying a struct that itself contains a nested
+// struct with heap-owned fields.
+struct COOwnedOuter {
+    inner: COOwnedInner
+    shape: []int
+}
+
+// coExerciseNestedFieldMutation copies a struct out of a slice, replaces a
+// nested struct field through the compiler-generated internal address, and
+// drops the copy. The internal address used for mutation must not mark the
+// local borrowed: doing so suppresses cleanup of the copied outer struct.
+fn coExerciseNestedFieldMutation() -> int {
+    var nodes []COOwnedOuter
+    initial := COOwnedInner{data: []int{1, 2}}
+    replacement := COOwnedInner{data: []int{3, 4}}
+    nodes = append(nodes, COOwnedOuter{inner: initial, shape: []int{2}})
+    node := nodes[0]
+    node.inner = replacement
+    return node.inner.data[0]
+}
+
+// TestNestedStructFieldMutationReleased guards receiver/assignment address
+// ownership: emitFieldAssignment only needs the address for the duration of
+// the store, unlike a user-written `&node`, so it must not mark `node`
+// borrowed. Regression probes leaked one nested-slice object set per loop.
+pub fn TestNestedStructFieldMutationReleased() {
+    // Warm all one-time slice/header shapes before taking the leak oracle.
+    warm := coExerciseNestedFieldMutation()
+    before := Skink_rc_live_objects()
+    total := 0
+    for i := 0; i < 20; i = i + 1 {
+        total = total + coExerciseNestedFieldMutation()
+    }
+    leaked := int(Skink_rc_live_objects() - before)
+    testing.AssertEqualInt(3, warm, "nested field mutation warm result")
+    testing.AssertEqualInt(60, total, "nested field mutation result")
+    testing.AssertEqualInt(0, leaked, "nested struct field mutation leaked rc objects")
+}
+
+// coExerciseItoa creates and drops an integer string inside one frame.
+fn coExerciseItoa(i: int) -> int {
+    s := strconv.Itoa(i)
+    return len(s)
+}
+
+// TestItoaOwnedResultReleased guards ownership of the C itoa runtime
+// primitive: unlike ordinary externs it returns a fresh +1 RC object, so
+// treating the result as borrowed leaves the creation reference orphaned.
+pub fn TestItoaOwnedResultReleased() {
+    before := Skink_rc_live_objects()
+    total := 0
+    for i := 0; i < 100; i = i + 1 {
+        total = total + coExerciseItoa(i)
+    }
+    leaked := int(Skink_rc_live_objects() - before)
+    testing.AssertEqualInt(190, total, "itoa result lengths")
+    testing.AssertEqualInt(0, leaked, "itoa result leaked rc objects")
+}

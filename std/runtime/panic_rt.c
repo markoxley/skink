@@ -241,14 +241,18 @@ static char *skink_snprintf_rc(const char *fmt, double d, long long i, int is_do
   return buf;
 }
 
+// Exact-size integer formatters live in rc_rt.c and avoid snprintf entirely.
+extern void *Skink_itoa32(int32_t n);
+extern void *Skink_itoa64(int64_t n);
+
 // Skink_format_i32 returns an RC-managed "%d" string for a 32-bit int.
 char *Skink_format_i32(int v) {
-  return skink_snprintf_rc("%lld", 0.0, (long long)v, 0);
+  return (char *)Skink_itoa32((int32_t)v);
 }
 
 // Skink_format_i64 returns an RC-managed "%lld" string for a 64-bit int.
 char *Skink_format_i64(long long v) {
-  return skink_snprintf_rc("%lld", 0.0, v, 0);
+  return (char *)Skink_itoa64((int64_t)v);
 }
 
 // Skink_format_double_f returns an RC-managed "%f" string — the

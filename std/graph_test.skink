@@ -20,6 +20,9 @@ import "std/math"
 import "std/tensor" as tsr
 import "testing"
 
+// Skink_rc_live_objects returns the number of RC-managed objects currently alive.
+extern fn Skink_rc_live_objects() -> int64
+
 // makeShape2 creates a 2-element shape slice.
 fn makeShape2(a: int, b: int) -> []int {
     var s []int
@@ -317,5 +320,35 @@ pub fn TestTrainStep() {
     }
     if lossVal < 0.0 {
         Errorf("Loss should be non-negative")
+    }
+}
+
+
+// TestRepeatedForwardReusesNodeStorage guards the graph executor's
+// allocation-free output reuse path. After one warm-up forward pass,
+// repeatedly executing the same dense graph must not grow the RC heap.
+pub fn TestRepeatedForwardReusesNodeStorage() {
+    g := graph.NewGraph()
+    x := graph.Input(&g, "x", makeShape2(2, 1))
+    w := graph.Param(&g, "w", makeShape2(2, 2))
+    mm, _ := graph.MatMul(&g, w, x)
+    rl, _ := graph.ReLU(&g, mm)
+    graph.SetInput(&g, x, setTensor(makeShape2(2, 1), [1.0, 2.0]))
+    graph.SetParam(&g, w, setTensor(makeShape2(2, 2), [1.0, 0.0, 0.0, 1.0]))
+
+    first, err := graph.Forward(&g, rl)
+    if err.message != "" || first.GetFlat(1) != 2.0 {
+        Errorf("warm-up forward should produce the expected value")
+    }
+    before := Skink_rc_live_objects()
+    for i := 0; i < 20; i = i + 1 {
+        out, ferr := graph.Forward(&g, rl)
+        if ferr.message != "" || out.GetFlat(1) != 2.0 {
+            Errorf("repeated forward should remain correct")
+        }
+    }
+    delta := Skink_rc_live_objects() - before
+    if delta != 0 {
+        Errorf("repeated forward leaked or retained rc objects")
     }
 }

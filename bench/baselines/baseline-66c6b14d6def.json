@@ -1,0 +1,2319 @@
+{
+  "benchmarks": {
+    "c.append_self.50000": {
+      "checksum": 50002,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.7551000000000001,
+        "max": 4.62842,
+        "median": 4.59514,
+        "min": 3.87332,
+        "q1": 3.87332,
+        "q3": 4.62842
+      },
+      "ops": 50000,
+      "samples": 3,
+      "total_ns": {
+        "max": 231421,
+        "median": 229757,
+        "min": 193666
+      }
+    },
+    "c.base64_encode.900": {
+      "checksum": 41970,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 159.80000000000007,
+        "max": 710.2333333333333,
+        "median": 693.5333333333333,
+        "min": 550.4333333333333,
+        "q1": 550.4333333333333,
+        "q3": 710.2333333333333
+      },
+      "ops": 30,
+      "samples": 3,
+      "total_ns": {
+        "max": 21307,
+        "median": 20806,
+        "min": 16513
+      }
+    },
+    "c.concat_chain.small": {
+      "checksum": 1260475000,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.22142000000000017,
+        "max": 9.65414,
+        "median": 9.50442,
+        "min": 9.43272,
+        "q1": 9.43272,
+        "q3": 9.65414
+      },
+      "ops": 50000,
+      "samples": 3,
+      "total_ns": {
+        "max": 482707,
+        "median": 475221,
+        "min": 471636
+      }
+    },
+    "c.dot_product.4096": {
+      "checksum": 409600,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.006806640624999805,
+        "max": 2.22541748046875,
+        "median": 2.219951171875,
+        "min": 2.21861083984375,
+        "q1": 2.21861083984375,
+        "q3": 2.22541748046875
+      },
+      "ops": 409600,
+      "samples": 3,
+      "total_ns": {
+        "max": 911531,
+        "median": 909292,
+        "min": 908743
+      }
+    },
+    "c.native_map_int.put_get.20000": {
+      "checksum": 599970000,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 19.082025,
+        "max": 34.098475,
+        "median": 17.42915,
+        "min": 15.01645,
+        "q1": 15.01645,
+        "q3": 34.098475
+      },
+      "ops": 40000,
+      "samples": 3,
+      "total_ns": {
+        "max": 1363939,
+        "median": 697166,
+        "min": 600658
+      }
+    },
+    "c.native_map_string_constructed.put_get.2000": {
+      "checksum": 1999000,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 17.364000000000004,
+        "max": 64.343,
+        "median": 55.182,
+        "min": 46.979,
+        "q1": 46.979,
+        "q3": 64.343
+      },
+      "ops": 4000,
+      "samples": 3,
+      "total_ns": {
+        "max": 257372,
+        "median": 220728,
+        "min": 187916
+      }
+    },
+    "c.native_map_string_precomputed.put_get.2000": {
+      "checksum": 1999000,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 7.859000000000002,
+        "max": 36.4575,
+        "median": 31.56225,
+        "min": 28.5985,
+        "q1": 28.5985,
+        "q3": 36.4575
+      },
+      "ops": 4000,
+      "samples": 3,
+      "total_ns": {
+        "max": 145830,
+        "median": 126249,
+        "min": 114394
+      }
+    },
+    "c.slice_index_scan.16384": {
+      "checksum": 102386050,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.0006115722656250128,
+        "max": 0.063973388671875,
+        "median": 0.063758544921875,
+        "min": 0.06336181640625,
+        "q1": 0.06336181640625,
+        "q3": 0.063973388671875
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 52407,
+        "median": 52231,
+        "min": 51906
+      }
+    },
+    "c.slice_index_scan.4096": {
+      "checksum": 102261600,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.00011352539062500083,
+        "max": 0.046783447265625,
+        "median": 0.0467431640625,
+        "min": 0.046669921875,
+        "q1": 0.046669921875,
+        "q3": 0.046783447265625
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 38325,
+        "median": 38292,
+        "min": 38232
+      }
+    },
+    "c.slice_index_scan.65536": {
+      "checksum": 122865750,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.00021158854166666852,
+        "max": 0.06321818033854167,
+        "median": 0.06314290364583333,
+        "min": 0.063006591796875,
+        "q1": 0.063006591796875,
+        "q3": 0.06321818033854167
+      },
+      "ops": 983040,
+      "samples": 3,
+      "total_ns": {
+        "max": 62146,
+        "median": 62072,
+        "min": 61938
+      }
+    },
+    "c.slice_param_call": {
+      "checksum": 819200000,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.032340000000000035,
+        "max": 1.14629,
+        "median": 1.12286,
+        "min": 1.11395,
+        "q1": 1.11395,
+        "q3": 1.14629
+      },
+      "ops": 200000,
+      "samples": 3,
+      "total_ns": {
+        "max": 229258,
+        "median": 224572,
+        "min": 222790
+      }
+    },
+    "c.sort_ints_duplicate_heavy.copy_and_sort.1000": {
+      "checksum": 1003,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 10.283999999999999,
+        "max": 42.6,
+        "median": 40.434,
+        "min": 32.316,
+        "q1": 32.316,
+        "q3": 42.6
+      },
+      "ops": 1000,
+      "samples": 3,
+      "total_ns": {
+        "max": 42600,
+        "median": 40434,
+        "min": 32316
+      }
+    },
+    "c.sort_ints_shuffled.copy_and_sort.1000": {
+      "checksum": 15,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 15.624000000000002,
+        "max": 53.514,
+        "median": 48.311,
+        "min": 37.89,
+        "q1": 37.89,
+        "q3": 53.514
+      },
+      "ops": 1000,
+      "samples": 3,
+      "total_ns": {
+        "max": 53514,
+        "median": 48311,
+        "min": 37890
+      }
+    },
+    "c.string_index_scan.16384": {
+      "checksum": 80691200,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.007302246093750006,
+        "max": 0.075653076171875,
+        "median": 0.06845703125,
+        "min": 0.068350830078125,
+        "q1": 0.068350830078125,
+        "q3": 0.075653076171875
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 61975,
+        "median": 56080,
+        "min": 55993
+      }
+    },
+    "c.string_index_scan.4096": {
+      "checksum": 80691200,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.0002868652343749889,
+        "max": 0.06925048828125,
+        "median": 0.069168701171875,
+        "min": 0.068963623046875,
+        "q1": 0.068963623046875,
+        "q3": 0.06925048828125
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 56730,
+        "median": 56663,
+        "min": 56495
+      }
+    },
+    "c.string_index_scan.65536": {
+      "checksum": 96829440,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.0005289713541666713,
+        "max": 0.06888834635416667,
+        "median": 0.0683685302734375,
+        "min": 0.068359375,
+        "q1": 0.068359375,
+        "q3": 0.06888834635416667
+      },
+      "ops": 983040,
+      "samples": 3,
+      "total_ns": {
+        "max": 67720,
+        "median": 67209,
+        "min": 67200
+      }
+    },
+    "c.string_param_call": {
+      "checksum": 819200000,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.0033849999999999714,
+        "max": 1.11747,
+        "median": 1.11418,
+        "min": 1.114085,
+        "q1": 1.114085,
+        "q3": 1.11747
+      },
+      "ops": 200000,
+      "samples": 3,
+      "total_ns": {
+        "max": 223494,
+        "median": 222836,
+        "min": 222817
+      }
+    },
+    "c.studio_scan_shape.16317": {
+      "checksum": 16063,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.4301035729607159,
+        "max": 2.059079487650916,
+        "median": 2.059018201875345,
+        "min": 1.6289759146902003,
+        "q1": 1.6289759146902003,
+        "q3": 2.059079487650916
+      },
+      "ops": 16317,
+      "samples": 3,
+      "total_ns": {
+        "max": 33598,
+        "median": 33597,
+        "min": 26580
+      }
+    },
+    "c.studio_scan_shape.32634": {
+      "checksum": 32126,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.4140773426487714,
+        "max": 2.016700373843231,
+        "median": 2.0165165165165164,
+        "min": 1.6026230311944598,
+        "q1": 1.6026230311944598,
+        "q3": 2.016700373843231
+      },
+      "ops": 32634,
+      "samples": 3,
+      "total_ns": {
+        "max": 65813,
+        "median": 65807,
+        "min": 52300
+      }
+    },
+    "c.studio_scan_shape.65268": {
+      "checksum": 64252,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.4800361586075872,
+        "max": 2.081203652632224,
+        "median": 2.013559477845192,
+        "min": 1.601167494024637,
+        "q1": 1.601167494024637,
+        "q3": 2.081203652632224
+      },
+      "ops": 65268,
+      "samples": 3,
+      "total_ns": {
+        "max": 135836,
+        "median": 131421,
+        "min": 104505
+      }
+    },
+    "c.tensor_matmul.64x64": {
+      "checksum": 59,
+      "checksum_stable": true,
+      "executable": "core_bench",
+      "implementation": "c",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.04620323181152344,
+        "max": 0.2360706329345703,
+        "median": 0.23127288818359376,
+        "min": 0.18986740112304687,
+        "q1": 0.18986740112304687,
+        "q3": 0.2360706329345703
+      },
+      "ops": 2621440,
+      "samples": 3,
+      "total_ns": {
+        "max": 618845,
+        "median": 606268,
+        "min": 497726
+      }
+    },
+    "skink.append_self.50000": {
+      "checksum": 50002,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 16,
+        "median": 16,
+        "min": 16
+      },
+      "ns_per_op": {
+        "iqr": 21.55766,
+        "max": 279.47678,
+        "median": 265.92332,
+        "min": 257.91912,
+        "q1": 257.91912,
+        "q3": 279.47678
+      },
+      "ops": 50000,
+      "samples": 3,
+      "total_ns": {
+        "max": 13973839,
+        "median": 13296166,
+        "min": 12895956
+      }
+    },
+    "skink.append_spread.50000": {
+      "checksum": 50008,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 16,
+        "median": 16,
+        "min": 16
+      },
+      "ns_per_op": {
+        "iqr": 13.512280000000004,
+        "max": 150.39364,
+        "median": 147.1008,
+        "min": 136.88136,
+        "q1": 136.88136,
+        "q3": 150.39364
+      },
+      "ops": 50000,
+      "samples": 3,
+      "total_ns": {
+        "max": 7519682,
+        "median": 7355040,
+        "min": 6844068
+      }
+    },
+    "skink.arc_retain_release.pair": {
+      "checksum": 200000,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 10.392674999999997,
+        "max": 153.787845,
+        "median": 147.26903,
+        "min": 143.39517,
+        "q1": 143.39517,
+        "q3": 153.787845
+      },
+      "ops": 200000,
+      "samples": 3,
+      "total_ns": {
+        "max": 30757569,
+        "median": 29453806,
+        "min": 28679034
+      }
+    },
+    "skink.base64_encode.900": {
+      "checksum": 41970,
+      "checksum_stable": true,
+      "executable": "skink_serialization_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 107339.8999999999,
+        "max": 2012525.9,
+        "median": 2007950.4666666666,
+        "min": 1905186.0,
+        "q1": 1905186.0,
+        "q3": 2012525.9
+      },
+      "ops": 30,
+      "samples": 3,
+      "total_ns": {
+        "max": 60375777,
+        "median": 60238514,
+        "min": 57155580
+      }
+    },
+    "skink.closure_create_call": {
+      "checksum": 399980000,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 400000,
+        "median": 400000,
+        "min": 400000
+      },
+      "live_delta": {
+        "max": 40000,
+        "median": 40000,
+        "min": 40000
+      },
+      "ns_per_op": {
+        "iqr": 91.74760000000003,
+        "max": 593.565,
+        "median": 566.7071,
+        "min": 501.8174,
+        "q1": 501.8174,
+        "q3": 593.565
+      },
+      "ops": 20000,
+      "samples": 3,
+      "total_ns": {
+        "max": 11871300,
+        "median": 11334142,
+        "min": 10036348
+      }
+    },
+    "skink.concat_chain.small": {
+      "checksum": 1260475000,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 16.87725999999998,
+        "max": 887.24,
+        "median": 876.37858,
+        "min": 870.36274,
+        "q1": 870.36274,
+        "q3": 887.24
+      },
+      "ops": 50000,
+      "samples": 3,
+      "total_ns": {
+        "max": 44362000,
+        "median": 43818929,
+        "min": 43518137
+      }
+    },
+    "skink.dot_product.4096": {
+      "checksum": 409600,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.058032226562499956,
+        "max": 1.18962890625,
+        "median": 1.147880859375,
+        "min": 1.1315966796875,
+        "q1": 1.1315966796875,
+        "q3": 1.18962890625
+      },
+      "ops": 409600,
+      "samples": 3,
+      "total_ns": {
+        "max": 487272,
+        "median": 470172,
+        "min": 463502
+      }
+    },
+    "skink.generic_hashmap_int.put_get.10000": {
+      "checksum": 149985000,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 102,
+        "median": 102,
+        "min": 102
+      },
+      "ns_per_op": {
+        "iqr": 143.211,
+        "max": 1894.1071,
+        "median": 1829.87475,
+        "min": 1750.8961,
+        "q1": 1750.8961,
+        "q3": 1894.1071
+      },
+      "ops": 20000,
+      "samples": 3,
+      "total_ns": {
+        "max": 37882142,
+        "median": 36597495,
+        "min": 35017922
+      }
+    },
+    "skink.generic_hashmap_string.put_get.1000": {
+      "checksum": 499500,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 63,
+        "median": 63,
+        "min": 63
+      },
+      "ns_per_op": {
+        "iqr": 1517.8724999999995,
+        "max": 16584.248,
+        "median": 16262.3645,
+        "min": 15066.3755,
+        "q1": 15066.3755,
+        "q3": 16584.248
+      },
+      "ops": 2000,
+      "samples": 3,
+      "total_ns": {
+        "max": 33168496,
+        "median": 32524729,
+        "min": 30132751
+      }
+    },
+    "skink.graph_forward.small": {
+      "checksum": 300,
+      "checksum_stable": true,
+      "executable": "skink_tensor_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 36800,
+        "median": 36800,
+        "min": 36800
+      },
+      "live_delta": {
+        "max": 2000,
+        "median": 2000,
+        "min": 2000
+      },
+      "ns_per_op": {
+        "iqr": 2483.035,
+        "max": 26267.215,
+        "median": 24785.305,
+        "min": 23784.18,
+        "q1": 23784.18,
+        "q3": 26267.215
+      },
+      "ops": 200,
+      "samples": 3,
+      "total_ns": {
+        "max": 5253443,
+        "median": 4957061,
+        "min": 4756836
+      }
+    },
+    "skink.interpolation.small": {
+      "checksum": 204327784,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 1093348,
+        "median": 1093348,
+        "min": 1093348
+      },
+      "live_delta": {
+        "max": 100000,
+        "median": 100000,
+        "min": 100000
+      },
+      "ns_per_op": {
+        "iqr": 92.7970499999999,
+        "max": 2030.0973,
+        "median": 1976.5624,
+        "min": 1937.30025,
+        "q1": 1937.30025,
+        "q3": 2030.0973
+      },
+      "ops": 20000,
+      "samples": 3,
+      "total_ns": {
+        "max": 40601946,
+        "median": 39531248,
+        "min": 38746005
+      }
+    },
+    "skink.json_marshal_entries.small": {
+      "checksum": 34400,
+      "checksum_stable": true,
+      "executable": "skink_serialization_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 13966.419999999998,
+        "max": 136389.03,
+        "median": 124081.04,
+        "min": 122422.61,
+        "q1": 122422.61,
+        "q3": 136389.03
+      },
+      "ops": 100,
+      "samples": 3,
+      "total_ns": {
+        "max": 13638903,
+        "median": 12408104,
+        "min": 12242261
+      }
+    },
+    "skink.linear_search.32": {
+      "checksum": 33334,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 4.933030000000002,
+        "max": 43.08646,
+        "median": 40.58213,
+        "min": 38.15343,
+        "q1": 38.15343,
+        "q3": 43.08646
+      },
+      "ops": 100000,
+      "samples": 3,
+      "total_ns": {
+        "max": 4308646,
+        "median": 4058213,
+        "min": 3815343
+      }
+    },
+    "skink.native_map_int.put_get.20000": {
+      "checksum": 599970000,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 294912,
+        "median": 294912,
+        "min": 294912
+      },
+      "live_delta": {
+        "max": 3,
+        "median": 3,
+        "min": 3
+      },
+      "ns_per_op": {
+        "iqr": 2.8903999999999996,
+        "max": 16.376275,
+        "median": 15.064425,
+        "min": 13.485875,
+        "q1": 13.485875,
+        "q3": 16.376275
+      },
+      "ops": 40000,
+      "samples": 3,
+      "total_ns": {
+        "max": 655051,
+        "median": 602577,
+        "min": 539435
+      }
+    },
+    "skink.native_map_string_constructed.put_get.2000": {
+      "checksum": 1999000,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 53248,
+        "median": 53248,
+        "min": 53248
+      },
+      "live_delta": {
+        "max": 3,
+        "median": 3,
+        "min": 3
+      },
+      "ns_per_op": {
+        "iqr": 213.46825000000013,
+        "max": 1673.65675,
+        "median": 1603.16025,
+        "min": 1460.1885,
+        "q1": 1460.1885,
+        "q3": 1673.65675
+      },
+      "ops": 4000,
+      "samples": 3,
+      "total_ns": {
+        "max": 6694627,
+        "median": 6412641,
+        "min": 5840754
+      }
+    },
+    "skink.native_map_string_precomputed.put_get.2000": {
+      "checksum": 1999000,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 53248,
+        "median": 53248,
+        "min": 53248
+      },
+      "live_delta": {
+        "max": 3,
+        "median": 3,
+        "min": 3
+      },
+      "ns_per_op": {
+        "iqr": 163.51675,
+        "max": 1194.7365,
+        "median": 1112.384,
+        "min": 1031.21975,
+        "q1": 1031.21975,
+        "q3": 1194.7365
+      },
+      "ops": 4000,
+      "samples": 3,
+      "total_ns": {
+        "max": 4778946,
+        "median": 4449536,
+        "min": 4124879
+      }
+    },
+    "skink.native_set_create.32": {
+      "checksum": 6667,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 5120000,
+        "median": 5120000,
+        "min": 5120000
+      },
+      "live_delta": {
+        "max": 20000,
+        "median": 20000,
+        "min": 20000
+      },
+      "ns_per_op": {
+        "iqr": 195.5863999999999,
+        "max": 1341.47425,
+        "median": 1276.20025,
+        "min": 1145.88785,
+        "q1": 1145.88785,
+        "q3": 1341.47425
+      },
+      "ops": 20000,
+      "samples": 3,
+      "total_ns": {
+        "max": 26829485,
+        "median": 25524005,
+        "min": 22917757
+      }
+    },
+    "skink.native_set_membership.32": {
+      "checksum": 33334,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 256,
+        "median": 256,
+        "min": 256
+      },
+      "live_delta": {
+        "max": 1,
+        "median": 1,
+        "min": 1
+      },
+      "ns_per_op": {
+        "iqr": 5.573070000000001,
+        "max": 25.01499,
+        "median": 20.22452,
+        "min": 19.44192,
+        "q1": 19.44192,
+        "q3": 25.01499
+      },
+      "ops": 100000,
+      "samples": 3,
+      "total_ns": {
+        "max": 2501499,
+        "median": 2022452,
+        "min": 1944192
+      }
+    },
+    "skink.slice_index_scan.16384": {
+      "checksum": 102386050,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.008344726562500002,
+        "max": 0.0892529296875,
+        "median": 0.08666748046875,
+        "min": 0.080908203125,
+        "q1": 0.080908203125,
+        "q3": 0.0892529296875
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 73116,
+        "median": 70998,
+        "min": 66280
+      }
+    },
+    "skink.slice_index_scan.4096": {
+      "checksum": 102261600,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.032886962890624996,
+        "max": 0.10959228515625,
+        "median": 0.07762451171875,
+        "min": 0.076705322265625,
+        "q1": 0.076705322265625,
+        "q3": 0.10959228515625
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 89778,
+        "median": 63590,
+        "min": 62837
+      }
+    },
+    "skink.slice_index_scan.65536": {
+      "checksum": 122865750,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.021499633789062486,
+        "max": 0.14643758138020832,
+        "median": 0.12867940266927083,
+        "min": 0.12493794759114583,
+        "q1": 0.12493794759114583,
+        "q3": 0.14643758138020832
+      },
+      "ops": 983040,
+      "samples": 3,
+      "total_ns": {
+        "max": 143954,
+        "median": 126497,
+        "min": 122819
+      }
+    },
+    "skink.slice_param_call": {
+      "checksum": 819200000,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 8.488900000000001,
+        "max": 120.55931,
+        "median": 112.318675,
+        "min": 112.07041,
+        "q1": 112.07041,
+        "q3": 120.55931
+      },
+      "ops": 200000,
+      "samples": 3,
+      "total_ns": {
+        "max": 24111862,
+        "median": 22463735,
+        "min": 22414082
+      }
+    },
+    "skink.sort_ints_duplicate_heavy.copy_and_sort.1000": {
+      "checksum": 1003,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 4116.378000000001,
+        "max": 15361.245,
+        "median": 11443.354,
+        "min": 11244.867,
+        "q1": 11244.867,
+        "q3": 15361.245
+      },
+      "ops": 1000,
+      "samples": 3,
+      "total_ns": {
+        "max": 15361245,
+        "median": 11443354,
+        "min": 11244867
+      }
+    },
+    "skink.sort_ints_shuffled.copy_and_sort.1000": {
+      "checksum": 15,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 493.27599999999995,
+        "max": 1399.667,
+        "median": 1262.342,
+        "min": 906.391,
+        "q1": 906.391,
+        "q3": 1399.667
+      },
+      "ops": 1000,
+      "samples": 3,
+      "total_ns": {
+        "max": 1399667,
+        "median": 1262342,
+        "min": 906391
+      }
+    },
+    "skink.sort_strings_long_prefix.copy_and_sort.200": {
+      "checksum": 201,
+      "checksum_stable": true,
+      "executable": "skink_collections_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 5666.299999999999,
+        "max": 17363.5,
+        "median": 12843.875,
+        "min": 11697.2,
+        "q1": 11697.2,
+        "q3": 17363.5
+      },
+      "ops": 200,
+      "samples": 3,
+      "total_ns": {
+        "max": 3472700,
+        "median": 2568775,
+        "min": 2339440
+      }
+    },
+    "skink.str_join.fixed": {
+      "checksum": 13692500,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 727.8618000000006,
+        "max": 16271.9136,
+        "median": 16267.6646,
+        "min": 15544.0518,
+        "q1": 15544.0518,
+        "q3": 16271.9136
+      },
+      "ops": 5000,
+      "samples": 3,
+      "total_ns": {
+        "max": 81359568,
+        "median": 81338323,
+        "min": 77720259
+      }
+    },
+    "skink.str_replace.fixed": {
+      "checksum": 13692500,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 8917.703800000003,
+        "max": 106511.4522,
+        "median": 101671.0732,
+        "min": 97593.7484,
+        "q1": 97593.7484,
+        "q3": 106511.4522
+      },
+      "ops": 5000,
+      "samples": 3,
+      "total_ns": {
+        "max": 532557261,
+        "median": 508355366,
+        "min": 487968742
+      }
+    },
+    "skink.str_split.fixed": {
+      "checksum": 104500000,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 15000,
+        "median": 15000,
+        "min": 15000
+      },
+      "ns_per_op": {
+        "iqr": 2651.0437999999995,
+        "max": 32759.654,
+        "median": 32470.8986,
+        "min": 30108.6102,
+        "q1": 30108.6102,
+        "q3": 32759.654
+      },
+      "ops": 5000,
+      "samples": 3,
+      "total_ns": {
+        "max": 163798270,
+        "median": 162354493,
+        "min": 150543051
+      }
+    },
+    "skink.string_index_scan.16384": {
+      "checksum": 80691200,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.09340820312499999,
+        "max": 0.161177978515625,
+        "median": 0.0696728515625,
+        "min": 0.067769775390625,
+        "q1": 0.067769775390625,
+        "q3": 0.161177978515625
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 132037,
+        "median": 57076,
+        "min": 55517
+      }
+    },
+    "skink.string_index_scan.4096": {
+      "checksum": 80691200,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.025865478515625,
+        "max": 0.082598876953125,
+        "median": 0.070760498046875,
+        "min": 0.0567333984375,
+        "q1": 0.0567333984375,
+        "q3": 0.082598876953125
+      },
+      "ops": 819200,
+      "samples": 3,
+      "total_ns": {
+        "max": 67665,
+        "median": 57967,
+        "min": 46476
+      }
+    },
+    "skink.string_index_scan.65536": {
+      "checksum": 96829440,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 0.006773885091145834,
+        "max": 0.0800628662109375,
+        "median": 0.07515055338541667,
+        "min": 0.07328898111979167,
+        "q1": 0.07328898111979167,
+        "q3": 0.0800628662109375
+      },
+      "ops": 983040,
+      "samples": 3,
+      "total_ns": {
+        "max": 78705,
+        "median": 73876,
+        "min": 72046
+      }
+    },
+    "skink.string_param_call": {
+      "checksum": 819200000,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 6.745649999999998,
+        "max": 118.84585,
+        "median": 118.473265,
+        "min": 112.1002,
+        "q1": 112.1002,
+        "q3": 118.84585
+      },
+      "ops": 200000,
+      "samples": 3,
+      "total_ns": {
+        "max": 23769170,
+        "median": 23694653,
+        "min": 22420040
+      }
+    },
+    "skink.struct_create.heapfield": {
+      "checksum": 706582629,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 47.0315599999999,
+        "max": 567.83116,
+        "median": 560.12891,
+        "min": 520.7996,
+        "q1": 520.7996,
+        "q3": 567.83116
+      },
+      "ops": 100000,
+      "samples": 3,
+      "total_ns": {
+        "max": 56783116,
+        "median": 56012891,
+        "min": 52079960
+      }
+    },
+    "skink.studio_scan_shape.16317": {
+      "checksum": 16063,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 30,
+        "median": 30,
+        "min": 30
+      },
+      "live_delta": {
+        "max": 9,
+        "median": 9,
+        "min": 9
+      },
+      "ns_per_op": {
+        "iqr": 97.0036771465343,
+        "max": 1218.2759698473985,
+        "median": 1212.130845130845,
+        "min": 1121.2722927008642,
+        "q1": 1121.2722927008642,
+        "q3": 1218.2759698473985
+      },
+      "ops": 16317,
+      "samples": 3,
+      "total_ns": {
+        "max": 19878609,
+        "median": 19778339,
+        "min": 18295800
+      }
+    },
+    "skink.studio_scan_shape.32634": {
+      "checksum": 32126,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 30,
+        "median": 30,
+        "min": 30
+      },
+      "live_delta": {
+        "max": 10,
+        "median": 10,
+        "min": 10
+      },
+      "ns_per_op": {
+        "iqr": 114.91493534350684,
+        "max": 1294.780903352332,
+        "median": 1282.5839921554207,
+        "min": 1179.8659680088251,
+        "q1": 1179.8659680088251,
+        "q3": 1294.780903352332
+      },
+      "ops": 32634,
+      "samples": 3,
+      "total_ns": {
+        "max": 42253880,
+        "median": 41855846,
+        "min": 38503746
+      }
+    },
+    "skink.studio_scan_shape.65268": {
+      "checksum": 64252,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 30,
+        "median": 30,
+        "min": 30
+      },
+      "live_delta": {
+        "max": 11,
+        "median": 11,
+        "min": 11
+      },
+      "ns_per_op": {
+        "iqr": 149.77557148985716,
+        "max": 1311.4471103756819,
+        "median": 1210.9785346571061,
+        "min": 1161.6715388858247,
+        "q1": 1161.6715388858247,
+        "q3": 1311.4471103756819
+      },
+      "ops": 65268,
+      "samples": 3,
+      "total_ns": {
+        "max": 85595530,
+        "median": 79038147,
+        "min": 75819978
+      }
+    },
+    "skink.template_coerce_call": {
+      "checksum": 200209935,
+      "checksum_stable": true,
+      "executable": "skink_core_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 400000,
+        "median": 400000,
+        "min": 400000
+      },
+      "live_delta": {
+        "max": 40000,
+        "median": 40000,
+        "min": 40000
+      },
+      "ns_per_op": {
+        "iqr": 15.294949999999972,
+        "max": 788.75105,
+        "median": 778.07215,
+        "min": 773.4561,
+        "q1": 773.4561,
+        "q3": 788.75105
+      },
+      "ops": 20000,
+      "samples": 3,
+      "total_ns": {
+        "max": 15775021,
+        "median": 15561443,
+        "min": 15469122
+      }
+    },
+    "skink.tensor_add.1024": {
+      "checksum": 125,
+      "checksum_stable": true,
+      "executable": "skink_tensor_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 8224000,
+        "median": 8224000,
+        "min": 8224000
+      },
+      "live_delta": {
+        "max": 2000,
+        "median": 2000,
+        "min": 2000
+      },
+      "ns_per_op": {
+        "iqr": 0.5212480468750007,
+        "max": 7.3555400390625,
+        "median": 7.2737939453125,
+        "min": 6.8342919921875,
+        "q1": 6.8342919921875,
+        "q3": 7.3555400390625
+      },
+      "ops": 1024000,
+      "samples": 3,
+      "total_ns": {
+        "max": 7532073,
+        "median": 7448365,
+        "min": 6998315
+      }
+    },
+    "skink.tensor_gemv.128x512": {
+      "checksum": 958,
+      "checksum_stable": true,
+      "executable": "skink_tensor_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 21920,
+        "median": 21920,
+        "min": 21920
+      },
+      "live_delta": {
+        "max": 80,
+        "median": 80,
+        "min": 80
+      },
+      "ns_per_op": {
+        "iqr": 0.39122238159179723,
+        "max": 5.57860107421875,
+        "median": 5.355159759521484,
+        "min": 5.187378692626953,
+        "q1": 5.187378692626953,
+        "q3": 5.57860107421875
+      },
+      "ops": 1310720,
+      "samples": 3,
+      "total_ns": {
+        "max": 7311984,
+        "median": 7019115,
+        "min": 6799201
+      }
+    },
+    "skink.tensor_matmul.64x64": {
+      "checksum": 59,
+      "checksum_stable": true,
+      "executable": "skink_tensor_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 328400,
+        "median": 328400,
+        "min": 328400
+      },
+      "live_delta": {
+        "max": 40,
+        "median": 40,
+        "min": 40
+      },
+      "ns_per_op": {
+        "iqr": 0.04388275146484372,
+        "max": 0.4261737823486328,
+        "median": 0.41331634521484373,
+        "min": 0.3822910308837891,
+        "q1": 0.3822910308837891,
+        "q3": 0.4261737823486328
+      },
+      "ops": 2621440,
+      "samples": 3,
+      "total_ns": {
+        "max": 1117189,
+        "median": 1083484,
+        "min": 1002153
+      }
+    },
+    "skink.tmpl_render.small": {
+      "checksum": 10600,
+      "checksum_stable": true,
+      "executable": "skink_serialization_bench",
+      "implementation": "skink",
+      "live_bytes_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "live_delta": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "ns_per_op": {
+        "iqr": 21252.37999999999,
+        "max": 103911.62,
+        "median": 93902.02,
+        "min": 82659.24,
+        "q1": 82659.24,
+        "q3": 103911.62
+      },
+      "ops": 50,
+      "samples": 3,
+      "total_ns": {
+        "max": 5195581,
+        "median": 4695101,
+        "min": 4132962
+      }
+    }
+  },
+  "comparisons": {
+    "append_self.50000": {
+      "c_median_ns_per_op": 4.59514,
+      "ratio_skink_over_c": 57.870558894832364,
+      "skink_median_ns_per_op": 265.92332
+    },
+    "base64_encode.900": {
+      "c_median_ns_per_op": 693.5333333333333,
+      "ratio_skink_over_c": 2895.2472363741226,
+      "skink_median_ns_per_op": 2007950.4666666666
+    },
+    "concat_chain.small": {
+      "c_median_ns_per_op": 9.50442,
+      "ratio_skink_over_c": 92.20747610059321,
+      "skink_median_ns_per_op": 876.37858
+    },
+    "dot_product.4096": {
+      "c_median_ns_per_op": 2.219951171875,
+      "ratio_skink_over_c": 0.5170748230491415,
+      "skink_median_ns_per_op": 1.147880859375
+    },
+    "native_map_int.put_get.20000": {
+      "c_median_ns_per_op": 17.42915,
+      "ratio_skink_over_c": 0.8643235613899702,
+      "skink_median_ns_per_op": 15.064425
+    },
+    "native_map_string_constructed.put_get.2000": {
+      "c_median_ns_per_op": 55.182,
+      "ratio_skink_over_c": 29.05223170599108,
+      "skink_median_ns_per_op": 1603.16025
+    },
+    "native_map_string_precomputed.put_get.2000": {
+      "c_median_ns_per_op": 31.56225,
+      "ratio_skink_over_c": 35.244128666365675,
+      "skink_median_ns_per_op": 1112.384
+    },
+    "slice_index_scan.16384": {
+      "c_median_ns_per_op": 0.063758544921875,
+      "ratio_skink_over_c": 1.3593076908349448,
+      "skink_median_ns_per_op": 0.08666748046875
+    },
+    "slice_index_scan.4096": {
+      "c_median_ns_per_op": 0.0467431640625,
+      "ratio_skink_over_c": 1.6606601901180402,
+      "skink_median_ns_per_op": 0.07762451171875
+    },
+    "slice_index_scan.65536": {
+      "c_median_ns_per_op": 0.06314290364583333,
+      "ratio_skink_over_c": 2.037907591184431,
+      "skink_median_ns_per_op": 0.12867940266927083
+    },
+    "slice_param_call": {
+      "c_median_ns_per_op": 1.12286,
+      "ratio_skink_over_c": 100.02909979872825,
+      "skink_median_ns_per_op": 112.318675
+    },
+    "sort_ints_duplicate_heavy.copy_and_sort.1000": {
+      "c_median_ns_per_op": 40.434,
+      "ratio_skink_over_c": 283.01315724390366,
+      "skink_median_ns_per_op": 11443.354
+    },
+    "sort_ints_shuffled.copy_and_sort.1000": {
+      "c_median_ns_per_op": 48.311,
+      "ratio_skink_over_c": 26.12949431806421,
+      "skink_median_ns_per_op": 1262.342
+    },
+    "string_index_scan.16384": {
+      "c_median_ns_per_op": 0.06845703125,
+      "ratio_skink_over_c": 1.0177603423680457,
+      "skink_median_ns_per_op": 0.0696728515625
+    },
+    "string_index_scan.4096": {
+      "c_median_ns_per_op": 0.069168701171875,
+      "ratio_skink_over_c": 1.023013253798775,
+      "skink_median_ns_per_op": 0.070760498046875
+    },
+    "string_index_scan.65536": {
+      "c_median_ns_per_op": 0.0683685302734375,
+      "ratio_skink_over_c": 1.0991980240741566,
+      "skink_median_ns_per_op": 0.07515055338541667
+    },
+    "string_param_call": {
+      "c_median_ns_per_op": 1.11418,
+      "ratio_skink_over_c": 106.33224882873503,
+      "skink_median_ns_per_op": 118.473265
+    },
+    "studio_scan_shape.16317": {
+      "c_median_ns_per_op": 2.059018201875345,
+      "ratio_skink_over_c": 588.693603595559,
+      "skink_median_ns_per_op": 1212.130845130845
+    },
+    "studio_scan_shape.32634": {
+      "c_median_ns_per_op": 2.0165165165165164,
+      "ratio_skink_over_c": 636.0394182989652,
+      "skink_median_ns_per_op": 1282.5839921554207
+    },
+    "studio_scan_shape.65268": {
+      "c_median_ns_per_op": 2.013559477845192,
+      "ratio_skink_over_c": 601.4118519871254,
+      "skink_median_ns_per_op": 1210.9785346571061
+    },
+    "tensor_matmul.64x64": {
+      "c_median_ns_per_op": 0.23127288818359376,
+      "ratio_skink_over_c": 1.7871370417043286,
+      "skink_median_ns_per_op": 0.41331634521484373
+    }
+  },
+  "metadata": {
+    "compilers": {
+      "c_compiler": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
+      "c_flags": "-O2 -std=c11 -march=native -Wall -Wextra -Werror",
+      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
+      "skink_binary": "/home/mark/Projects/skink-lang/skink/skink",
+      "skink_binary_sha256": "4f9b808f038478b5ac563470159864a11ca35e450e33431311d25aa9dd2e5230",
+      "skink_optimization_flags": []
+    },
+    "counter_semantics": "live_delta/live_bytes_delta count RC-managed allocations only; raw libc and foreign memory are excluded, and positive deltas can include objects still live at the measurement boundary",
+    "created_unix": 1798377490,
+    "created_utc": "2026-12-27T13:18:10Z",
+    "git_commit": "66c6b14d6defa835e1fb7056837a14e11ab6c0fd",
+    "git_dirty": true,
+    "harness_gaps": [
+      "C references cover representative indexing, parameter-call, concat, append-self, scanner, native-map, sort, base64, and matmul workloads; language/runtime-specific rows and JSON/template/autodiff currently have Skink-only baselines",
+      "Studio scanner coverage reproduces the scanning shape in the compiler repository rather than importing the IDE repository",
+      "thread-scaling rows are deferred until the tensor threading backend decision because current OpenMP pragmas are intentionally inert in normal builds"
+    ],
+    "machine": {
+      "cpu_model": "Intel(R) N95",
+      "logical_cpus": 4,
+      "machine": "x86_64",
+      "platform": "Linux-7.3.9-300.fc45.x86_64-x86_64-with-glibc2.44"
+    },
+    "repetitions": 3,
+    "repository": "/home/mark/Projects/skink-lang/skink",
+    "runner": {
+      "path": "bench/run_benchmarks.py",
+      "sha256": "f41ee3bb95167c39cb4a70d2f67da36513db06ff2c848e88d2dc97b9c8ad5102"
+    },
+    "schema_version": 1,
+    "sources": {
+      "core_bench": {
+        "path": "bench/c/core_bench.c",
+        "sha256": "9530895c383ca28c50e6a64dbbcfcb99e2e713b528b632ac2c3b43d820a0d0ee"
+      },
+      "skink_collections_bench": {
+        "path": "bench/skink_collections_bench.skink",
+        "sha256": "f2e2be88fc1ad1897f79624a0fbd6b64a8ef2330ce4ae7ba6645f2ecf27d1c06"
+      },
+      "skink_core_bench": {
+        "path": "bench/skink_core_bench.skink",
+        "sha256": "d0654f7e258a5b8f3b3db024e210787d44ec5ac74f9cef876b6ed580e1ce471d"
+      },
+      "skink_serialization_bench": {
+        "path": "bench/skink_serialization_bench.skink",
+        "sha256": "e5ca943f71c1febf40412a51ea2d6ff85c82012f0fe31414fb27695ce20f04de"
+      },
+      "skink_tensor_bench": {
+        "path": "bench/skink_tensor_bench.skink",
+        "sha256": "c7a655c0bcf19a82a94338a4f153af7cc87f730a81ce028b989943f02ea538ef"
+      }
+    },
+    "warmup_repetitions": 1
+  },
+  "scaling": {
+    "c.slice_index_scan": {
+      "points": [
+        {
+          "benchmark": "c.slice_index_scan.4096",
+          "ns_per_op_median": 0.0467431640625,
+          "size": 4096,
+          "total_ns_median": 38292
+        },
+        {
+          "benchmark": "c.slice_index_scan.16384",
+          "ns_per_op_median": 0.063758544921875,
+          "size": 16384,
+          "total_ns_median": 52231
+        },
+        {
+          "benchmark": "c.slice_index_scan.65536",
+          "ns_per_op_median": 0.06314290364583333,
+          "size": 65536,
+          "total_ns_median": 62072
+        }
+      ],
+      "transitions": [
+        {
+          "from_size": 4096,
+          "ns_per_op_ratio": 1.3640185939621852,
+          "size_ratio": 4.0,
+          "to_size": 16384,
+          "total_ns_ratio": 1.3640185939621854
+        },
+        {
+          "from_size": 16384,
+          "ns_per_op_ratio": 0.9903441761916615,
+          "size_ratio": 4.0,
+          "to_size": 65536,
+          "total_ns_ratio": 1.1884130114299938
+        }
+      ]
+    },
+    "c.string_index_scan": {
+      "points": [
+        {
+          "benchmark": "c.string_index_scan.4096",
+          "ns_per_op_median": 0.069168701171875,
+          "size": 4096,
+          "total_ns_median": 56663
+        },
+        {
+          "benchmark": "c.string_index_scan.16384",
+          "ns_per_op_median": 0.06845703125,
+          "size": 16384,
+          "total_ns_median": 56080
+        },
+        {
+          "benchmark": "c.string_index_scan.65536",
+          "ns_per_op_median": 0.0683685302734375,
+          "size": 65536,
+          "total_ns_median": 67209
+        }
+      ],
+      "transitions": [
+        {
+          "from_size": 4096,
+          "ns_per_op_ratio": 0.9897110989534617,
+          "size_ratio": 4.0,
+          "to_size": 16384,
+          "total_ns_ratio": 0.9897110989534617
+        },
+        {
+          "from_size": 16384,
+          "ns_per_op_ratio": 0.998707203994294,
+          "size_ratio": 4.0,
+          "to_size": 65536,
+          "total_ns_ratio": 1.1984486447931526
+        }
+      ]
+    },
+    "c.studio_scan_shape": {
+      "points": [
+        {
+          "benchmark": "c.studio_scan_shape.16317",
+          "ns_per_op_median": 2.059018201875345,
+          "size": 16317,
+          "total_ns_median": 33597
+        },
+        {
+          "benchmark": "c.studio_scan_shape.32634",
+          "ns_per_op_median": 2.0165165165165164,
+          "size": 32634,
+          "total_ns_median": 65807
+        },
+        {
+          "benchmark": "c.studio_scan_shape.65268",
+          "ns_per_op_median": 2.013559477845192,
+          "size": 65268,
+          "total_ns_median": 131421
+        }
+      ],
+      "transitions": [
+        {
+          "from_size": 16317,
+          "ns_per_op_ratio": 0.9793582760365508,
+          "size_ratio": 2.0,
+          "to_size": 32634,
+          "total_ns_ratio": 1.9587165520731018
+        },
+        {
+          "from_size": 32634,
+          "ns_per_op_ratio": 0.9985335906514505,
+          "size_ratio": 2.0,
+          "to_size": 65268,
+          "total_ns_ratio": 1.9970671813029008
+        }
+      ]
+    },
+    "skink.slice_index_scan": {
+      "points": [
+        {
+          "benchmark": "skink.slice_index_scan.4096",
+          "ns_per_op_median": 0.07762451171875,
+          "size": 4096,
+          "total_ns_median": 63590
+        },
+        {
+          "benchmark": "skink.slice_index_scan.16384",
+          "ns_per_op_median": 0.08666748046875,
+          "size": 16384,
+          "total_ns_median": 70998
+        },
+        {
+          "benchmark": "skink.slice_index_scan.65536",
+          "ns_per_op_median": 0.12867940266927083,
+          "size": 65536,
+          "total_ns_median": 126497
+        }
+      ],
+      "transitions": [
+        {
+          "from_size": 4096,
+          "ns_per_op_ratio": 1.1164963044503853,
+          "size_ratio": 4.0,
+          "to_size": 16384,
+          "total_ns_ratio": 1.1164963044503853
+        },
+        {
+          "from_size": 16384,
+          "ns_per_op_ratio": 1.4847483966684507,
+          "size_ratio": 4.0,
+          "to_size": 65536,
+          "total_ns_ratio": 1.7816980760021408
+        }
+      ]
+    },
+    "skink.string_index_scan": {
+      "points": [
+        {
+          "benchmark": "skink.string_index_scan.4096",
+          "ns_per_op_median": 0.070760498046875,
+          "size": 4096,
+          "total_ns_median": 57967
+        },
+        {
+          "benchmark": "skink.string_index_scan.16384",
+          "ns_per_op_median": 0.0696728515625,
+          "size": 16384,
+          "total_ns_median": 57076
+        },
+        {
+          "benchmark": "skink.string_index_scan.65536",
+          "ns_per_op_median": 0.07515055338541667,
+          "size": 65536,
+          "total_ns_median": 73876
+        }
+      ],
+      "transitions": [
+        {
+          "from_size": 4096,
+          "ns_per_op_ratio": 0.9846291855711009,
+          "size_ratio": 4.0,
+          "to_size": 16384,
+          "total_ns_ratio": 0.9846291855711008
+        },
+        {
+          "from_size": 16384,
+          "ns_per_op_ratio": 1.078620319106688,
+          "size_ratio": 4.0,
+          "to_size": 65536,
+          "total_ns_ratio": 1.294344382928026
+        }
+      ]
+    },
+    "skink.studio_scan_shape": {
+      "points": [
+        {
+          "benchmark": "skink.studio_scan_shape.16317",
+          "ns_per_op_median": 1212.130845130845,
+          "size": 16317,
+          "total_ns_median": 19778339
+        },
+        {
+          "benchmark": "skink.studio_scan_shape.32634",
+          "ns_per_op_median": 1282.5839921554207,
+          "size": 32634,
+          "total_ns_median": 41855846
+        },
+        {
+          "benchmark": "skink.studio_scan_shape.65268",
+          "ns_per_op_median": 1210.9785346571061,
+          "size": 65268,
+          "total_ns_median": 79038147
+        }
+      ],
+      "transitions": [
+        {
+          "from_size": 16317,
+          "ns_per_op_ratio": 1.0581233843751996,
+          "size_ratio": 2.0,
+          "to_size": 32634,
+          "total_ns_ratio": 2.116246768750399
+        },
+        {
+          "from_size": 32634,
+          "ns_per_op_ratio": 0.9441709409003465,
+          "size_ratio": 2.0,
+          "to_size": 65268,
+          "total_ns_ratio": 1.8883418818006927
+        }
+      ]
+    }
+  }
+}

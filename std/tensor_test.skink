@@ -20,6 +20,35 @@ import "std/math"
 import "std/str"
 import "testing"
 
+// Skink_rc_live_objects returns the number of live RC objects for the
+// ownership regression below.
+extern fn Skink_rc_live_objects() -> int64
+
+// tensorOwnershipRounds creates result tensors in a helper whose loop-local
+// values must all die before the helper returns.
+fn tensorOwnershipRounds() {
+    a := tensor.Zeros([4, 4])
+    b := tensor.Zeros([4, 4])
+    for i := 0; i < 8; i = i + 1 {
+        c := tensor.Add(a, b)
+        d := tensor.MatMul(a, b)
+        if len(c.data) != 16 || len(d.data) != 16 {
+            Errorf("tensor ownership round produced wrong shape")
+        }
+    }
+}
+
+// TestTensorResultOwnershipBalance guards the owned-result contract for
+// Skink_tensor_uninit_data. Before the extern was recognized as returning a
+// fresh +1 slice header, each tensor result leaked both the header and its
+// backing allocation.
+pub fn TestTensorResultOwnershipBalance() {
+    before := Skink_rc_live_objects()
+    tensorOwnershipRounds()
+    after := Skink_rc_live_objects()
+    testing.AssertEqualInt(int(before), int(after), "tensor Add/MatMul leave no live RC objects")
+}
+
 // TestZeros verifies Zeros creates a tensor filled with 0.
 pub fn TestZeros() {
     t := tensor.Zeros([2, 3])
@@ -643,4 +672,50 @@ pub fn TestEigenvaluesErrorReturnsEmptyTensor() {
     r2, err2 := tensor.Eigenvalues(rot)
     testing.AssertTrue(str.Len(err2.message) > 0, "rotation errors (complex pair)")
     testing.AssertEqualInt(0, r2.rank, "complex-error tensor is rank-0 empty")
+}
+
+// TestInPlaceKernels covers the allocation-free output-parameter tensor
+// kernels used by graph execution. They must write the same values as the
+// allocating public operators without mutating either input.
+pub fn TestInPlaceKernels() {
+    a := tensor.Zeros([2, 2])
+    b := tensor.Zeros([2, 2])
+    a.SetFlat(0, 1.0)
+    a.SetFlat(1, 2.0)
+    a.SetFlat(2, 3.0)
+    a.SetFlat(3, 4.0)
+    b.SetFlat(0, 5.0)
+    b.SetFlat(1, 6.0)
+    b.SetFlat(2, 7.0)
+    b.SetFlat(3, 8.0)
+
+    out := tensor.Zeros([2, 2])
+    tensor.AddInto(a, b, &out)
+    testing.AssertEqualFloat(6.0, out.GetFlat(0), "AddInto first")
+    testing.AssertEqualFloat(12.0, out.GetFlat(3), "AddInto last")
+
+    tensor.SubInto(b, a, &out)
+    testing.AssertEqualFloat(4.0, out.GetFlat(0), "SubInto first")
+    testing.AssertEqualFloat(4.0, out.GetFlat(3), "SubInto last")
+
+    tensor.MulInto(a, b, &out)
+    testing.AssertEqualFloat(5.0, out.GetFlat(0), "MulInto first")
+    testing.AssertEqualFloat(32.0, out.GetFlat(3), "MulInto last")
+
+    tensor.MatMulInto(a, b, &out)
+    testing.AssertEqualFloat(19.0, out.GetFlat(0), "MatMulInto [0,0]")
+    testing.AssertEqualFloat(22.0, out.GetFlat(1), "MatMulInto [0,1]")
+    testing.AssertEqualFloat(43.0, out.GetFlat(2), "MatMulInto [1,0]")
+    testing.AssertEqualFloat(50.0, out.GetFlat(3), "MatMulInto [1,1]")
+
+    tensor.ReLUInto(a, &out)
+    testing.AssertEqualFloat(1.0, out.GetFlat(0), "ReLUInto positive")
+    tensor.SigmoidInto(a, &out)
+    testing.AssertTrue(out.GetFlat(0) > 0.73 && out.GetFlat(0) < 0.74, "SigmoidInto value")
+    tensor.TanhInto(a, &out)
+    testing.AssertTrue(out.GetFlat(0) > 0.76 && out.GetFlat(0) < 0.77, "TanhInto value")
+
+    // Inputs remain unchanged after all output-parameter calls.
+    testing.AssertEqualFloat(1.0, a.GetFlat(0), "input a unchanged")
+    testing.AssertEqualFloat(8.0, b.GetFlat(3), "input b unchanged")
 }

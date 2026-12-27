@@ -19,6 +19,56 @@ import "std/base64"
 import "std/str"
 import "testing"
 
+// Skink_rc_live_objects returns the number of live RC objects for the
+// ownership regression below.
+extern fn Skink_rc_live_objects() -> int64
+
+// encodeOwnershipRounds performs allocations in a helper whose loop-local
+// results must all die before the helper returns.
+fn encodeOwnershipRounds() {
+    input := "0123456789abcdefghijklmnopqrstuvwxyz"
+    for i := 0; i < 16; i = i + 1 {
+        encoded := base64.Encode(input, str.Len(input))
+        if str.Len(encoded) == 0 {
+            Errorf("Encode ownership round produced empty output")
+        }
+    }
+}
+
+// TestEncodeOwnershipBalance guards the runtime/emitter ownership contract
+// for Skink_base64_encode: its fresh RC result moves into the caller instead
+// of acquiring an extra permanent reference. Before the extern was marked as
+// returning an owned object, every iteration leaked one encoded string.
+pub fn TestEncodeOwnershipBalance() {
+    before := Skink_rc_live_objects()
+    encodeOwnershipRounds()
+    after := Skink_rc_live_objects()
+    testing.AssertEqualInt(int(before), int(after), "base64 Encode leaves no live RC objects")
+}
+
+// encodeMediumOwnershipRounds exercises the exact-size medium allocation
+// class used by the thread-local runtime reuse cache. A 900-byte input
+// produces a 1201-byte allocation, outside the original tiny-object cache.
+fn encodeMediumOwnershipRounds() {
+    input := str.Repeat("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/", 14) + "0123"
+    for i := 0; i < 16; i = i + 1 {
+        encoded := base64.Encode(input, str.Len(input))
+        if str.Len(encoded) != 1200 {
+            Errorf("Encode medium ownership round length mismatch")
+        }
+    }
+}
+
+// TestEncodeMediumOwnershipBalance guards exact-size medium RC reuse: cached
+// allocation identity must not become an extra live object or lose the exact
+// logical output length across repeated encode/release cycles.
+pub fn TestEncodeMediumOwnershipBalance() {
+    before := Skink_rc_live_objects()
+    encodeMediumOwnershipRounds()
+    after := Skink_rc_live_objects()
+    testing.AssertEqualInt(int(before), int(after), "medium base64 Encode leaves no live RC objects")
+}
+
 // TestEncode verifies that Encode correctly encodes a plain ASCII string.
 pub fn TestEncode() {
     result := base64.Encode("hello", str.Len("hello"))
@@ -67,5 +117,40 @@ pub fn TestRoundtrip() {
     }
     if str.Equal(decoded, original) == false {
         Errorf("Roundtrip failed")
+    }
+}
+
+
+// TestEncodePadding verifies exact one-, two-, and three-byte quantum output.
+// This guards the single-allocation encoder's padding positions and final
+// logical length, including the two padding forms that partial quanta use.
+pub fn TestEncodePadding() {
+    if base64.Encode("f", 1) != "Zg==" {
+        Errorf("Encode one-byte padding failed")
+    }
+    if base64.Encode("fo", 2) != "Zm8=" {
+        Errorf("Encode two-byte padding failed")
+    }
+    if base64.Encode("foo", 3) != "Zm9v" {
+        Errorf("Encode full quantum failed")
+    }
+}
+
+// TestEncodeLongLength verifies that long inputs have the exact RFC 4648
+// output length and remain round-trippable. It exercises the exact-size
+// allocation path beyond tiny golden strings.
+pub fn TestEncodeLongLength() {
+    input := ""
+    for i := 0; i < 64; i = i + 1 {
+        input = str.Concat(input, "0123456789abcdef")
+    }
+    encoded := base64.Encode(input, str.Len(input))
+    wantLen := ((str.Len(input) + 2) / 3) * 4
+    if str.Len(encoded) != wantLen {
+        Errorf("Encode long length mismatch")
+    }
+    decoded, err := base64.Decode(encoded)
+    if err.message != "" || decoded != input {
+        Errorf("Encode long roundtrip failed")
     }
 }

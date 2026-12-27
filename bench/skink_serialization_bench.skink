@@ -1,0 +1,106 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    bench/skink_serialization_bench.skink
+// Purpose: Deterministic serialization and escaping benchmarks covering
+//          base64, JSON marshalling, and HTML template rendering.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+
+module main
+
+import "std/base64"
+import "std/io"
+import "std/json"
+import "std/str"
+import "std/strconv"
+import "std/time"
+import "std/web/tmpl"
+
+// Skink_rc_live_objects returns the number of RC-managed objects currently alive.
+extern fn Skink_rc_live_objects() -> int64
+
+// Skink_rc_live_bytes returns the number of bytes currently held by the RC runtime.
+extern fn Skink_rc_live_bytes() -> int64
+
+// report emits one machine-readable benchmark sample.
+fn report(name: string, ops: int64, start: int64, checksum: int, liveBefore: int64, liveBytesBefore: int64) {
+    total := time.MonotonicNano() - start
+    liveDelta := Skink_rc_live_objects() - liveBefore
+    liveBytesDelta := Skink_rc_live_bytes() - liveBytesBefore
+    io.PrintLine("BENCH|" + name + "|" + strconv.Itoa64(ops) + "|" + strconv.Itoa64(total) + "|" + strconv.Itoa(checksum) + "|" + strconv.Itoa64(liveDelta) + "|" + strconv.Itoa64(liveBytesDelta))
+}
+
+// benchBase64 encodes the same deterministic byte string repeatedly.
+fn benchBase64(data: string, iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        encoded := base64.Encode(data, len(data))
+        sum = sum + len(encoded) + encoded[0] + encoded[len(encoded) - 1]
+    }
+    return sum
+}
+
+// benchJSONEntries marshals a fixed small object through the entries API.
+fn benchJSONEntries(keys: []string, values: []string, n: int, iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        encoded := json.MarshalEntries(keys, values, n)
+        sum = sum + len(encoded) + encoded[0] + encoded[len(encoded) - 1]
+    }
+    return sum
+}
+
+// benchTemplateRender renders one previously parsed template with HTML escaping.
+fn benchTemplateRender(t: tmpl.Template, data: map[string]string, iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        rendered, err := tmpl.Execute(t, data)
+        if err.message == "" {
+            sum = sum + len(rendered) + rendered[0] + rendered[len(rendered) - 1]
+        }
+    }
+    return sum
+}
+
+// main runs the deterministic serialization benchmark corpus once.
+pub fn main() -> int {
+    data900 := str.Repeat("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/", 14) + "0123"
+    keys := []string{"name", "title", "mode", "count", "enabled"}
+    values := []string{"skink", "performance <harness>", "baseline", "42", "true"}
+    templateText := "<h1>Hello, {{.name}}!</h1><p>{{.title}}</p><small>{{.mode}}</small>"
+    parsed, parseErr := tmpl.Parse(templateText)
+    if parseErr.message != "" {
+        io.PrintErrorLine("template parse failed: " + parseErr.message)
+        return 1
+    }
+    templateData := make(map[string]string)
+    templateData["name"] = "Ada <Lovelace>"
+    templateData["title"] = "Skink & performance"
+    templateData["mode"] = "baseline"
+
+    liveBefore := Skink_rc_live_objects()
+    liveBytesBefore := Skink_rc_live_bytes()
+    start := time.MonotonicNano()
+    checksum := benchBase64(data900, 30)
+    report("skink.base64_encode.900", int64(30), start, checksum, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchJSONEntries(keys, values, len(keys), 100)
+    report("skink.json_marshal_entries.small", int64(100), start, checksum, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchTemplateRender(parsed, templateData, 50)
+    report("skink.tmpl_render.small", int64(50), start, checksum, liveBefore, liveBytesBefore)
+
+    return 0
+}

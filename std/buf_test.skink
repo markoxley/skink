@@ -123,6 +123,26 @@ pub fn TestReadAll() {
     libc.free(out)
 }
 
+// TestReadOverlappingShift verifies the consume operation preserves the
+// unread bytes when a partial read shifts them toward the front of the same
+// backing allocation. The ranges overlap by construction, so this regression
+// guards the use of memmove rather than undefined memcpy behavior.
+pub fn TestReadOverlappingShift() {
+    b := buf.NewBuffer()
+    b.WriteString("abcdef")
+    out := libc.calloc(10, 1)
+    r1 := b.Read(out, 2)
+    r2 := b.Read(out, 2)
+    r3 := b.Read(out, 2)
+    testing.AssertEqualInt(2, r1, "first partial read length")
+    testing.AssertEqualInt(2, r2, "second partial read length")
+    testing.AssertEqualInt(2, r3, "third partial read length")
+    testing.AssertEqualString("ef", out, "final overlapping-shift bytes")
+    testing.AssertEqualInt(0, b.Len(), "buffer empty after shifted reads")
+    b.Free()
+    libc.free(out)
+}
+
 // --- VULN-11 security regressions ---
 
 var btPanicMsg: string

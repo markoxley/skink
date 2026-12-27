@@ -334,6 +334,13 @@ pub struct CodeGen {
     // claim it. "" means no self-append is in flight.
     appendSelfVar:       string
 
+    // appendMoveSelf is true only while emitting the outermost RHS of the
+    // specialized `x = append(x, ...)` move-assignment path. That path
+    // performs its own alias-aware ownership transfer, so the append must
+    // not emit the compatibility retain normally required by generic
+    // assignment/temporary ownership. Consumed by the outermost append.
+    appendMoveSelf:      bool
+
     // escapedVars holds the names of local variables in the function
     // currently being emitted whose address is taken via `&` anywhere in
     // the body (found by the collectEscapedVars pre-scan). Such variables
@@ -1277,6 +1284,89 @@ fn captureScanExpr(s: *CaptureScan, e: ast.Expr) {
     }
 }
 
+// exprNamesAssignTarget reports whether an assignment target names the
+// identifier. With anyRoot false only a whole-variable assignment counts;
+// with anyRoot true field/index/dereference targets rooted at that variable
+// count too. Composite-by-value parameters need the stricter root form
+// because replacing one of their fields releases the field reference held
+// by the callee's copy.
+fn exprNamesAssignTarget(e: ast.Expr, name: string, anyRoot: bool) -> bool {
+    for e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        e = e.inner[0]
+    }
+    if e.kind == ast.EX_IDENT {
+        return str.Equal(e.ident, name)
+    }
+    if !anyRoot {
+        return false
+    }
+    if e.kind == ast.EX_FIELD && len(e.fieldTarget) > 0 {
+        return exprNamesAssignTarget(e.fieldTarget[0], name, true)
+    }
+    if (e.kind == ast.EX_INDEX || e.kind == ast.EX_FROM_END) && len(e.indexTarget) > 0 {
+        return exprNamesAssignTarget(e.indexTarget[0], name, true)
+    }
+    if e.kind == ast.EX_SLICE && len(e.sliceTarget) > 0 {
+        return exprNamesAssignTarget(e.sliceTarget[0], name, true)
+    }
+    if e.kind == ast.EX_PREFIX && len(e.prefixRight) > 0 {
+        return exprNamesAssignTarget(e.prefixRight[0], name, true)
+    }
+    return false
+}
+
+// stmtListAssignsName scans a statement list for assignments to name. The
+// scan is deliberately lexical and conservative: it does not attempt to
+// resolve shadowing, because borrowing is an optimization and a false
+// negative only retains the existing retain/release parameter protocol.
+fn stmtListAssignsName(stmts: []ast.Stmt, name: string, anyRoot: bool) -> bool {
+    i := 0
+    for i < len(stmts) {
+        if stmtAssignsName(stmts[i], name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// stmtAssignsName scans one statement and all nested statement positions
+// for an assignment to name. Nested function bodies are included
+// conservatively even though captured parameters are separately
+// disqualified; this keeps the rule simple and safe.
+fn stmtAssignsName(s: ast.Stmt, name: string, anyRoot: bool) -> bool {
+    if len(s.assignTarget) > 0 && exprNamesAssignTarget(s.assignTarget[0], name, anyRoot) {
+        return true
+    }
+    i := 0
+    for i < len(s.tupleTargets) {
+        if exprNamesAssignTarget(s.tupleTargets[i], name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    if stmtListAssignsName(s.ifInit, name, anyRoot) || stmtListAssignsName(s.thenBody, name, anyRoot) ||
+       stmtListAssignsName(s.elseBody, name, anyRoot) || stmtListAssignsName(s.forInit, name, anyRoot) ||
+       stmtListAssignsName(s.forPost, name, anyRoot) || stmtListAssignsName(s.deferStmt, name, anyRoot) {
+        return true
+    }
+    i = 0
+    for i < len(s.matchArms) {
+        if stmtListAssignsName(s.matchArms[i].body, name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < len(s.selectCases) {
+        if stmtListAssignsName(s.selectCases[i].body, name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    return stmtListAssignsName(s.decl.fnBody, name, anyRoot)
+}
+
 // collectEscapedVars scans a function body for `&` address-of expressions
 // and returns the set of root variable names whose address may escape the
 // frame. Nested function literals are skipped — they emit as separate
@@ -1455,13 +1545,41 @@ fn collectEscapeTarget(e: ast.Expr, out: *EscapeScan) {
 // pointers (plain malloc), or aliases of their arguments (memcpy,
 // strcpy, memset return dest) and must not be released as temporaries.
 fn isOwnedExternResult(name: string) -> bool {
+    // This list is limited to runtime entry points documented to return a
+    // fresh +1 RC object (or NULL), never an alias of an input. Copying
+    // getters may return a static empty string on failure; releasing that is
+    // a harmless no-op because it is not registry-tracked. Aliasing externs
+    // such as memcpy/strcpy/memset must never be added.
     return str.Equal(name, "Skink_mem_alloc") ||
         str.Equal(name, "Skink_mem_calloc") ||
         str.Equal(name, "Skink_mem_realloc") ||
         str.Equal(name, "Skink_raw_alloc") ||
         str.Equal(name, "Skink_raw_calloc") ||
         str.Equal(name, "Skink_rc_alloc") ||
-        str.Equal(name, "Skink_rc_alloc_typed")
+        str.Equal(name, "Skink_rc_alloc_typed") ||
+        str.Equal(name, "Skink_base64_encode") ||
+        str.Equal(name, "Skink_itoa32") ||
+        str.Equal(name, "Skink_itoa64") ||
+        str.Equal(name, "Skink_str_split") ||
+        str.Equal(name, "Skink_str_join") ||
+        str.Equal(name, "Skink_str_replace") ||
+        str.Equal(name, "Skink_tensor_uninit_data") ||
+        str.Equal(name, "Skink_str_from_slice") ||
+        str.Equal(name, "Skink_format_double_f") ||
+        str.Equal(name, "Skink_format_double_g") ||
+        str.Equal(name, "Skink_format_double_prec") ||
+        str.Equal(name, "Skink_fs_mktemp") ||
+        str.Equal(name, "Skink_os_exec_with_output") ||
+        str.Equal(name, "Skink_db_column_name") ||
+        str.Equal(name, "Skink_db_column_text") ||
+        str.Equal(name, "Skink_tls_get_alpn") ||
+        str.Equal(name, "Skink_tls_get_servername") ||
+        str.Equal(name, "Skink_tls_peer_cert_cn") ||
+        str.Equal(name, "Skink_llm_generate") ||
+        str.Equal(name, "Skink_llm_last_error") ||
+        str.Equal(name, "Skink_ui_edit_text") ||
+        str.Equal(name, "Skink_weak_make") ||
+        str.Equal(name, "Skink_weak_get")
 }
 
 // exprProducesOwned reports whether evaluating e yields a freshly owned
@@ -1510,7 +1628,7 @@ fn exprProducesOwned(cg: *CodeGen, e: ast.Expr) -> bool {
     }
     if e.kind == ast.EX_INTERP || e.kind == ast.EX_SLICE ||
        e.kind == ast.EX_AWAIT || e.kind == ast.EX_ASYNC ||
-       e.kind == ast.EX_ERROR_PROP {
+       e.kind == ast.EX_ERROR_PROP || e.kind == ast.EX_FN_LIT {
         return true
     }
     if e.kind == ast.EX_PREFIX && str.Equal(e.prefixOp, "<-") {
@@ -2892,8 +3010,27 @@ fn emitReflectTypeInto(cg: *CodeGen, typeName: string, destPtr: string, depth: i
         emitln(cg, concatMany([]string{"  ", fsz64, " = ptrtoint %struct.reflect_Field* ", fszGEP, " to i64"}))
         totalBytes := nextReg(cg)
         emitfmt(cg, "  %s = mul i64 %s, %s\n", []string{totalBytes, fsz64, strconv.Itoa(numFields)})
+        // reflect.Type.fields uses the fat-slice ABI. Allocate the element
+        // backing with the reflect.Field array destructor, publish its scan
+        // count at payload-8, and wrap it in a slice header after population.
+        // Treating the backing itself as the slice value corrupts the header
+        // interpretation now that indexing reads fat headers directly.
+        fieldsDtorName := getOrCreateArrayDtor(cg, "%struct.reflect_Field")
+        fieldsDtorPtr := "null"
+        if str.Len(fieldsDtorName) > 0 {
+            fieldsDtorPtr = str.Concat("i8* bitcast (void (i8*)* @", str.Concat(fieldsDtorName, " to i8*)"))
+        }
         fieldsArrReg := nextReg(cg)
-        emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{fieldsArrReg, totalBytes})
+        if str.Len(fieldsDtorName) > 0 {
+            emitfmt(cg, "  %s = call i8* @Skink_rc_alloc_typed(i64 %s, %s)\n", []string{fieldsArrReg, totalBytes, fieldsDtorPtr})
+        } else {
+            emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{fieldsArrReg, totalBytes})
+        }
+        fieldsCountPtr := nextReg(cg)
+        emitfmt(cg, "  %s = getelementptr inbounds i8, i8* %s, i64 -8\n", []string{fieldsCountPtr, fieldsArrReg})
+        fieldsCountTyped := nextReg(cg)
+        emitfmt(cg, "  %s = bitcast i8* %s to i64*\n", []string{fieldsCountTyped, fieldsCountPtr})
+        emitfmt(cg, "  store i64 %s, i64* %s\n", []string{strconv.Itoa(numFields), fieldsCountTyped})
         fieldsTypedReg := nextReg(cg)
         emitln(cg, concatMany([]string{"  ", fieldsTypedReg, " = bitcast i8* ", fieldsArrReg, " to %struct.reflect_Field*"}))
 
@@ -2961,9 +3098,12 @@ fn emitReflectTypeInto(cg: *CodeGen, typeName: string, destPtr: string, depth: i
         // Set fields pointer in Type struct
         fpGEP := nextReg(cg)
         emitln(cg, concatMany([]string{"  ", fpGEP, " = getelementptr inbounds %struct.reflect_Type, %struct.reflect_Type* ", destPtr, ", i32 0, i32 3"}))
-        fpRetained := nextReg(cg)
-        emitfmt(cg, "  %s = call i8* @Skink_rc_retain(i8* %s)\n", []string{fpRetained, fieldsArrReg})
-        emitln(cg, concatMany([]string{"  store %struct.reflect_Field* ", fieldsTypedReg, ", %struct.reflect_Field** ", fpGEP}))
+        fieldsHdr := nextReg(cg)
+        emitfmt(cg, "  %s = call i8* @Skink_slice_hdr(i8* %s, i64 %s, i64 %s, i8* %s)\n",
+            []string{fieldsHdr, fieldsArrReg, strconv.Itoa(numFields), strconv.Itoa(numFields), fieldsArrReg})
+        fieldsHdrTyped := nextReg(cg)
+        emitln(cg, concatMany([]string{"  ", fieldsHdrTyped, " = bitcast i8* ", fieldsHdr, " to %struct.reflect_Field*"}))
+        emitln(cg, concatMany([]string{"  store %struct.reflect_Field* ", fieldsHdrTyped, ", %struct.reflect_Field** ", fpGEP}))
     } else {
         // Set fields pointer to null
         fpGEP := nextReg(cg)
@@ -3315,6 +3455,16 @@ fn emitMapTypeDecl(cg: *CodeGen, name: string, keyLL: string, valLL: string) {
     str.Free(&b)
 }
 
+// emitMapStructAlloc allocates a native map object with the shared map
+// destructor. The destructor releases the keys/values/occupied backing
+// allocations when the map object itself dies; without it those arrays were
+// orphaned even though all entries were correctly reference-counted.
+fn emitMapStructAlloc(cg: *CodeGen, sizeReg: string) -> string {
+    rawReg := nextReg(cg)
+    emitfmt(cg, "  %s = call i8* @Skink_rc_alloc_typed(i64 %s, i8* bitcast (void (i8*)* @Skink_map_dtor to i8*))\n", []string{rawReg, sizeReg})
+    return rawReg
+}
+
 // emitMapArrayAlloc allocates a map key or value backing array using
 // Skink_rc_alloc_typed with an array destructor when the element type
 // holds heap-reachable values. This ensures retained keys/values are
@@ -3359,10 +3509,13 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
     mapStructType := str.Concat("%", mtName)
 
     n := len(e.mapKeys)
-    // Capacity = n*2 for 50% load factor (good probe performance).
-    cap := n * 2
-    if cap < 8 {
-        cap = 8
+    // Capacity is always a power of two (minimum 8). Keeping that invariant
+    // for literals as well as grown tables lets every probe use a bitmask
+    // rather than a signed division/remainder. Round n*2 up, preserving at
+    // most the old 50% load-factor target.
+    cap := 8
+    for cap < n * 2 {
+        cap = cap * 2
     }
     keyElemSize := emitElemSize(cg, keyLL)
     valElemSize := emitElemSize(cg, valLL)
@@ -3407,14 +3560,7 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
 
         // Compute hash and find slot via linear probing.
         hashReg := emitMapKeyHash(cg, keyReg, keyLL, mapKeyReflectName(cg, e))
-        idxReg := nextReg(cg)
-        emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{idxReg, hashReg, strconv.Itoa(cap)})
-        negCheck := nextReg(cg)
-        emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{negCheck, idxReg})
-        negIdx := nextReg(cg)
-        emitfmt(cg, "  %s = sub i32 0, %s\n", []string{negIdx, idxReg})
-        startIdx := nextReg(cg)
-        emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{startIdx, negCheck, negIdx, idxReg})
+        startIdx := emitMapSlotIndex(cg, hashReg, strconv.Itoa(cap))
 
         // Probe loop: find an empty slot.
         probeAlloca := nextReg(cg)
@@ -3437,8 +3583,7 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
         emitln(cg, str.Concat(probeBody, ":\n"))
         nextProbe := nextReg(cg)
         emitfmt(cg, "  %s = add i32 %s, 1\n", []string{nextProbe, probeVal})
-        wrapProbe := nextReg(cg)
-        emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{wrapProbe, nextProbe, strconv.Itoa(cap)})
+        wrapProbe := emitMapNextSlot(cg, nextProbe, strconv.Itoa(cap))
         emitfmt(cg, "  store i32 %s, i32* %s\n", []string{wrapProbe, probeAlloca})
         emitBranch(cg, probeCond)
         emitln(cg, str.Concat(probeStore, ":\n"))
@@ -3465,8 +3610,7 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
     emitfmt(cg, "  %s = getelementptr %s, %s* null, i32 1\n", []string{structSizePtr, mapStructType, mapStructType})
     structSize := nextReg(cg)
     emitfmt(cg, "  %s = ptrtoint %s* %s to i64\n", []string{structSize, mapStructType, structSizePtr})
-    mapRaw := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{mapRaw, structSize})
+    mapRaw := emitMapStructAlloc(cg, structSize)
     mapPtr := nextReg(cg)
     emitfmt(cg, "  %s = bitcast i8* %s to %s*\n", []string{mapPtr, mapRaw, mapStructType})
 
@@ -3492,6 +3636,29 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{strconv.Itoa(n), lenField})
 
     return mapPtr
+}
+
+// setScalarLiteralKey returns a deduplication key for side-effect-free
+// integer and boolean literal elements. Dynamic expressions, strings, and
+// composite values return ok=false and keep the general runtime duplicate
+// scan. Prefix minus is folded so negative integer constants are covered.
+fn setScalarLiteralKey(e: ast.Expr) -> (string, bool) {
+    if e.kind == ast.EX_INT {
+        return str.Concat("i", strconv.Itoa(e.intVal)), true
+    }
+    if e.kind == ast.EX_BOOL {
+        if e.boolVal {
+            return "b1", true
+        }
+        return "b0", true
+    }
+    if e.kind == ast.EX_PREFIX && str.Equal(e.prefixOp, "-") && len(e.prefixRight) > 0 {
+        inner := e.prefixRight[0]
+        if inner.kind == ast.EX_INT {
+            return str.Concat("i-", strconv.Itoa(inner.intVal)), true
+        }
+    }
+    return "", false
 }
 
 // emitSetLiteral emits a set literal as an RC-managed struct.
@@ -3546,9 +3713,42 @@ fn emitSetLiteral(cg: *CodeGen, e: ast.Expr) -> string {
     // string/non-string hint once for duplicate comparisons.
     setElemReflectName := reflectNameForExpr(cg, e.setElems[0])
 
+    // Constant scalar literals can be deduplicated by the compiler. Besides
+    // removing duplicate entries with identical semantics, this avoids the
+    // general quadratic runtime scan used only to prove that distinct literal
+    // elements are unique — a dominant cost for small fixed lookup sets.
+    constElems := []int{}
+    constSeen := make(map[string]bool)
+    allConstScalar := isHeapLLType(elemLL) == false
+    ci := 0
+    for allConstScalar && ci < n {
+        key, keyOK := setScalarLiteralKey(e.setElems[ci])
+        if !keyOK {
+            allConstScalar = false
+            break
+        }
+        if !constSeen[key] {
+            constSeen[key] = true
+            constElems = append(constElems, ci)
+        }
+        ci = ci + 1
+    }
+    if allConstScalar {
+        ci = 0
+        for ci < len(constElems) {
+            elemReg := emitExpression(cg, e.setElems[constElems[ci]])
+            boxedReg := emitSetElemBox(cg, elemReg, elemLL)
+            storeGep := nextReg(cg)
+            emitfmt(cg, "  %s = getelementptr inbounds i8*, i8** %s, i32 %s\n", []string{storeGep, dataTyped, strconv.Itoa(ci)})
+            emitStore(cg, "i8*", boxedReg, "i8*", storeGep)
+            ci = ci + 1
+        }
+        emitfmt(cg, "  store i32 %s, i32* %s\n", []string{strconv.Itoa(len(constElems)), countAlloca})
+    }
+
     // Process each element, skipping duplicates.
     i := 0
-    for i < n {
+    for !allConstScalar && i < n {
         elemReg := emitExpression(cg, e.setElems[i])
         if isHeapLLType(elemLL) {
             elemReg = emitRetain(cg, elemReg, elemLL)
@@ -3640,7 +3840,7 @@ fn emitSetLiteral(cg: *CodeGen, e: ast.Expr) -> string {
     structSize := nextReg(cg)
     emitfmt(cg, "  %s = ptrtoint %s* %s to i64\n", []string{structSize, setStructType, structSizePtr})
     setRaw := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{setRaw, structSize})
+    emitfmt(cg, "  %s = call i8* @Skink_rc_alloc_typed(i64 %s, i8* bitcast (void (i8*)* @Skink_set_dtor to i8*))\n", []string{setRaw, structSize})
     setPtr := nextReg(cg)
     emitfmt(cg, "  %s = bitcast i8* %s to %s*\n", []string{setPtr, setRaw, setStructType})
 
@@ -3964,14 +4164,21 @@ fn i8StarEqTypeName(cg: *CodeGen, e: ast.Expr) -> string {
 // strings and crash. Non-i8* keys keep the identity hash.
 fn emitMapKeyHash(cg: *CodeGen, keyReg: string, keyLL: string, typeName: string) -> string {
     if str.Equal(keyLL, "i8*") {
-        tnReg := emitStringLiteral(cg, typeName)
         hashReg := nextReg(cg)
+        if str.Equal(typeName, "string") {
+            // Monomorphic string-keyed maps dominate real programs. Call the
+            // string hash directly instead of paying a reflect dispatch and
+            // type-name parse for every probe.
+            emitfmt(cg, "  %s = call i32 @Skink_str_hash(i8* %s)\n", []string{hashReg, keyReg})
+            return hashReg
+        }
+        tnReg := emitStringLiteral(cg, typeName)
         emitfmt(cg, "  %s = call i32 @reflect_hash(i8* %s, i8* %s)\n", []string{hashReg, keyReg, tnReg})
         return hashReg
     }
     // Non-string keys hash by their raw bits. Every bucket index site
-    // below computes `srem i32 hash, cap`, so non-i32 scalars must be
-    // normalized — an i64 key otherwise produces `srem i32 %i64` which
+    // below feeds the i32 bucket computation, so non-i32 scalars must be
+    // normalized — an i64 key otherwise reaches the mask computation as i64, which
     // clang rejects.
     if str.Equal(keyLL, "i32") {
         return keyReg
@@ -4000,8 +4207,33 @@ fn emitMapKeyHash(cg: *CodeGen, keyReg: string, keyLL: string, typeName: string)
 // on erased generic keys. Other key types keep icmp eq.
 fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName: string) -> string {
     if str.Equal(keyLL, "i8*") {
-        tnReg := emitStringLiteral(cg, typeName)
         cmp := nextReg(cg)
+        if str.Equal(typeName, "string") {
+            // Identical string pointers are trivially equal. Map lookups very
+            // commonly reuse the same key object that was inserted, so branch
+            // around strcmp in that case; constructed keys still use libc's
+            // vectorized content comparison. strcmp must genuinely be skipped
+            // rather than selected around, because the call dominates short-key
+            // lookup time.
+            ptrEq := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8* %s, %s\n", []string{ptrEq, a, b})
+            sameLabel := nextLabel(cg)
+            diffLabel := nextLabel(cg)
+            doneLabel := nextLabel(cg)
+            emitCondBranch(cg, ptrEq, sameLabel, diffLabel)
+            emitLabel(cg, sameLabel)
+            emitBranch(cg, doneLabel)
+            emitLabel(cg, diffLabel)
+            emitfmt(cg, "  %s = call i32 @strcmp(i8* %s, i8* %s)\n", []string{cmp, a, b})
+            contentEq := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i32 %s, 0\n", []string{contentEq, cmp})
+            emitBranch(cg, doneLabel)
+            emitLabel(cg, doneLabel)
+            r := nextReg(cg)
+            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [", contentEq, ", %", diffLabel, "]\n"}))
+            return r
+        }
+        tnReg := emitStringLiteral(cg, typeName)
         emitfmt(cg, "  %s = call i32 @reflect_equals(i8* %s, i8* %s, i8* %s)\n", []string{cmp, a, b, tnReg})
         r := nextReg(cg)
         emitfmt(cg, "  %s = icmp ne i32 %s, 0\n", []string{r, cmp})
@@ -4010,6 +4242,30 @@ fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName
     r := nextReg(cg)
     emitfmt(cg, "  %s = icmp eq %s %s, %s\n", []string{r, keyLL, a, b})
     return r
+}
+
+// emitMapSlotIndex computes hash & (capacity - 1). Map capacities are
+// powers of two by construction (literal creation starts at 8 and rounds
+// up, insertion growth doubles from 8), so this replaces a signed remainder
+// plus negative-fixup branchless sequence in every probe. The bitwise-and
+// result is naturally non-negative even for negative hash values.
+fn emitMapSlotIndex(cg: *CodeGen, hashReg: string, capReg: string) -> string {
+    mask := nextReg(cg)
+    emitfmt(cg, "  %s = sub i32 %s, 1\n", []string{mask, capReg})
+    idx := nextReg(cg)
+    emitfmt(cg, "  %s = and i32 %s, %s\n", []string{idx, hashReg, mask})
+    return idx
+}
+
+// emitMapNextSlot wraps an already-incremented linear-probe index with
+// power-of-two masking. Call sites keep their explicit add so the increment
+// remains visible beside the loop bookkeeping.
+fn emitMapNextSlot(cg: *CodeGen, nextIdx: string, capReg: string) -> string {
+    mask := nextReg(cg)
+    emitfmt(cg, "  %s = sub i32 %s, 1\n", []string{mask, capReg})
+    wrapped := nextReg(cg)
+    emitfmt(cg, "  %s = and i32 %s, %s\n", []string{wrapped, nextIdx, mask})
+    return wrapped
 }
 
 // emitMapIndex emits a map read m[k]: bucket lookup through the typed
@@ -4076,14 +4332,7 @@ fn emitMapIndex(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: string, val
     emitln(cg, str.Concat(searchLabel, ":\n"))
     // Compute hash and starting index.
     hashReg := emitMapKeyHash(cg, keyReg, keyLL, keyTypeName)
-    idxReg := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{idxReg, hashReg, capReg})
-    negCheck := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{negCheck, idxReg})
-    negIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{negIdx, idxReg})
-    startIdx := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{startIdx, negCheck, negIdx, idxReg})
+    startIdx := emitMapSlotIndex(cg, hashReg, capReg)
 
     // Probe loop.
     idxAlloca := nextReg(cg)
@@ -4127,8 +4376,7 @@ fn emitMapIndex(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: string, val
     emitln(cg, str.Concat(probeLabel, ":\n"))
     nextI := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{nextI, iVal})
-    wrapI := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{wrapI, nextI, capReg})
+    wrapI := emitMapNextSlot(cg, nextI, capReg)
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{wrapI, idxAlloca})
     emitBranch(cg, condLabel)
 
@@ -4209,14 +4457,7 @@ fn emitMapIndexOk(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: string, v
     emitln(cg, str.Concat(searchLabel, ":\n"))
     // Compute hash and starting index.
     hashReg := emitMapKeyHash(cg, keyReg, keyLL, keyTypeName)
-    idxReg := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{idxReg, hashReg, capReg})
-    negCheck := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{negCheck, idxReg})
-    negIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{negIdx, idxReg})
-    startIdx := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{startIdx, negCheck, negIdx, idxReg})
+    startIdx := emitMapSlotIndex(cg, hashReg, capReg)
 
     // Probe loop.
     idxAlloca := nextReg(cg)
@@ -4261,8 +4502,7 @@ fn emitMapIndexOk(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: string, v
     emitln(cg, str.Concat(probeLabel, ":\n"))
     nextI := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{nextI, iVal})
-    wrapI := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{wrapI, nextI, capReg})
+    wrapI := emitMapNextSlot(cg, nextI, capReg)
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{wrapI, idxAlloca})
     emitBranch(cg, condLabel)
 
@@ -4372,14 +4612,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitfmt(cg, "  %s = icmp eq i32 %s, 0\n", []string{capZeroCheck, capReg})
     safeCap := nextReg(cg)
     emitfmt(cg, "  %s = select i1 %s, i32 1, i32 %s\n", []string{safeCap, capZeroCheck, capReg})
-    idxReg := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{idxReg, hashReg, safeCap})
-    negCheck := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{negCheck, idxReg})
-    negIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{negIdx, idxReg})
-    startIdx := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{startIdx, negCheck, negIdx, idxReg})
+    startIdx := emitMapSlotIndex(cg, hashReg, safeCap)
 
     // If capacity is 0 (empty map from make()), skip search and go directly to insert.
     searchEndLabel := nextLabel(cg)
@@ -4427,8 +4660,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitln(cg, str.Concat(probeLabel, ":\n"))
     nextI := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{nextI, iVal})
-    wrapI := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{wrapI, nextI, capReg})
+    wrapI := emitMapNextSlot(cg, nextI, capReg)
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{wrapI, idxAlloca})
     emitBranch(cg, condLabel)
 
@@ -4571,14 +4803,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitfmt(cg, "  %s = load %s, %s* %s\n", []string{oldValVal, valLL, valLL, oldValGep})
     // Compute new hash index.
     rehashHash := emitMapKeyHash(cg, oldKeyVal, keyLL, keyTypeName)
-    rehashIdx := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{rehashIdx, rehashHash, newCap})
-    rehashNeg := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{rehashNeg, rehashIdx})
-    rehashNegIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{rehashNegIdx, rehashIdx})
-    rehashStart := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{rehashStart, rehashNeg, rehashNegIdx, rehashIdx})
+    rehashStart := emitMapSlotIndex(cg, rehashHash, newCap)
     // Probe for empty slot in new arrays.
     rehashProbeAlloca := nextReg(cg)
     emitfmt(cg, "  %s = alloca i32\n", []string{rehashProbeAlloca})
@@ -4602,8 +4827,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitln(cg, str.Concat(rehashPBody, ":\n"))
     rpNext := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{rpNext, rpVal})
-    rpWrap := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{rpWrap, rpNext, newCap})
+    rpWrap := emitMapNextSlot(cg, rpNext, newCap)
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{rpWrap, rehashProbeAlloca})
     emitBranch(cg, rehashPCond)
 
@@ -4612,27 +4836,18 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitfmt(cg, "  %s = load i32, i32* %s\n", []string{rpStoreVal, rehashProbeAlloca})
     nkGep := nextReg(cg)
     emitfmt(cg, "  %s = getelementptr inbounds %s, %s* %s, i32 %s\n", []string{nkGep, keyLL, keyLL, newKeysPtr, rpStoreVal})
-    // The new arrays must own a reference to each moved element: retain
-    // here so the old arrays' destructor release (below) balances out.
-    if isHeapLLType(keyLL) {
-        rkCast := nextReg(cg)
-        emitfmt(cg, "  %s = bitcast %s %s to i8*\n", []string{rkCast, keyLL, oldKeyVal})
-        emitfmt(cg, "  call i8* @Skink_rc_retain(i8* %s)\n", []string{rkCast})
-    }
+    // Move ownership of occupied entries into the resized arrays. The old
+    // backing arrays are private to this map and are destroyed below with
+    // their destructor scan count zeroed, so a retain+release pair per entry
+    // would be pure ARC traffic with no lifetime difference.
     if isCompositeType(keyLL) && !str.EndsWith(keyLL, "*") {
-        oldKeyVal = emitRetainStructHeapFields(cg, oldKeyVal, keyLL)
+        // Composite values are copied bitwise with their existing field
+        // references; ownership moves with the slot just as for pointers.
     }
     emitStore(cg, keyLL, oldKeyVal, keyLL, nkGep)
     nvGep := nextReg(cg)
     emitfmt(cg, "  %s = getelementptr inbounds %s, %s* %s, i32 %s\n", []string{nvGep, valLL, valLL, newValsPtr, rpStoreVal})
-    if isHeapLLType(valLL) {
-        rvCast := nextReg(cg)
-        emitfmt(cg, "  %s = bitcast %s %s to i8*\n", []string{rvCast, valLL, oldValVal})
-        emitfmt(cg, "  call i8* @Skink_rc_retain(i8* %s)\n", []string{rvCast})
-    }
-    if isCompositeType(valLL) && !str.EndsWith(valLL, "*") {
-        oldValVal = emitRetainStructHeapFields(cg, oldValVal, valLL)
-    }
+    // Value ownership moves with the slot; see the key ownership comment.
     emitStore(cg, valLL, oldValVal, valLL, nvGep)
     noGep := nextReg(cg)
     emitfmt(cg, "  %s = getelementptr inbounds i8, i8* %s, i32 %s\n", []string{noGep, newOccPtr, rpStoreVal})
@@ -4648,14 +4863,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitln(cg, str.Concat(rehashEnd, ":\n"))
     // Now insert the new key into the new (resized) arrays.
     insHash := emitMapKeyHash(cg, keyReg, keyLL, keyTypeName)
-    insIdx := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{insIdx, insHash, newCap})
-    insNeg := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{insNeg, insIdx})
-    insNegIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{insNegIdx, insIdx})
-    insStart := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{insStart, insNeg, insNegIdx, insIdx})
+    insStart := emitMapSlotIndex(cg, insHash, newCap)
     insProbeAlloca := nextReg(cg)
     emitfmt(cg, "  %s = alloca i32\n", []string{insProbeAlloca})
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{insStart, insProbeAlloca})
@@ -4678,8 +4886,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitln(cg, str.Concat(insPBody, ":\n"))
     ipNext := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{ipNext, ipVal})
-    ipWrap := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{ipWrap, ipNext, newCap})
+    ipWrap := emitMapNextSlot(cg, ipNext, newCap)
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{ipWrap, insProbeAlloca})
     emitBranch(cg, insPCond)
 
@@ -4735,13 +4942,37 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitfmt(cg, "  %s = getelementptr inbounds %s, %s* %s, i32 0, i32 4\n", []string{newCountField, mapType, mapType, mapReg})
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{newCount, newCountField})
 
-    // Release old arrays.
+    // Release old arrays when this was a growth rehash. First insertion
+    // into an empty map also uses this path with null backing arrays; the
+    // destructor-suppression header write must be guarded rather than
+    // relying on Skink_rc_release's null check.
+    oldArraysPresent := nextReg(cg)
+    emitfmt(cg, "  %s = icmp ne i32 %s, 0\n", []string{oldArraysPresent, capReg})
+    releaseOldL := nextLabel(cg)
+    releaseOldDoneL := nextLabel(cg)
+    emitCondBranch(cg, oldArraysPresent, releaseOldL, releaseOldDoneL)
+    emitLabel(cg, releaseOldL)
+    // Their occupied entries were moved rather than copied, so first zero
+    // the payload-8 destructor scan count: the memory backing must be freed,
+    // but it no longer owns any element references.
     oldKeysRaw := nextReg(cg)
     emitfmt(cg, "  %s = bitcast %s* %s to i8*\n", []string{oldKeysRaw, keyLL, keysPtr})
+    oldKeysCntPtr := nextReg(cg)
+    emitfmt(cg, "  %s = getelementptr inbounds i8, i8* %s, i64 -8\n", []string{oldKeysCntPtr, oldKeysRaw})
+    oldKeysCntTyped := nextReg(cg)
+    emitfmt(cg, "  %s = bitcast i8* %s to i64*\n", []string{oldKeysCntTyped, oldKeysCntPtr})
+    emitfmt(cg, "  store i64 0, i64* %s\n", []string{oldKeysCntTyped})
     emitfmt(cg, "  call void @Skink_rc_release(i8* %s)\n", []string{oldKeysRaw})
     oldValsRaw := nextReg(cg)
     emitfmt(cg, "  %s = bitcast %s* %s to i8*\n", []string{oldValsRaw, valLL, valsPtr})
+    oldValsCntPtr := nextReg(cg)
+    emitfmt(cg, "  %s = getelementptr inbounds i8, i8* %s, i64 -8\n", []string{oldValsCntPtr, oldValsRaw})
+    oldValsCntTyped := nextReg(cg)
+    emitfmt(cg, "  %s = bitcast i8* %s to i64*\n", []string{oldValsCntTyped, oldValsCntPtr})
+    emitfmt(cg, "  store i64 0, i64* %s\n", []string{oldValsCntTyped})
     emitfmt(cg, "  call void @Skink_rc_release(i8* %s)\n", []string{oldValsRaw})
+    emitBranch(cg, releaseOldDoneL)
+    emitLabel(cg, releaseOldDoneL)
     oldOccRaw := nextReg(cg)
     emitfmt(cg, "  %s = bitcast i8* %s to i8*\n", []string{oldOccRaw, occPtr})
     emitfmt(cg, "  call void @Skink_rc_release(i8* %s)\n", []string{oldOccRaw})
@@ -4772,8 +5003,7 @@ fn emitMapIndexAssignment(cg: *CodeGen, mapReg: string, keyReg: string, keyLL: s
     emitln(cg, str.Concat(nrBody, ":\n"))
     nrNext := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{nrNext, nrVal})
-    nrWrap := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{nrWrap, nrNext, capReg})
+    nrWrap := emitMapNextSlot(cg, nrNext, capReg)
     emitfmt(cg, "  store i32 %s, i32* %s\n", []string{nrWrap, noResizeProbeAlloca})
     emitBranch(cg, nrCond)
 
@@ -5845,7 +6075,16 @@ fn emitShortCircuitOr(cg: *CodeGen, e: ast.Expr) -> string {
 fn coerceArgToParamType(cg: *CodeGen, argReg: string, argType: string, paramType: string) -> string {
     // Template coercion: concrete struct pointer → template fat pointer
     if str.StartsWith(paramType, "%template.") && str.StartsWith(argType, "%struct.") {
-        return coerceToTemplate(cg, argReg, argType, paramType)
+        boxed := coerceToTemplate(cg, argReg, argType, paramType)
+        // The coercion allocates the template box at refcount one. Its
+        // result is not itself the source expression result, so the generic
+        // exprProducesOwned temporary tracking cannot see it; register the
+        // creation reference explicitly. Destinations that keep the value
+        // (parameters, locals, returns, containers) retain independently,
+        // while this temporary release prevents transient argument boxes
+        // from leaking after the call.
+        recordTemp(cg, boxed, paramType)
+        return boxed
     }
     // Passing an existing template fat pointer to a template parameter — no coercion needed
     if str.StartsWith(paramType, "%template.") && str.StartsWith(argType, "%template.") {
@@ -6570,7 +6809,7 @@ fn emitIdent(cg: *CodeGen, e: ast.Expr) -> string {
 // emitAddressOf computes the address of an lvalue expression (used for the
 // `&expr` operator) without loading its value, so mutations through the
 // resulting pointer are visible to the original storage location.
-fn emitAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
+fn emitAddressOfMode(cg: *CodeGen, e: ast.Expr, markForEscape: bool) -> string {
     if e.kind == ast.EX_IDENT {
         sv, ok := lookupVar(cg, e.ident)
         if ok {
@@ -6591,7 +6830,7 @@ fn emitAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
             // (LLVM allocas are frame-wide), so releasing the pointee at
             // the inner scope exit could dangle those reads.
             isStructPtrVar := str.StartsWith(sv.llType, "%struct.") && str.EndsWith(sv.llType, "*")
-            if !isStructPtrVar {
+            if markForEscape && !isStructPtrVar {
                 markBorrowed(cg, e.ident)
             }
             if sv.escaped || str.Len(sv.heapSlot) > 0 {
@@ -6689,7 +6928,7 @@ fn emitAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
                     } else {
                         // Value receiver: prefer its own address (not a
                         // loaded copy) so field mutations propagate.
-                        receiverPtr = emitAddressOf(cg, receiverExpr)
+                        receiverPtr = emitAddressOfMode(cg, receiverExpr, markForEscape)
                     }
                     structPtrType := str.Concat(layout.llType, "*")
                     indices := []string{}
@@ -6715,6 +6954,22 @@ fn emitAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
     tmp := emitAlloca(cg, valType)
     emitStore(cg, valType, valReg, valType, tmp)
     return tmp
+}
+
+// emitAddressOf computes a user-visible `&expr` address. Unlike the
+// compiler-internal lvalue-address uses below, a user address may escape,
+// so simple variables are conservatively marked borrowed.
+fn emitAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
+    return emitAddressOfMode(cg, e, true)
+}
+
+// emitInternalAddressOf computes the address of a receiver or assignment
+// target for a mutation that is complete before the current scope exits.
+// It must not mark the variable borrowed: the address is not user-visible
+// and cannot escape, while borrowing it suppresses the variable's ordinary
+// struct-field cleanup and leaks one copy per iteration.
+fn emitInternalAddressOf(cg: *CodeGen, e: ast.Expr) -> string {
+    return emitAddressOfMode(cg, e, false)
 }
 
 // emitPrefixExpr handles unary prefix expressions.
@@ -7488,9 +7743,18 @@ fn emitInfixExpr(cg: *CodeGen, e: ast.Expr) -> string {
         }
     }
 
+    resultType := exprLLType(cg, e)
+
+    // Flatten a string concatenation tree before evaluating any operands.
+    // Pairwise lowering creates O(n²) copied bytes and n-1 temporary RC
+    // strings for a chain; the flattened form emits operands in the same
+    // left-to-right order but copies each byte exactly once.
+    if str.Equal(op, "+") && str.Equal(resultType, "i8*") {
+        return emitStringConcatOperands(cg, concatOperandList(cg, e))
+    }
+
     left := emitExpression(cg, e.infixLeft[0])
     right := emitExpression(cg, e.infixRight[0])
-    resultType := exprLLType(cg, e)
 
     // Operand type drives arithmetic/comparison opcode selection. For
     // comparison operators the result type is i1 (boolean), so we must
@@ -7835,123 +8099,265 @@ fn emitInfixExpr(cg: *CodeGen, e: ast.Expr) -> string {
     return "0"
 }
 
-// emitStringConcat emits string concatenation using strlen, malloc, strcpy, strcat.
+// concatOperandList flattens a left-associative string-plus tree in
+// evaluation order. String concatenation is associative, and emitting the
+// operands left-to-right preserves the order of any calls or conversions in
+// them while allowing one exact-size output allocation for the whole chain.
+fn concatOperandList(cg: *CodeGen, e: ast.Expr) -> []ast.Expr {
+    out := []ast.Expr{}
+    if e.kind == ast.EX_INFIX && str.Equal(e.infixOp, "+") &&
+       len(e.infixLeft) > 0 && len(e.infixRight) > 0 &&
+       str.Equal(exprLLType(cg, e), "i8*") {
+        leftParts := concatOperandList(cg, e.infixLeft[0])
+        i := 0
+        for i < len(leftParts) {
+            out = append(out, leftParts[i])
+            i = i + 1
+        }
+        rightParts := concatOperandList(cg, e.infixRight[0])
+        i = 0
+        for i < len(rightParts) {
+            out = append(out, rightParts[i])
+            i = i + 1
+        }
+        return out
+    }
+    out = append(out, e)
+    return out
+}
+
+// constStringValue recursively evaluates a compile-time string concatenation
+// whose operands are all literals. Parentheses are transparent. Dynamic or
+// non-string expressions return ok=false; evaluation order and runtime
+// ownership are unchanged for those expressions.
+fn constStringValue(e: ast.Expr) -> (string, bool) {
+    if e.kind == ast.EX_STRING {
+        return e.strVal, true
+    }
+    if e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        return constStringValue(e.inner[0])
+    }
+    if e.kind == ast.EX_INFIX && len(e.infixLeft) > 0 && len(e.infixRight) > 0 && str.Equal(e.infixOp, "+") {
+        left, leftOK := constStringValue(e.infixLeft[0])
+        if !leftOK {
+            return "", false
+        }
+        right, rightOK := constStringValue(e.infixRight[0])
+        if !rightOK {
+            return "", false
+        }
+        return str.Concat(left, right), true
+    }
+    return "", false
+}
+
+// staticStringExprLen returns the compile-time byte length of a string
+// literal operand, or -1 when the expression is dynamic. Concatenation
+// passes nonnegative lengths to the runtime so literal inputs do not pay
+// two locked registry lookups apiece. Parentheses are transparent.
+fn staticStringExprLen(e: ast.Expr) -> int {
+    if e.kind == ast.EX_STRING {
+        return str.Len(e.strVal)
+    }
+    if e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        return staticStringExprLen(e.inner[0])
+    }
+    return -1
+}
+
+// emitConcatLenArray emits an [n x i64] static/dynamic length metadata
+// array for one flattened concatenation operand list and returns a pointer
+// to its first element. -1 entries tell the runtime to use the normal
+// logical-length lookup for dynamic strings.
+fn emitConcatLenArray(cg: *CodeGen, operands: []ast.Expr) -> string {
+    n := len(operands)
+    arrType := str.Concat(str.Concat("[", strconv.Itoa(n)), " x i64]")
+    arr := emitAlloca(cg, arrType)
+    i := 0
+    for i < n {
+        indices := []string{}
+        indices = append(indices, "0")
+        indices = append(indices, strconv.Itoa(i))
+        slot := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, indices)
+        emitStore(cg, "i64", strconv.Itoa(staticStringExprLen(operands[i])), "i64", slot)
+        i = i + 1
+    }
+    firstIndices := []string{}
+    firstIndices = append(firstIndices, "0")
+    firstIndices = append(firstIndices, "0")
+    return emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, firstIndices)
+}
+
+// emitInterpLenArray emits static/dynamic length metadata for an
+// interpolated string. Literal segments carry their exact byte length;
+// interpolated expressions are dynamic and use -1.
+fn emitInterpLenArray(cg: *CodeGen, parts: []ast.InterpPart) -> string {
+    n := len(parts)
+    arrType := str.Concat(str.Concat("[", strconv.Itoa(n)), " x i64]")
+    arr := emitAlloca(cg, arrType)
+    i := 0
+    for i < n {
+        partLen := -1
+        if !parts[i].isExpr {
+            partLen = str.Len(parts[i].strVal)
+        }
+        indices := []string{}
+        indices = append(indices, "0")
+        indices = append(indices, strconv.Itoa(i))
+        slot := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, indices)
+        emitStore(cg, "i64", strconv.Itoa(partLen), "i64", slot)
+        i = i + 1
+    }
+    firstIndices := []string{}
+    firstIndices = append(firstIndices, "0")
+    firstIndices = append(firstIndices, "0")
+    return emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, firstIndices)
+}
+
+// emitStringConcatOperands evaluates a flattened operand list left-to-right
+// and concatenates all resulting strings in one runtime operation.
+fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
+    n := len(operands)
+    if n == 1 {
+        return emitExpression(cg, operands[0])
+    }
+    // A chain consisting solely of literals is itself a literal. Folding it
+    // preserves the language's writable-literal semantics because
+    // emitStringLiteral allocates fresh writable storage for the folded
+    // result, while avoiding one temporary RC allocation per loop iteration
+    // in constant-heavy formatting and scanner code.
+    allConst := true
+    folded := ""
+    ci := 0
+    for ci < n {
+        part, ok := constStringValue(operands[ci])
+        if !ok {
+            allConst = false
+            break
+        }
+        folded = str.Concat(folded, part)
+        ci = ci + 1
+    }
+    if allConst {
+        return emitStringLiteral(cg, folded)
+    }
+    arrType := str.Concat(str.Concat("[", strconv.Itoa(n)), " x i8*]")
+    arr := emitAlloca(cg, arrType)
+    lensPtr := emitConcatLenArray(cg, operands)
+    i := 0
+    for i < n {
+        partReg := emitExpression(cg, operands[i])
+        indices := []string{}
+        indices = append(indices, "0")
+        indices = append(indices, strconv.Itoa(i))
+        slot := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, indices)
+        emitStore(cg, "i8*", partReg, "i8*", slot)
+        i = i + 1
+    }
+    firstIndices := []string{}
+    firstIndices = append(firstIndices, "0")
+    firstIndices = append(firstIndices, "0")
+    firstPtr := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, firstIndices)
+    result := nextReg(cg)
+    emitfmt(cg, "  %s = call i8* @Skink_str_concat_many_lens(i64 %s, i8** %s, i64* %s)\n", []string{result, strconv.Itoa(n), firstPtr, lensPtr})
+    return result
+}
+
+// emitStringConcat emits binary string concatenation through the runtime
+// exact-size implementation. Keeping the operation as one runtime call
+// avoids the old strcpy+strcat second scan and exposes far less temporary
+// IR around hot concatenation loops.
 fn emitStringConcat(cg: *CodeGen, left: string, right: string) -> string {
-    // Null-safe strlen: treat NULL as empty string
-    leftNull := nextReg(cg)
-    emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{leftNull, left})
-    leftSafe := nextReg(cg)
-    emptyL := emitStringLiteral(cg, "")
-    emitfmt(cg, "  %s = select i1 %s, i8* %s, i8* %s\n", []string{leftSafe, leftNull, emptyL, left})
-
-    rightNull := nextReg(cg)
-    emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{rightNull, right})
-    rightSafe := nextReg(cg)
-    emptyR := emitStringLiteral(cg, "")
-    emitfmt(cg, "  %s = select i1 %s, i8* %s, i8* %s\n", []string{rightSafe, rightNull, emptyR, right})
-
-    // len1 = strlen(left)
-    len1 := nextReg(cg)
-    parts := []string{}
-    parts = append(parts, "  ")
-    parts = append(parts, len1)
-    parts = append(parts, " = call i64 @strlen(i8* ")
-    parts = append(parts, leftSafe)
-    parts = append(parts, ")")
-    emitln(cg, concatMany(parts))
-
-    // len2 = strlen(right)
-    len2 := nextReg(cg)
-    parts2 := []string{}
-    parts2 = append(parts2, "  ")
-    parts2 = append(parts2, len2)
-    parts2 = append(parts2, " = call i64 @strlen(i8* ")
-    parts2 = append(parts2, rightSafe)
-    parts2 = append(parts2, ")")
-    emitln(cg, concatMany(parts2))
-
-    // totalLen = len1 + len2 + 1
-    totalLen := nextReg(cg)
-    parts3 := []string{}
-    parts3 = append(parts3, "  ")
-    parts3 = append(parts3, totalLen)
-    parts3 = append(parts3, " = add i64 ")
-    parts3 = append(parts3, len1)
-    parts3 = append(parts3, ", ")
-    parts3 = append(parts3, len2)
-    emitln(cg, concatMany(parts3))
-
-    totalLen1 := nextReg(cg)
-    parts4 := []string{}
-    parts4 = append(parts4, "  ")
-    parts4 = append(parts4, totalLen1)
-    parts4 = append(parts4, " = add i64 ")
-    parts4 = append(parts4, totalLen)
-    parts4 = append(parts4, ", 1")
-    emitln(cg, concatMany(parts4))
-
-    // buf = Skink_rc_alloc(totalLen1) so the result is refcounted
-    buf := nextReg(cg)
-    parts5 := []string{}
-    parts5 = append(parts5, "  ")
-    parts5 = append(parts5, buf)
-    parts5 = append(parts5, " = call i8* @Skink_rc_alloc(i64 ")
-    parts5 = append(parts5, totalLen1)
-    parts5 = append(parts5, ")")
-    emitln(cg, concatMany(parts5))
-
-    // strcpy(buf, left)
-    parts6 := []string{}
-    parts6 = append(parts6, "  call i8* @strcpy(i8* ")
-    parts6 = append(parts6, buf)
-    parts6 = append(parts6, ", i8* ")
-    parts6 = append(parts6, leftSafe)
-    parts6 = append(parts6, ")")
-    emitln(cg, concatMany(parts6))
-
-    // strcat(buf, right)
-    parts7 := []string{}
-    parts7 = append(parts7, "  call i8* @strcat(i8* ")
-    parts7 = append(parts7, buf)
-    parts7 = append(parts7, ", i8* ")
-    parts7 = append(parts7, rightSafe)
-    parts7 = append(parts7, ")")
-    emitln(cg, concatMany(parts7))
-
-    return buf
+    result := nextReg(cg)
+    emitfmt(cg, "  %s = call i8* @Skink_str_concat2(i8* %s, i8* %s)\n", []string{result, left, right})
+    return result
 }
 
 // emitInterpExpr emits code for an interpolated string expression (EX_INTERP).
-// It converts each part to a string and concatenates them pairwise.
+// All parts are flattened into one runtime multi-concatenation, so the result
+// requires exactly one output allocation and one copy of each part instead of
+// a chain of temporary pairwise concatenations.
 fn emitInterpExpr(cg: *CodeGen, e: ast.Expr) -> string {
     parts := e.interpParts
     n := len(parts)
     if n == 0 {
         return emitStringLiteral(cg, "")
     }
-    // Convert first part to string
-    result := emitInterpPart(cg, e, 0)
-    // Concatenate remaining parts
-    i := 1
+
+    arrType := str.Concat(str.Concat("[", strconv.Itoa(n)), " x i8*]")
+    arr := emitAlloca(cg, arrType)
+    lensPtr := emitInterpLenArray(cg, parts)
+    releaseParts := []string{}
+
+    i := 0
     for i < n {
-        next := emitInterpPart(cg, e, i)
-        result = emitStringConcat(cg, result, next)
+        partReg, releasePart := emitInterpPart(cg, e, i)
+        indices := []string{}
+        indices = append(indices, "0")
+        indices = append(indices, strconv.Itoa(i))
+        slot := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, indices)
+        emitStore(cg, "i8*", partReg, "i8*", slot)
+        if releasePart {
+            releaseParts = append(releaseParts, partReg)
+        }
+        i = i + 1
+    }
+
+    firstIndices := []string{}
+    firstIndices = append(firstIndices, "0")
+    firstIndices = append(firstIndices, "0")
+    firstPtr := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, firstIndices)
+    result := nextReg(cg)
+    emitfmt(cg, "  %s = call i8* @Skink_str_concat_many_lens(i64 %s, i8** %s, i64* %s)\n", []string{result, strconv.Itoa(n), firstPtr, lensPtr})
+
+    // Numeric/slice conversion strings exist only so their bytes can be
+    // copied into the result. They are not otherwise expression temporaries
+    // (the conversion happens outside the source expression), so release
+    // their creation references immediately after the synchronous copy.
+    i = 0
+    for i < len(releaseParts) {
+        emitRelease(cg, releaseParts[i], "i8*")
         i = i + 1
     }
     return result
 }
 
 // emitInterpPart converts a single interpolation part to a string (i8*).
+// The boolean result is true when conversion allocated a fresh temporary
+// that the caller may release after its bytes have been copied. String
+// values are returned as-is because either they are borrowed or the source
+// expression's normal owned-temporary tracking already balances them.
 // Part exprs carry fragment-relative positions, so their checker-recorded
 // type is looked up under the parent string's position + "#index" (the
 // same key checkInterpExpr records with).
-fn emitInterpPart(cg: *CodeGen, e: ast.Expr, idx: int) -> string {
+fn emitInterpPart(cg: *CodeGen, e: ast.Expr, idx: int) -> (string, bool) {
     part := e.interpParts[idx]
     if !part.isExpr {
-        return emitStringLiteral(cg, part.strVal)
+        return emitStringLiteral(cg, part.strVal), false
     }
     t := checker.exprTypeLookupAt(cg.checker, cg.currentFilePath, cg.exprCtx, e.line, e.col, idx)
-    return emitExprAsStringT(cg, part.expr[0], t)
+    expr := part.expr[0]
+    val := emitExpression(cg, expr)
+    llType := exprLLType(cg, expr)
+    // Narrow ints must be extended and stringified — passing the raw
+    // i8/i16 register onward treats it as an i8* and crashes codegen.
+    if str.Equal(llType, "i8") || str.Equal(llType, "i16") {
+        return emitIntToString(cg, extendNarrowInt(cg, val, llType, typeIsUnsignedInt(t))), true
+    }
+    // Byte slices share the i8* LLVM type with strings. Without the checker
+    // type check, emitValAsString returns the raw pointer and the caller
+    // strlen()s a non-NUL-terminated buffer — a heap over-read caught by
+    // ASAN (comp_error.md #103).
+    if str.Equal(llType, "i8*") && typeIsByteSlice(t) {
+        return emitArrayToString(cg, val, "i8*", "i8"), true
+    }
+    if str.Equal(llType, "i32") || str.Equal(llType, "i64") || str.Equal(llType, "double") {
+        return emitValAsString(cg, val, llType), true
+    }
+    if str.EndsWith(llType, "*") && !str.Equal(llType, "i8*") {
+        return emitArrayToString(cg, val, llType, str.Substr(llType, 0, str.Len(llType) - 1)), true
+    }
+    return emitValAsString(cg, val, llType), false
 }
 
 // typeIsUnsignedInt reports whether a checker type is an unsigned
@@ -8155,10 +8561,8 @@ fn emitArrayToString(cg: *CodeGen, arrVal: string, arrType: string, elemType: st
 
     // Element count via the runtime — reads the slice header's len.
     emitLabel(cg, lenLabel)
-    lenReg := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{lenReg, rawPtr})
-    arrData := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_slice_data(i8* %s)\n", []string{arrData, rawPtr})
+    lenReg := emitSliceLenReg(cg, rawPtr, "i8*")
+    arrData := emitSliceData(cg, rawPtr, "i8*")
     arrDataTyped := emitFromI8Ptr(cg, arrData, str.Concat(elemType, "*"))
 
     // Check if empty
@@ -8222,9 +8626,160 @@ fn emitArrayToString(cg: *CodeGen, arrVal: string, arrType: string, elemType: st
     return emitStringConcat(cg, finalResult, closeBracket)
 }
 
+// reflectFastKind identifies HashOf/EqualsOf calls whose concrete generic
+// argument is known after monomorphization. It returns 1 for HashOf, 2 for
+// EqualsOf, and 0 for anything else.
+fn reflectFastKind(cg: *CodeGen, fnExpr: ast.Expr) -> int {
+    if fnExpr.kind == ast.EX_IDENT && str.Equal(cg.currentModule, "reflect") {
+        if str.Equal(fnExpr.ident, "HashOf") {
+            return 1
+        }
+        if str.Equal(fnExpr.ident, "EqualsOf") {
+            return 2
+        }
+        return 0
+    }
+    if fnExpr.kind == ast.EX_FIELD && len(fnExpr.fieldTarget) > 0 &&
+       fnExpr.fieldTarget[0].kind == ast.EX_IDENT &&
+       str.Equal(fnExpr.fieldTarget[0].ident, "reflect") {
+        if str.Equal(fnExpr.fieldName, "HashOf") {
+            return 1
+        }
+        if str.Equal(fnExpr.fieldName, "EqualsOf") {
+            return 2
+        }
+    }
+    return 0
+}
+
+// emitReflectBits64 normalizes a scalar or pointer value to the raw i64
+// word used by reflect_hash. Floating-point values use their bit pattern,
+// matching the erased-word representation rather than numeric equality.
+fn emitReflectBits64(cg: *CodeGen, reg: string, llType: string) -> string {
+    if str.Equal(llType, "double") {
+        r := nextReg(cg)
+        emitfmt(cg, "  %s = bitcast double %s to i64\n", []string{r, reg})
+        return r
+    }
+    if str.EndsWith(llType, "*") {
+        r := nextReg(cg)
+        emitfmt(cg, "  %s = ptrtoint %s %s to i64\n", []string{r, llType, reg})
+        return r
+    }
+    if str.Equal(llType, "i64") {
+        return reg
+    }
+    if str.Equal(llType, "i1") || str.Equal(llType, "i8") ||
+       str.Equal(llType, "i16") || str.Equal(llType, "i32") {
+        r := nextReg(cg)
+        emitfmt(cg, "  %s = zext %s %s to i64\n", []string{r, llType, reg})
+        return r
+    }
+    return ""
+}
+
+// emitReflectFastCall lowers reflect.HashOf/EqualsOf for a concrete
+// monomorphized key type without constructing and destroying a reflect.Type
+// object on every probe. The operations exactly mirror reflect_rt.c: strings
+// use content hash/equality; all other scalar or pointer-like values use
+// their raw erased word. Returns "" when the call is not a supported fast
+// case, letting the normal conservative call emission handle it.
+fn emitReflectFastCall(cg: *CodeGen, e: ast.Expr, fnExpr: ast.Expr) -> string {
+    kind := reflectFastKind(cg, fnExpr)
+    if kind == 0 || len(e.genericArgs) == 0 {
+        return ""
+    }
+    typeName := e.genericArgs[0].name
+    // If substitution did not reach a concrete type (for example while
+    // compiling the generic reflect module itself), keep the fully general
+    // runtime path.
+    if str.Len(typeName) == 0 || str.Equal(typeName, "T") ||
+       str.Equal(typeName, "K") || str.Equal(typeName, "V") {
+        return ""
+    }
+    if kind == 1 {
+        if len(e.callArgs) != 1 {
+            return ""
+        }
+        argType := exprLLType(cg, e.callArgs[0])
+        scalarFast := str.Equal(argType, "double") || str.Equal(argType, "i1") ||
+            str.Equal(argType, "i8") || str.Equal(argType, "i16") ||
+            str.Equal(argType, "i32") || str.Equal(argType, "i64") ||
+            str.EndsWith(argType, "*")
+        if !scalarFast {
+            return ""
+        }
+        argReg := emitExpression(cg, e.callArgs[0])
+        if str.Equal(typeName, "string") && str.Equal(argType, "i8*") {
+            r := nextReg(cg)
+            emitfmt(cg, "  %s = call i32 @Skink_str_hash(i8* %s)\n", []string{r, argReg})
+            return r
+        }
+        bits := emitReflectBits64(cg, argReg, argType)
+        if str.Len(bits) == 0 {
+            return ""
+        }
+        shifted := nextReg(cg)
+        emitfmt(cg, "  %s = lshr i64 %s, 32\n", []string{shifted, bits})
+        xored := nextReg(cg)
+        emitfmt(cg, "  %s = xor i64 %s, %s\n", []string{xored, bits, shifted})
+        masked := nextReg(cg)
+        emitfmt(cg, "  %s = and i64 %s, 2147483647\n", []string{masked, xored})
+        out := nextReg(cg)
+        emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{out, masked})
+        return out
+    }
+    if len(e.callArgs) != 2 {
+        return ""
+    }
+    aType := exprLLType(cg, e.callArgs[0])
+    bType := exprLLType(cg, e.callArgs[1])
+    eqFast := str.Equal(aType, bType) &&
+        (str.Equal(aType, "double") || str.Equal(aType, "i1") ||
+         str.Equal(aType, "i8") || str.Equal(aType, "i16") ||
+         str.Equal(aType, "i32") || str.Equal(aType, "i64") ||
+         str.EndsWith(aType, "*"))
+    if !eqFast {
+        return ""
+    }
+    aReg := emitExpression(cg, e.callArgs[0])
+    bReg := emitExpression(cg, e.callArgs[1])
+    if str.Equal(typeName, "string") && str.Equal(aType, "i8*") && str.Equal(bType, "i8*") {
+        cmp := nextReg(cg)
+        emitfmt(cg, "  %s = call i32 @strcmp(i8* %s, i8* %s)\n", []string{cmp, aReg, bReg})
+        out := nextReg(cg)
+        emitfmt(cg, "  %s = icmp eq i32 %s, 0\n", []string{out, cmp})
+        return out
+    }
+    if !str.Equal(aType, bType) {
+        return ""
+    }
+    if str.Equal(aType, "double") {
+        abits := nextReg(cg)
+        emitfmt(cg, "  %s = bitcast double %s to i64\n", []string{abits, aReg})
+        bbits := nextReg(cg)
+        emitfmt(cg, "  %s = bitcast double %s to i64\n", []string{bbits, bReg})
+        out := nextReg(cg)
+        emitfmt(cg, "  %s = icmp eq i64 %s, %s\n", []string{out, abits, bbits})
+        return out
+    }
+    if str.Equal(aType, "i1") || str.Equal(aType, "i8") ||
+       str.Equal(aType, "i16") || str.Equal(aType, "i32") ||
+       str.Equal(aType, "i64") || str.EndsWith(aType, "*") {
+        out := nextReg(cg)
+        emitfmt(cg, "  %s = icmp eq %s %s, %s\n", []string{out, aType, aReg, bReg})
+        return out
+    }
+    return ""
+}
+
 // emitCallExpr handles function calls.
 fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
     fnExpr := e.callFunc[0]
+    fastReflect := emitReflectFastCall(cg, e, fnExpr)
+    if str.Len(fastReflect) > 0 {
+        return fastReflect
+    }
 
     // Handle direct function name calls
     if fnExpr.kind == ast.EX_IDENT {
@@ -9927,28 +10482,70 @@ fn emitFromI8Ptr(cg: *CodeGen, reg: string, targetLL: string) -> string {
     return r
 }
 
-// emitSliceData unwraps a slice header to its element base pointer (i8*).
-// Nil-safe: Skink_slice_data returns null for a nil slice value.
-fn emitSliceData(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
+// emitSliceRawI8 bitcasts a slice-header value to i8* when its fictional
+// element-pointer LLVM type is not already i8*.
+fn emitSliceRawI8(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
     raw := sliceReg
     if !str.Equal(sliceLL, "i8*") {
         raw = nextReg(cg)
         emitfmt(cg, "  %s = bitcast %s %s to i8*\n", []string{raw, sliceLL, sliceReg})
     }
+    return raw
+}
+
+// emitSliceHeaderPtr returns a typed pointer to a slice header. Nil slice
+// values select a zero-initialized immutable header, so field loads are
+// branch-free and nil-safe: len/cap read as zero and data/base read null.
+// This deliberately avoids the runtime registry lock in Skink_slice_*;
+// the header layout is part of the compiler/runtime ABI.
+fn emitSliceHeaderPtr(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
+    raw := emitSliceRawI8(cg, sliceReg, sliceLL)
+    hdr := nextReg(cg)
+    emitfmt(cg, "  %s = bitcast i8* %s to %hdr.slice*\n", []string{hdr, raw})
+    isNil := nextReg(cg)
+    emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{isNil, raw})
+    safe := nextReg(cg)
+    emitfmt(cg, "  %s = select i1 %s, %hdr.slice* @__skink_zero_slice_hdr, %hdr.slice* %s\n", []string{safe, isNil, hdr})
+    return safe
+}
+
+// emitSliceData unwraps a slice header to its element base pointer (i8*).
+fn emitSliceData(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
+    hdr := emitSliceHeaderPtr(cg, sliceReg, sliceLL)
+    field := nextReg(cg)
+    emitfmt(cg, "  %s = getelementptr inbounds %hdr.slice, %hdr.slice* %s, i32 0, i32 0\n", []string{field, hdr})
     res := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_slice_data(i8* %s)\n", []string{res, raw})
+    emitfmt(cg, "  %s = load i8*, i8** %s\n", []string{res, field})
     return res
 }
 
 // emitSliceLenReg unwraps a slice header's element length (i64). Nil-safe.
 fn emitSliceLenReg(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
-    raw := sliceReg
-    if !str.Equal(sliceLL, "i8*") {
-        raw = nextReg(cg)
-        emitfmt(cg, "  %s = bitcast %s %s to i8*\n", []string{raw, sliceLL, sliceReg})
-    }
+    hdr := emitSliceHeaderPtr(cg, sliceReg, sliceLL)
+    field := nextReg(cg)
+    emitfmt(cg, "  %s = getelementptr inbounds %hdr.slice, %hdr.slice* %s, i32 0, i32 1\n", []string{field, hdr})
     res := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{res, raw})
+    emitfmt(cg, "  %s = load i64, i64* %s\n", []string{res, field})
+    return res
+}
+
+// emitSliceCapReg unwraps a slice header's element capacity (i64). Nil-safe.
+fn emitSliceCapReg(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
+    hdr := emitSliceHeaderPtr(cg, sliceReg, sliceLL)
+    field := nextReg(cg)
+    emitfmt(cg, "  %s = getelementptr inbounds %hdr.slice, %hdr.slice* %s, i32 0, i32 2\n", []string{field, hdr})
+    res := nextReg(cg)
+    emitfmt(cg, "  %s = load i64, i64* %s\n", []string{res, field})
+    return res
+}
+
+// emitSliceBaseReg unwraps a slice header's backing-base pointer (i8*). Nil-safe.
+fn emitSliceBaseReg(cg: *CodeGen, sliceReg: string, sliceLL: string) -> string {
+    hdr := emitSliceHeaderPtr(cg, sliceReg, sliceLL)
+    field := nextReg(cg)
+    emitfmt(cg, "  %s = getelementptr inbounds %hdr.slice, %hdr.slice* %s, i32 0, i32 3\n", []string{field, hdr})
+    res := nextReg(cg)
+    emitfmt(cg, "  %s = load i8*, i8** %s\n", []string{res, field})
     return res
 }
 
@@ -9962,10 +10559,8 @@ fn emitSliceCopyValue(cg: *CodeGen, srcVal: string, srcType: string, elemLL: str
         rawHdr = nextReg(cg)
         emitfmt(cg, "  %s = bitcast %s %s to i8*\n", []string{rawHdr, srcType, srcVal})
     }
-    srcData := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_slice_data(i8* %s)\n", []string{srcData, rawHdr})
-    srcLen := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{srcLen, rawHdr})
+    srcData := emitSliceData(cg, rawHdr, "i8*")
+    srcLen := emitSliceLenReg(cg, rawHdr, "i8*")
     resultAlloca := nextReg(cg)
     emitfmt(cg, "  %s = alloca i8*\n", []string{resultAlloca})
     isNull := nextReg(cg)
@@ -10286,14 +10881,7 @@ fn emitDeleteCall(cg: *CodeGen, e: ast.Expr) -> string {
     emitfmt(cg, "  %s = icmp eq i32 %s, 0\n", []string{capZeroCheck, capReg})
     safeCap := nextReg(cg)
     emitfmt(cg, "  %s = select i1 %s, i32 1, i32 %s\n", []string{safeCap, capZeroCheck, capReg})
-    idxReg := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{idxReg, hashReg, safeCap})
-    negCheck := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{negCheck, idxReg})
-    negIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{negIdx, idxReg})
-    startIdx := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{startIdx, negCheck, negIdx, idxReg})
+    startIdx := emitMapSlotIndex(cg, hashReg, safeCap)
 
     // If capacity is 0 (empty map), nothing to delete — skip to end.
     endLabel := nextLabel(cg)
@@ -10334,8 +10922,7 @@ fn emitDeleteCall(cg: *CodeGen, e: ast.Expr) -> string {
 
     emitLabel(cg, probeLabel)
     nextI := emitBinaryOp(cg, "add", "i32", iVal, "1")
-    wrapI := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{wrapI, nextI, capReg})
+    wrapI := emitMapNextSlot(cg, nextI, capReg)
     emitStore(cg, "i32", wrapI, "i32", idxAlloca)
     emitBranch(cg, condLabel)
 
@@ -10444,14 +11031,7 @@ fn emitDeleteCall(cg: *CodeGen, e: ast.Expr) -> string {
     oldValVal := nextReg(cg)
     emitfmt(cg, "  %s = load %s, %s* %s\n", []string{oldValVal, valLL, valLL, oldValGep})
     rehashHash := emitMapKeyHash(cg, oldKeyVal, keyLL, keyTypeName)
-    rehashIdx := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{rehashIdx, rehashHash, capReg})
-    rehashNeg := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{rehashNeg, rehashIdx})
-    rehashNegIdx := nextReg(cg)
-    emitfmt(cg, "  %s = sub i32 0, %s\n", []string{rehashNegIdx, rehashIdx})
-    rehashStart := nextReg(cg)
-    emitfmt(cg, "  %s = select i1 %s, i32 %s, i32 %s\n", []string{rehashStart, rehashNeg, rehashNegIdx, rehashIdx})
+    rehashStart := emitMapSlotIndex(cg, rehashHash, capReg)
     rehashProbeAlloca := emitAlloca(cg, "i32")
     emitStore(cg, "i32", rehashStart, "i32", rehashProbeAlloca)
     rehashPCond := nextLabel(cg)
@@ -10471,8 +11051,7 @@ fn emitDeleteCall(cg: *CodeGen, e: ast.Expr) -> string {
 
     emitLabel(cg, rehashPBody)
     rpNext := emitBinaryOp(cg, "add", "i32", rpVal, "1")
-    rpWrap := nextReg(cg)
-    emitfmt(cg, "  %s = srem i32 %s, %s\n", []string{rpWrap, rpNext, capReg})
+    rpWrap := emitMapNextSlot(cg, rpNext, capReg)
     emitStore(cg, "i32", rpWrap, "i32", rehashProbeAlloca)
     emitBranch(cg, rehashPCond)
 
@@ -10609,13 +11188,15 @@ fn emitAppendCall(cg: *CodeGen, e: ast.Expr) -> string {
     // grown out from under it without the ownership compensation done below.
     growVar := cg.appendSelfVar
     cg.appendSelfVar = ""
+    moveSelf := cg.appendMoveSelf
+    cg.appendMoveSelf = false
 
     arrExpr := e.callArgs[0]
     valExpr := e.callArgs[1]
 
     // Handle spread append: append(slice, anotherSlice...)
     if valExpr.kind == ast.EX_SPREAD {
-        return emitSpreadAppend(cg, e, growVar)
+        return emitSpreadAppend(cg, e, growVar, moveSelf)
     }
 
     // mayGrow is only true for the self-assign idiom `x = append(x, ...)`:
@@ -10655,7 +11236,7 @@ fn emitAppendCall(cg: *CodeGen, e: ast.Expr) -> string {
     // When the block moved or a fresh copy was made, no compensation is
     // needed (the old pointer is either gone from the RC table or a still-
     // owned distinct block).
-    if mayGrow {
+    if mayGrow && !moveSelf {
         emitRetainIfAliased(cg, reg, arrType, oldArr, arrType)
     }
     return reg
@@ -10816,14 +11397,10 @@ fn emitAppendCore(cg: *CodeGen, oldArr: string, arrType: string, valType: string
 
     // NOT NULL: unwrap the header fields.
     emitLabel(cg, notNullLabel)
-    oldLenReg := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{oldLenReg, oldHdrRaw})
-    oldCapReg := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_cap(i8* %s)\n", []string{oldCapReg, oldHdrRaw})
-    oldDataReg := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_slice_data(i8* %s)\n", []string{oldDataReg, oldHdrRaw})
-    oldBaseReg := nextReg(cg)
-    emitfmt(cg, "  %s = call i8* @Skink_slice_base(i8* %s)\n", []string{oldBaseReg, oldHdrRaw})
+    oldLenReg := emitSliceLenReg(cg, oldHdrRaw, "i8*")
+    oldCapReg := emitSliceCapReg(cg, oldHdrRaw, "i8*")
+    oldDataReg := emitSliceData(cg, oldHdrRaw, "i8*")
+    oldBaseReg := emitSliceBaseReg(cg, oldHdrRaw, "i8*")
     newLenReg := nextReg(cg)
     emitfmt(cg, "  %s = add i64 %s, 1\n", []string{newLenReg, oldLenReg})
     bytesNeeded := nextReg(cg)
@@ -10837,7 +11414,7 @@ fn emitAppendCore(cg: *CodeGen, oldArr: string, arrType: string, valType: string
     emitLabel(cg, growGateLabel)
     if mayGrow {
         hdrRc := nextReg(cg)
-        emitfmt(cg, "  %s = call i64 @Skink_rc_count(i8* %s)\n", []string{hdrRc, oldHdrRaw})
+        emitfmt(cg, "  %s = call i64 @Skink_rc_count_known(i8* %s)\n", []string{hdrRc, oldHdrRaw})
         hdrUnique := nextReg(cg)
         emitfmt(cg, "  %s = icmp eq i64 %s, 1\n", []string{hdrUnique, hdrRc})
         notView := nextReg(cg)
@@ -10852,7 +11429,7 @@ fn emitAppendCore(cg: *CodeGen, oldArr: string, arrType: string, valType: string
 
         emitLabel(cg, tryEnsureLabel)
         baseRc := nextReg(cg)
-        emitfmt(cg, "  %s = call i64 @Skink_rc_count(i8* %s)\n", []string{baseRc, oldBaseReg})
+        emitfmt(cg, "  %s = call i64 @Skink_rc_count_known(i8* %s)\n", []string{baseRc, oldBaseReg})
         baseUnique := nextReg(cg)
         emitfmt(cg, "  %s = icmp eq i64 %s, 1\n", []string{baseUnique, baseRc})
         fitsCap := nextReg(cg)
@@ -11005,7 +11582,7 @@ fn emitAppendCore(cg: *CodeGen, oldArr: string, arrType: string, valType: string
 // growVar is the self-assign variable name consumed by emitAppendCall (or
 // "" — see CodeGen.appendSelfVar): in-place growth is only allowed when the
 // destination is that exact variable and the source is not the same slice.
-fn emitSpreadAppend(cg: *CodeGen, e: ast.Expr, growVar: string) -> string {
+fn emitSpreadAppend(cg: *CodeGen, e: ast.Expr, growVar: string, moveSelf: bool) -> string {
     arrExpr := e.callArgs[0]
     spreadExpr := e.callArgs[1].spreadExpr[0]
 
@@ -11040,7 +11617,7 @@ fn emitSpreadAppend(cg: *CodeGen, e: ast.Expr, growVar: string) -> string {
         emitfmt(cg, "  %s = call i64 @strlen(i8* %s)\n", []string{srcLen, srcArr})
     } else {
         castReg := emitI8Ptr(cg, srcArr, srcType)
-        emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{srcLen, castReg})
+        srcLen = emitSliceLenReg(cg, castReg, "i8*")
     }
 
     // Loop: for i = 0; i < srcLen; i++ { dstArr = append(dstArr, srcArr[i]) }
@@ -11104,7 +11681,7 @@ fn emitSpreadAppend(cg: *CodeGen, e: ast.Expr, growVar: string) -> string {
     // If the destination was grown in place, result aliases the array the
     // source variable held — retain it so the caller's release-of-old plus
     // temp release don't free the live block (see emitRetainIfAliased).
-    if mayGrow {
+    if mayGrow && !moveSelf {
         dstType := exprLLType(cg, arrExpr)
         emitRetainIfAliased(cg, result, srcType, dstArr, dstType)
     }
@@ -11556,7 +12133,7 @@ fn emitMethodReceiver(cg: *CodeGen, receiverExpr: ast.Expr, fnName: string) -> (
     } else if needsPointerReceiver && receiverExpr.kind == ast.EX_FIELD {
         // For struct fields (e.g., cg.moduleHeader.Write(s)), get the
         // address of the field directly so mutations persist.
-        receiverReg = emitAddressOf(cg, receiverExpr)
+        receiverReg = emitInternalAddressOf(cg, receiverExpr)
         receiverLLType = str.Concat(exprLLType(cg, receiverExpr), "*")
     } else if needsPointerReceiver {
         // Non-identifier receiver: create temp copy and pass pointer
@@ -11692,11 +12269,11 @@ fn emitLenCallRaw(cg: *CodeGen, target: string, leftType: string, expr: ast.Expr
         emitfmt(cg, "  %s = load i32, i32* %s\n", []string{lenReg, lenField})
         return lenReg
     }
-    // Array: element count via the runtime — Skink_slice_len handles nil
-    // (0) and slice views, whose length is not stored at payload-8.
+    // Array: read the fat-slice header directly. This is the hot canonical
+    // loop bound (`for i < len(a)`); keeping it as a locked runtime helper
+    // prevents LICM and costs a registry lookup on every iteration.
     rawPtr := emitI8Ptr(cg, target, leftType)
-    lenReg64 := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{lenReg64, rawPtr})
+    lenReg64 := emitSliceLenReg(cg, rawPtr, "i8*")
     truncReg := nextReg(cg)
     emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{truncReg, lenReg64})
     return truncReg
@@ -11778,7 +12355,7 @@ fn emitIndexBoundsCheck(cg: *CodeGen, targetExpr: ast.Expr, target: string, left
     rawPtr := emitI8Ptr(cg, target, leftType)
     lenReg := nextReg(cg)
     if isSlice {
-        emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{lenReg, rawPtr})
+        lenReg = emitSliceLenReg(cg, rawPtr, "i8*")
     } else {
         emitfmt(cg, "  %s = call i64 @Skink_str_len(i8* %s)\n", []string{lenReg, rawPtr})
         if !isWrite {
@@ -11791,28 +12368,19 @@ fn emitIndexBoundsCheck(cg: *CodeGen, targetExpr: ast.Expr, target: string, left
     }
     // Coerce the index and length to the i32 domain used by the check.
     lo := emitIndexAsI32(cg, idxReg, idxExpr)
-    hi := nextReg(cg)
-    emitfmt(cg, "  %s = add i32 %s, 1\n", []string{hi, lo})
     len32 := nextReg(cg)
     emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{len32, lenReg})
 
-    // Inline the success-path comparisons and keep only the panic in a cold
-    // block. An opaque Skink_bounds_check call costs roughly 20 ns per
-    // element even when LLVM has optimized everything around it, and its
-    // unknown memory effects prevent len/data from being loop-invariant in
-    // read-only scans (comp_error.md #188). Exposing the comparisons lets
-    // LLVM prove the canonical `for i < len(a) { a[i] }` check redundant;
-    // invalid indexes still take exactly the same runtime panic path.
-    badLo := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{badLo, lo})
-    badOrder := nextReg(cg)
-    emitfmt(cg, "  %s = icmp slt i32 %s, %s\n", []string{badOrder, hi, lo})
-    badHi := nextReg(cg)
-    emitfmt(cg, "  %s = icmp sgt i32 %s, %s\n", []string{badHi, hi, len32})
-    badLoOrder := nextReg(cg)
-    emitfmt(cg, "  %s = or i1 %s, %s\n", []string{badLoOrder, badLo, badOrder})
+    // One unsigned comparison implements the complete index check in the
+    // i32 domain: negative indexes become very large unsigned values, and
+    // legacy overflow/order cases are unreachable as success values. lenReg
+    // already includes the read-path terminator allowance, so valid indexes
+    // are exactly unsigned lo < len32. Keeping
+    // this as a single exposed compare preserves the cold panic path while
+    // giving LLVM a much cheaper loop-invariant shape than the former
+    // signed/overflow comparison tree (comp_error.md #188).
     bad := nextReg(cg)
-    emitfmt(cg, "  %s = or i1 %s, %s\n", []string{bad, badLoOrder, badHi})
+    emitfmt(cg, "  %s = icmp uge i32 %s, %s\n", []string{bad, lo, len32})
     failLabel := nextLabel(cg)
     okLabel := nextLabel(cg)
     emitCondBranch(cg, bad, failLabel, okLabel)
@@ -12340,8 +12908,7 @@ fn emitSliceExpr(cg: *CodeGen, e: ast.Expr) -> string {
     }
 
     rawPtr := emitI8Ptr(cg, target, targetType)
-    srcLen64 := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_len(i8* %s)\n", []string{srcLen64, rawPtr})
+    srcLen64 := emitSliceLenReg(cg, rawPtr, "i8*")
     srcLen32 := nextReg(cg)
     emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{srcLen32, srcLen64})
 
@@ -12368,8 +12935,7 @@ fn emitSliceExpr(cg: *CodeGen, e: ast.Expr) -> string {
     emitfmt(cg, "  %s = zext i32 %s to i64\n", []string{sliceLen64, sliceLen})
 
     // View capacity = source capacity - low (the writable tail from data).
-    srcCap64 := nextReg(cg)
-    emitfmt(cg, "  %s = call i64 @Skink_slice_cap(i8* %s)\n", []string{srcCap64, rawPtr})
+    srcCap64 := emitSliceCapReg(cg, rawPtr, "i8*")
     lowVal64 := nextReg(cg)
     emitfmt(cg, "  %s = sext i32 %s to i64\n", []string{lowVal64, lowVal})
     viewCap64 := nextReg(cg)
@@ -12429,8 +12995,7 @@ fn emitMakeExpr(cg: *CodeGen, e: ast.Expr) -> string {
         emitfmt(cg, "  %s = getelementptr %s, %s* null, i32 1\n", []string{sizeReg, mapType, mapType})
         sizeReg2 := nextReg(cg)
         emitfmt(cg, "  %s = ptrtoint %s* %s to i64\n", []string{sizeReg2, mapType, sizeReg})
-        rawReg := nextReg(cg)
-        emitfmt(cg, "  %s = call i8* @Skink_rc_alloc(i64 %s)\n", []string{rawReg, sizeReg2})
+        rawReg := emitMapStructAlloc(cg, sizeReg2)
         mapReg := nextReg(cg)
         emitfmt(cg, "  %s = bitcast i8* %s to %s*\n", []string{mapReg, rawReg, mapType})
 
@@ -13576,18 +14141,37 @@ fn emitVarStmt(cg: *CodeGen, stmt: ast.Stmt) {
     }
     allocaReg := emitAlloca(cg, llType)
     if len(stmt.varValue) > 0 {
-        valReg := emitExpression(cg, stmt.varValue[0])
+        valueLL := exprLLType(cg, stmt.varValue[0])
+        // Move initialization for a fresh owned heap value: when the RHS
+        // itself creates the only reference (concat, interpolation, call
+        // result, constructor), storing it directly into the new variable
+        // transfers that reference. Retaining it and scope-tracking the
+        // anonymous temporary would create a second reference only to
+        // release both references at the same scope boundary — pure ARC
+        // traffic with no lifetime difference. Nested owned operands are
+        // still emitted through emitExpression inside the raw RHS walker;
+        // only the top-level creation reference is moved. Require an exact
+        // LLVM type match so coercion cannot turn the value into a distinct
+        // representation whose ownership is unclear.
+        moveOwnedInit := isHeapLLType(llType) && str.Equal(valueLL, llType) &&
+            exprProducesOwned(cg, stmt.varValue[0])
+        valReg := ""
+        if moveOwnedInit {
+            valReg = emitExpressionRaw(cg, stmt.varValue[0])
+        } else {
+            valReg = emitExpression(cg, stmt.varValue[0])
+        }
         // Coerce the initializer to the declared type: integer width
         // narrowing/widening (e.g. `var a int16 = -5` where the unary
         // expr emits i32), struct pointer → by-value load, int → float.
-        valReg = coerceExprToParamType(cg, valReg, exprLLType(cg, stmt.varValue[0]), llType, stmt.varValue[0])
-        // Retain heap values when storing into local variables: the
-        // variable takes its own reference. Owned temporaries (call
-        // results, constructors) are also scope-tracked and released at
-        // scope exit, so retaining here keeps the refcount balanced —
-        // the variable holds +1 and the temporary's +1 is released.
+        valReg = coerceExprToParamType(cg, valReg, valueLL, llType, stmt.varValue[0])
+        // Retain borrowed heap values when storing into local variables:
+        // the variable takes its own reference. A moved owned initializer
+        // already supplies exactly that reference and must not be retained.
         if isHeapLLType(llType) {
-            valReg = emitRetain(cg, valReg, llType)
+            if !moveOwnedInit {
+                valReg = emitRetain(cg, valReg, llType)
+            }
         } else if str.StartsWith(llType, "%struct.") && !str.EndsWith(llType, "*") {
             valReg = emitRetainStructHeapFields(cg, valReg, llType)
         }
@@ -13638,6 +14222,7 @@ fn emitAssignStmt(cg: *CodeGen, stmt: ast.Stmt) {
     // appended-from slice's backing-array reference provably dead (the
     // assign releases it below), which is what makes geometric in-place
     // growth safe. emitAppendCall consumes and clears the flag.
+    selfAppendKey := ""
     if str.Equal(stmt.assignOp, "=") && stmt.assignValue[0].kind == ast.EX_CALL {
         callExpr := stmt.assignValue[0]
         if len(callExpr.callFunc) > 0 && callExpr.callFunc[0].kind == ast.EX_IDENT &&
@@ -13645,9 +14230,51 @@ fn emitAssignStmt(cg: *CodeGen, stmt: ast.Stmt) {
             len(callExpr.callArgs) > 0 {
             targetKey := lValueKey(target)
             if str.Len(targetKey) > 0 && str.Equal(lValueKey(callExpr.callArgs[0]), targetKey) {
-                cg.appendSelfVar = targetKey
+                selfAppendKey = targetKey
             }
         }
+    }
+
+    // Specialized move assignment for `x = append(x, ...)`. The generic
+    // path treats the append result as an owned temporary, retains it into
+    // x, releases x's old reference, and later releases the temporary. When
+    // append grows in place those four operations all cancel. Instead emit
+    // the outermost append without temporary ownership and branch on whether
+    // the result is bitwise the same header: alias means ownership simply
+    // stayed with x and no ARC traffic is needed; a distinct result is an
+    // owned replacement, so release only the old reference before storing.
+    // This is the canonical slice-growth loop and is worth the extra CFG.
+    if str.Len(selfAppendKey) > 0 && target.kind == ast.EX_IDENT {
+        svMove, moveOk := lookupVar(cg, target.ident)
+        moveType := exprLLType(cg, stmt.assignValue[0])
+        if moveOk && str.Equal(moveType, svMove.llType) && isHeapLLType(svMove.llType) {
+            cg.appendSelfVar = selfAppendKey
+            cg.appendMoveSelf = true
+            movedReg := emitExpressionRaw(cg, stmt.assignValue[0])
+            cg.appendSelfVar = ""
+            cg.appendMoveSelf = false
+            oldMoveReg := emitLoad(cg, svMove.llType, svMove.llType, varValuePtr(cg, svMove))
+            newMoveRaw := emitI8Ptr(cg, movedReg, svMove.llType)
+            oldMoveRaw := emitI8Ptr(cg, oldMoveReg, svMove.llType)
+            sameMove := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8* %s, %s\n", []string{sameMove, newMoveRaw, oldMoveRaw})
+            sameMoveLabel := nextLabel(cg)
+            distinctMoveLabel := nextLabel(cg)
+            mergeMoveLabel := nextLabel(cg)
+            emitCondBranch(cg, sameMove, sameMoveLabel, distinctMoveLabel)
+            emitLabel(cg, distinctMoveLabel)
+            emitRelease(cg, oldMoveReg, svMove.llType)
+            emitBranch(cg, mergeMoveLabel)
+            emitLabel(cg, sameMoveLabel)
+            emitBranch(cg, mergeMoveLabel)
+            emitLabel(cg, mergeMoveLabel)
+            emitStore(cg, svMove.llType, movedReg, svMove.llType, varValuePtr(cg, svMove))
+            return
+        }
+    }
+
+    if str.Len(selfAppendKey) > 0 {
+        cg.appendSelfVar = selfAppendKey
     }
     valReg := emitExpression(cg, stmt.assignValue[0])
     cg.appendSelfVar = ""
@@ -13903,7 +14530,7 @@ fn emitFieldAssignment(cg: *CodeGen, target: ast.Expr, valReg: string, valType: 
     // we need its address (not the loaded value) to mutate it in place.
     var receiverReg string
     if str.StartsWith(leftType, "%struct.") && !str.EndsWith(leftType, "*") {
-        receiverReg = emitAddressOf(cg, receiverExpr)
+        receiverReg = emitInternalAddressOf(cg, receiverExpr)
     } else {
         receiverReg = emitExpression(cg, receiverExpr)
     }
@@ -14257,9 +14884,23 @@ fn emitReturnStmt(cg: *CodeGen, stmt: ast.Stmt) {
         }
     }
     if len(cg.currentFnRetTypes) > 0 && len(stmt.returnValues) > 0 {
-        valReg := emitExpression(cg, stmt.returnValues[0])
         retType := cg.currentFnRetTypes[0]
         valType := exprLLType(cg, stmt.returnValues[0])
+        // Move a fresh owned heap result directly to the caller. The normal
+        // path scope-tracks the temporary, retains it for the return, then
+        // releases the temporary during scope teardown — a balanced pair
+        // that cannot change the object's lifetime. When the expression
+        // itself produces the caller-owned +1 and no representation coercion
+        // is needed, that reference can simply become the return reference.
+        moveOwnedReturn := isHeapLLType(retType) && str.Equal(valType, retType) &&
+            exprProducesOwned(cg, stmt.returnValues[0])
+        valReg := ""
+        if moveOwnedReturn {
+            valReg = emitExpressionRaw(cg, stmt.returnValues[0])
+        } else {
+            valReg = emitExpression(cg, stmt.returnValues[0])
+        }
+        structReturnOwned := false
         if str.StartsWith(retType, "%struct.") && !str.EndsWith(retType, "*") &&
             str.EndsWith(valType, "*") &&
             stmt.returnValues[0].kind != ast.EX_NIL {
@@ -14268,20 +14909,24 @@ fn emitReturnStmt(cg: *CodeGen, stmt: ast.Stmt) {
             emitRelease(cg, valReg, valType)
             valReg = loaded
             valType = retType
+            // The retain above makes the dereferenced value itself the
+            // owned return copy. Retaining it again below would create an
+            // extra field reference that no scope ever releases.
+            structReturnOwned = true
         }
         // Coerce the value to the declared return type — e.g. a unary
         // `-7` emits i32 but an `int16` return needs i16.
         valReg = coerceExprToParamType(cg, valReg, valType, retType, stmt.returnValues[0])
-        // Retain heap return values so the caller receives +1. Owned
-        // temporaries are scope-tracked, so emitAllDeallocations below
-        // releases the temporary's own reference and the retain keeps the
-        // returned reference alive.
+        // Retain borrowed heap return values so the caller receives +1. A
+        // moved owned expression already carries exactly that reference.
         if isHeapLLType(retType) {
-            valReg = emitRetain(cg, valReg, retType)
+            if !moveOwnedReturn {
+                valReg = emitRetain(cg, valReg, retType)
+            }
         }
         // Retain heap-allocated fields of struct-by-value returns
         // to prevent use-after-free when local variables are deallocated.
-        if str.StartsWith(retType, "%struct.") && !str.EndsWith(retType, "*") {
+        if str.StartsWith(retType, "%struct.") && !str.EndsWith(retType, "*") && !structReturnOwned {
             valReg = emitRetainStructHeapFields(cg, valReg, retType)
         }
         emitAllDeallocations(cg)
@@ -15215,13 +15860,7 @@ fn emitForInStmt(cg: *CodeGen, stmt: ast.Stmt) {
         // iterates zero times, comp_error.md #69) and view-aware, since a
         // view's length is not stored at payload-8.
         castReg := emitI8Ptr(cg, iterable, iterType)
-        parts2 := []string{}
-        parts2 = append(parts2, "  ")
-        parts2 = append(parts2, lenReg)
-        parts2 = append(parts2, " = call i64 @Skink_slice_len(i8* ")
-        parts2 = append(parts2, castReg)
-        parts2 = append(parts2, ")")
-        emitln(cg, concatMany(parts2))
+        lenReg = emitSliceLenReg(cg, castReg, "i8*")
     }
 
     // Allocate loop counter and iter variable
@@ -15933,6 +16572,29 @@ fn emitFnDecl(cg: *CodeGen, d: ast.Decl) {
     cg.escapedVars = escapeScan.escaped
     cg.capturedVars = escapeScan.captured
 
+    // Borrowed-parameter eligibility. A heap parameter that is never
+    // rebound, escaped, or captured can use the caller's reference for the
+    // duration of the call. Composite by-value parameters use the stricter
+    // root-assignment scan: replacing a field of the local copy would
+    // release a field reference the callee does not own. These rules remove
+    // the dominant atomic-registry retain/release pairs from ordinary scan,
+    // tensor, and helper calls while preserving the existing owned protocol
+    // wherever rebinding, mutation, or capture requires independence.
+    paramBorrowable := []bool{}
+    bi := 0
+    for bi < len(d.fnParams) {
+        pn := d.fnParams[bi].name
+        pt := "i32"
+        if len(d.fnParams[bi].typ) > 0 {
+            pt = llvmType(cg, checker.astTypeToType(cg.checker, d.fnParams[bi].typ[0]))
+        }
+        compositeParam := isCompositeType(pt) && !str.EndsWith(pt, "*")
+        mutated := stmtListAssignsName(d.fnBody, pn, compositeParam)
+        eligible := !cg.escapedVars[pn] && !cg.capturedVars[pn] && !mutated
+        paramBorrowable = append(paramBorrowable, eligible)
+        bi = bi + 1
+    }
+
     // Determine return type and individual return types for multi-return
     retType := "void"
     allRetTypes := []string{}
@@ -16109,7 +16771,8 @@ fn emitFnDecl(cg: *CodeGen, d: ast.Decl) {
         } else {
             sv.synType = checker.unknownType()
         }
-        sv.borrowed = false
+        compositeBorrowable := isCompositeType(paramType) && !str.EndsWith(paramType, "*")
+        sv.borrowed = (isHeapLLType(paramType) || compositeBorrowable) && paramBorrowable[i]
         scopeVSet(&cg.scopeVars[cg.scopeDepth], param.name, sv)
         i = i + 1
     }
@@ -16125,15 +16788,25 @@ fn emitFnDecl(cg: *CodeGen, d: ast.Decl) {
         argName := str.Concat("%arg", strconv.Itoa(i))
         if isCompositeType(paramType) && !str.EndsWith(paramType, "*") {
             // Composite by-value: parameter is a pointer, load the struct
-            // from it and store into the local alloca. The callee owns
-            // this copy: retain its heap fields.
+            // from it and store into the local alloca. Borrow-eligible
+            // composites share the caller's field ownership for the duration
+            // of the call; otherwise retain heap fields so the callee owns
+            // its copy. The lexical pre-scan excludes reassignment and field
+            // replacement, so skipping the retain cannot detach ownership.
             copyReg := nextReg(cg)
             emitln(cg, str.Concat(str.Concat(str.Concat(str.Concat(str.Concat("  ", copyReg), " = load "), paramType), ", "), str.Concat(str.Concat(str.Concat(paramType, "* "), argName), "")))
-            copyReg = emitRetainStructHeapFields(cg, copyReg, paramType)
+            psvComposite, psvCompositeOk := lookupVar(cg, d.fnParams[i].name)
+            if !psvCompositeOk || !psvComposite.borrowed {
+                copyReg = emitRetainStructHeapFields(cg, copyReg, paramType)
+            }
             emitStore(cg, paramType, copyReg, paramType, paramAllocaRegs[i])
         } else {
-            // Owned reference: retain heap parameters on entry.
-            if isHeapLLType(paramType) {
+            // Owned-reference parameters retain on entry. Borrow-eligible
+            // parameters rely on the caller's reference for the duration
+            // of the call; because rebinding was excluded by the pre-scan,
+            // the slot cannot outlive or detach from that reference.
+            psv, psvOk := lookupVar(cg, d.fnParams[i].name)
+            if isHeapLLType(paramType) && (!psvOk || !psv.borrowed) {
                 emitRetain(cg, argName, paramType)
             }
             emitStore(cg, paramType, argName, paramType, paramAllocaRegs[i])
@@ -17893,8 +18566,11 @@ fn emitRuntimeDecls(cg: *CodeGen) {
     emitHeader(cg, "declare void @Skink_rc_release(i8*)\n")
     emitHeader(cg, "declare void @Skink_rc_release_ptr(i8*)\n")
     emitHeader(cg, "declare void @Skink_template_box_dtor(i8*)\n")
+    emitHeader(cg, "declare void @Skink_set_dtor(i8*)\n")
+    emitHeader(cg, "declare void @Skink_map_dtor(i8*)\n")
     emitHeader(cg, "declare void @Skink_array_dtor_sized(i8*, i64, i8*)\n")
     emitHeader(cg, "declare i64 @Skink_rc_count(i8*)\n")
+    emitHeader(cg, "declare i64 @Skink_rc_count_known(i8*)\n")
     emitHeader(cg, "declare i8* @Skink_slice_ensure(i8*, i64)\n")
     // Slice headers are mutable through append, so these are readonly
     // rather than readnone: LLVM may hoist them only across code that cannot
@@ -17910,6 +18586,9 @@ fn emitRuntimeDecls(cg: *CodeGen) {
     // hoisting after the bounds check is exposed inline (comp_error.md #188).
     emitHeader(cg, "declare i64 @Skink_str_len(i8*) readonly nounwind willreturn\n")
     emitHeader(cg, "declare i64 @Skink_string_length(i8*) readonly nounwind willreturn\n")
+    emitHeader(cg, "declare i8* @Skink_str_concat2(i8*, i8*)\n")
+    emitHeader(cg, "declare i8* @Skink_str_concat_many(i64, i8**)\n")
+    emitHeader(cg, "declare i8* @Skink_str_concat_many_lens(i64, i8**, i64*)\n")
     emitHeader(cg, "declare void @Skink_strlit_register(i8*, i64)\n")
     emitHeader(cg, "declare i64 @Skink_slice_cap(i8*)\n")
     emitHeader(cg, "declare i8* @Skink_slice_data(i8*) readonly nounwind willreturn\n")
@@ -17923,6 +18602,7 @@ fn emitRuntimeDecls(cg: *CodeGen) {
     // { i8* data, i64 len, i64 cap, i8* base }. Slice VALUES are headers;
     // emitted code unwraps data/cap/base only at element-access sites.
     emitHeader(cg, "%hdr.slice = type { i8*, i64, i64, i8* }\n")
+    emitHeader(cg, "@__skink_zero_slice_hdr = internal constant %hdr.slice zeroinitializer\n")
     emitHeader(cg, "declare i32 @Skink_str_hash(i8*)\n")
     // reflect_equals/reflect_hash (reflect_rt.c) are emitted
     // unconditionally: emitSetElemCompare uses reflect_equals for i8* set
@@ -17968,10 +18648,12 @@ fn emitRuntimeDecls(cg: *CodeGen) {
         "Skink_vec_dot", "Skink_vec_norm", "Skink_chan_len",
         "Skink_rc_alloc", "Skink_rc_alloc_typed", "Skink_rc_retain",
         "Skink_rc_release", "Skink_rc_release_ptr", "Skink_array_dtor_sized",
-        "Skink_rc_count", "Skink_slice_ensure",
+        "Skink_template_box_dtor", "Skink_set_dtor",
+        "Skink_rc_count", "Skink_rc_count_known", "Skink_slice_ensure",
         "Skink_slice_len", "Skink_slice_cap", "Skink_slice_data",
         "Skink_slice_base", "Skink_slice_hdr", "Skink_slice_sub",
         "Skink_str_len", "Skink_string_length", "Skink_strlit_register",
+        "Skink_str_concat2", "Skink_str_concat_many", "Skink_str_concat_many_lens",
         "Skink_str_from_slice", "Skink_arr_count", "Skink_rc_capacity",
         "Skink_panic", "Skink_bounds_check", "Skink_bounds_fail", "setjmp",
         "Skink_panic_acquire", "Skink_panic_commit",

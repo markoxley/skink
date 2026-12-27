@@ -215,13 +215,11 @@ pub struct HashMap<K, V> {
         oldEntries := self.entries
         oldCap := self.capacity
 
-        // Allocate a fresh backing array with default-zeroed entries.
-        var newEntries []Entry<K, V>
-        var defaultK K
-        var defaultV V
-        for i := 0; i < newCap; i = i + 1 {
-            newEntries = append(newEntries, Entry<K, V>{key: defaultK, value: defaultV, occupied: false})
-        }
+        // Allocate a fresh backing array with default-zeroed entries in one
+        // geometric slice allocation. Appending Entry values one at a time
+        // repeatedly copied the backing array and constructed every empty
+        // entry as a temporary struct, dominating even small map growth.
+        newEntries := make([]Entry<K, V>, newCap)
 
         self.entries = newEntries
         self.capacity = newCap

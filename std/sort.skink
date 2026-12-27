@@ -17,79 +17,89 @@ module sort
 
 import "std/libc"
 
+extern fn Skink_sort_int_slice(arr: []int)
+extern fn Skink_sort_float_slice(arr: []float)
+extern fn Skink_sort_string_slice(arr: []string)
+
 // SortInts sorts a slice of ints in ascending order using quicksort.
 pub fn SortInts(arr: []int) {
-    n := len(arr)
-    if n < 2 {
-        return
-    }
-    quickSortInts(arr, 0, n - 1)
+    // Sorting only permutes complete elements inside one backing array, so
+    // the runtime qsort primitive is ownership-neutral even though its swaps
+    // bypass per-assignment retain/release operations.
+    Skink_sort_int_slice(arr)
 }
 
 // quickSortInts recursively sorts an int slice between low and high.
 fn quickSortInts(arr: []int, low: int, high: int) {
     for low < high {
-        // Median-of-three pivot selection to avoid O(n²) on sorted input.
-        mid := low + (high - low) / 2
-        if arr[mid] < arr[low] {
-            tmp := arr[low]
-            arr[low] = arr[mid]
-            arr[mid] = tmp
+        // Insertion sort is materially cheaper for tiny partitions because
+        // it avoids another round of pivot selection and partition bookkeeping.
+        if high - low < 16 {
+            insertionSortInts(arr, low, high)
+            return
         }
-        if arr[high] < arr[low] {
-            tmp := arr[low]
-            arr[low] = arr[high]
-            arr[high] = tmp
-        }
-        if arr[high] < arr[mid] {
-            tmp := arr[mid]
-            arr[mid] = arr[high]
-            arr[high] = tmp
-        }
-        // Median is now at mid; swap it to high as the pivot
-        tmp := arr[mid]
-        arr[mid] = arr[high]
-        arr[high] = tmp
-        pi := partitionInts(arr, low, high)
-        // Tail-call optimization: recurse on smaller partition
-        if pi - low < high - pi {
-            quickSortInts(arr, low, pi - 1)
-            low = pi + 1
+        // The middle element is a robust pivot for sorted and reverse-sorted
+        // input; the three-way partition below makes duplicate-heavy input
+        // linear rather than repeatedly re-partitioning equal elements.
+        pivot := arr[low + (high - low) / 2]
+        lt, gt := partitionInts3(arr, low, high, pivot)
+        // Recurse only on the smaller side and iterate on the larger one,
+        // keeping worst-case stack depth logarithmic.
+        if lt - low < high - gt {
+            quickSortInts(arr, low, lt - 1)
+            low = gt + 1
         } else {
-            quickSortInts(arr, pi + 1, high)
-            high = pi - 1
+            quickSortInts(arr, gt + 1, high)
+            high = lt - 1
         }
     }
 }
 
-// partitionInts partitions an int slice around a pivot and returns its index.
-fn partitionInts(arr: []int, low: int, high: int) -> int {
-    // Lomuto partition: pivot is the last element (already placed by median-of-three).
-    pivot := arr[high]
-    i := low - 1
-    for j := low; j < high; j = j + 1 {
-        if arr[j] <= pivot {
-            // Move element to the "less than or equal" partition.
+// insertionSortInts sorts one small inclusive int partition in place.
+fn insertionSortInts(arr: []int, low: int, high: int) {
+    for i := low + 1; i <= high; i = i + 1 {
+        v := arr[i]
+        j := i - 1
+        for j >= low && arr[j] > v {
+            arr[j + 1] = arr[j]
+            j = j - 1
+        }
+        arr[j + 1] = v
+    }
+}
+
+// partitionInts3 performs a Dutch-national-flag partition around pivot over
+// the inclusive range [low, high]. It returns the first and last indexes of
+// the equal-to-pivot region; elements outside that region are strictly less
+// than or greater than the pivot.
+fn partitionInts3(arr: []int, low: int, high: int, pivot: int) -> (int, int) {
+    lt := low
+    i := low
+    gt := high
+    for i <= gt {
+        v := arr[i]
+        if v < pivot {
+            tmp := arr[lt]
+            arr[lt] = arr[i]
+            arr[i] = tmp
+            lt = lt + 1
             i = i + 1
+        } else if v > pivot {
             tmp := arr[i]
-            arr[i] = arr[j]
-            arr[j] = tmp
+            arr[i] = arr[gt]
+            arr[gt] = tmp
+            gt = gt - 1
+        } else {
+            i = i + 1
         }
     }
-    // Place the pivot in its final sorted position.
-    tmp := arr[i + 1]
-    arr[i + 1] = arr[high]
-    arr[high] = tmp
-    return i + 1
+    return lt, gt
 }
 
 // SortFloats sorts a slice of floats in ascending order.
 pub fn SortFloats(arr: []float) {
-    n := len(arr)
-    if n < 2 {
-        return
-    }
-    quickSortFloats(arr, 0, n - 1)
+    // See SortInts: whole-element permutation is ownership-neutral.
+    Skink_sort_float_slice(arr)
 }
 
 // quickSortFloats recursively sorts a float slice between low and high.
@@ -148,86 +158,77 @@ fn partitionFloats(arr: []float, low: int, high: int) -> int {
 
 // SortStrings sorts a slice of strings in ascending lexicographic order.
 pub fn SortStrings(arr: []string) {
-    n := len(arr)
-    if n < 2 {
-        return
-    }
-    quickSortStrings(arr, 0, n - 1)
+    // The runtime comparator uses libc strcmp directly; bitwise pointer
+    // permutation is safe because every string reference remains owned by
+    // the same backing array before and after the sort.
+    Skink_sort_string_slice(arr)
 }
 
 // quickSortStrings recursively sorts a string slice between low and high.
 fn quickSortStrings(arr: []string, low: int, high: int) {
     for low < high {
-        // Median-of-three pivot selection to avoid O(n²) on sorted input.
-        mid := low + (high - low) / 2
-        if strLess(arr[mid], arr[low]) {
-            tmp := arr[low]
-            arr[low] = arr[mid]
-            arr[mid] = tmp
+        if high - low < 16 {
+            insertionSortStrings(arr, low, high)
+            return
         }
-        if strLess(arr[high], arr[low]) {
-            tmp := arr[low]
-            arr[low] = arr[high]
-            arr[high] = tmp
-        }
-        if strLess(arr[high], arr[mid]) {
-            tmp := arr[mid]
-            arr[mid] = arr[high]
-            arr[high] = tmp
-        }
-        tmp := arr[mid]
-        arr[mid] = arr[high]
-        arr[high] = tmp
-        pi := partitionStrings(arr, low, high)
-        if pi - low < high - pi {
-            quickSortStrings(arr, low, pi - 1)
-            low = pi + 1
+        pivot := arr[low + (high - low) / 2]
+        lt, gt := partitionStrings3(arr, low, high, pivot)
+        if lt - low < high - gt {
+            quickSortStrings(arr, low, lt - 1)
+            low = gt + 1
         } else {
-            quickSortStrings(arr, pi + 1, high)
-            high = pi - 1
+            quickSortStrings(arr, gt + 1, high)
+            high = lt - 1
         }
     }
 }
 
-// partitionStrings partitions a string slice around a pivot and returns its index.
-fn partitionStrings(arr: []string, low: int, high: int) -> int {
-    // Lomuto partition scheme using lexicographic comparison.
-    pivot := arr[high]
-    i := low - 1
-    for j := low; j < high; j = j + 1 {
-        if strLess(arr[j], pivot) {
+// insertionSortStrings sorts one small inclusive string partition in place.
+fn insertionSortStrings(arr: []string, low: int, high: int) {
+    for i := low + 1; i <= high; i = i + 1 {
+        v := arr[i]
+        j := i - 1
+        for j >= low && strLess(v, arr[j]) {
+            arr[j + 1] = arr[j]
+            j = j - 1
+        }
+        arr[j + 1] = v
+    }
+}
+
+// partitionStrings3 performs a Dutch-national-flag string partition around
+// pivot over the inclusive range [low, high]. Equal strings are moved into
+// one contiguous region and excluded from both recursive partitions.
+fn partitionStrings3(arr: []string, low: int, high: int, pivot: string) -> (int, int) {
+    lt := low
+    i := low
+    gt := high
+    for i <= gt {
+        v := arr[i]
+        if strLess(v, pivot) {
+            tmp := arr[lt]
+            arr[lt] = arr[i]
+            arr[i] = tmp
+            lt = lt + 1
             i = i + 1
+        } else if strLess(pivot, v) {
             tmp := arr[i]
-            arr[i] = arr[j]
-            arr[j] = tmp
+            arr[i] = arr[gt]
+            arr[gt] = tmp
+            gt = gt - 1
+        } else {
+            i = i + 1
         }
     }
-    // Place pivot in its final sorted position.
-    tmp := arr[i + 1]
-    arr[i + 1] = arr[high]
-    arr[high] = tmp
-    return i + 1
+    return lt, gt
 }
 
 // strLess returns true if string a is lexicographically less than b.
 fn strLess(a: string, b: string) -> bool {
-    // Compare byte-by-byte up to the shorter length.
-    lenA := int(libc.strlen(a))
-    lenB := int(libc.strlen(b))
-    minLen := lenA
-    if lenB < minLen {
-        minLen = lenB
-    }
-    for i := 0; i < minLen; i = i + 1 {
-        if a[i] < b[i] {
-            return true
-        }
-        if a[i] > b[i] {
-            return false
-        }
-    }
-    // If all compared bytes are equal, the shorter string comes first.
-    return lenA < lenB
+    // libc strcmp is vectorized by the platform C library. A byte-at-a-time
+    // Skink loop dominated comparisons for long shared prefixes even after
+    // string indexing itself became constant-time.
+    return libc.strcmp(a, b) < 0
 }
 
 // Sort sorts a slice using the provided comparator function.

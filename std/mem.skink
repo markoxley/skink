@@ -22,13 +22,12 @@ extern fn Skink_weak_make(target: any) -> any
 extern fn Skink_weak_get(weakref: any) -> any
 extern fn Skink_rc_release(p: any)
 
-// OWNERSHIP CONVENTION NOTE: the emitter treats extern-function results as
-// BORROWED references and retains them once to take ownership (unlike
-// Skink-function results, which transfer ownership). The C weakref API
-// returns OWNED references, so each wrapper below releases exactly one
-// reference after the extern call: the emitter's retain becomes the sole
-// ownership, keeping retain/release perfectly balanced. Skink_rc_release
-// is nil-safe, so the dead-target nil path needs no branching.
+// OWNERSHIP CONVENTION NOTE: extern-function results are OWNED references
+// under the emitter's current move-oriented contract. The C weakref API
+// also returns owned references, so the wrappers below must return them
+// directly. Manually releasing the C-side reference here would destroy a
+// count-1 weakref (or drop the upgraded target's reference) before the
+// return path could transfer ownership to the caller.
 
 // CollectCycles reclaims heap objects that are unreachable except through
 // dead reference cycles and returns the number of objects reclaimed.
@@ -65,10 +64,11 @@ pub fn CollectCycles() -> int64 {
 // is the same opacity convention other pointer-erased stdlib APIs use
 // (reflect's int64 struct pointers, hashmap's erased values).
 pub fn WeakMake(target: any) -> any {
+    // Extern call results are owned references under the emitter's current
+    // ownership contract. Do not manually drop the C-side creation
+    // reference here: the return path performs the retain/release pair
+    // needed to hand exactly one live reference to the caller.
     w := Skink_weak_make(target)
-    // Drop the C-side creation reference; the emitter's retain on the
-    // extern result is the ownership that propagates to the caller.
-    Skink_rc_release(w)
     return w
 }
 
@@ -78,10 +78,9 @@ pub fn WeakMake(target: any) -> any {
 // like any other heap value). If the target has already been reclaimed,
 // returns nil. The weakref itself may be reused any number of times.
 pub fn WeakGet(weakref: any) -> any {
+    // Likewise, the runtime's upgrade reference is already the owned extern
+    // result. Releasing it before returning would destroy a count-1 object
+    // or drop the target's last strong reference prematurely.
     s := Skink_weak_get(weakref)
-    // Drop the C-side upgrade reference (retained atomically inside the
-    // runtime lock, so the target cannot die in the window before the
-    // emitter's own retain landed); the emitter's retain propagates.
-    Skink_rc_release(s)
     return s
 }

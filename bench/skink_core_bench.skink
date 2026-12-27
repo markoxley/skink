@@ -1,0 +1,511 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    bench/skink_core_bench.skink
+// Purpose: Deterministic core-language microbenchmarks for indexing,
+//          strings, append, calls, closures, templates, and scanning.
+//          Results are machine-readable and include checksums plus RC
+//          live-object deltas so regressions cannot optimize away work.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// SPDX-License-Identifier: MIT
+
+module main
+
+import "std/io"
+import "std/str"
+import "std/strconv"
+import "std/time"
+
+// Skink_rc_live_objects returns the number of RC-managed objects currently alive.
+extern fn Skink_rc_live_objects() -> int64
+
+// Skink_rc_live_bytes returns the number of bytes currently held by the RC runtime.
+extern fn Skink_rc_live_bytes() -> int64
+
+// Skink_rc_retain increments the reference count of a managed object.
+extern fn Skink_rc_retain(ptr: string) -> string
+
+// Skink_rc_release decrements the reference count of a managed object.
+extern fn Skink_rc_release(ptr: string)
+
+// report emits one machine-readable benchmark sample. ops is the number of
+// primitive operations in the workload, not merely the number of helper calls.
+fn report(name: string, ops: int64, start: int64, checksum: int, liveBefore: int64, liveBytesBefore: int64) {
+    total := time.MonotonicNano() - start
+    liveDelta := Skink_rc_live_objects() - liveBefore
+    liveBytesDelta := Skink_rc_live_bytes() - liveBytesBefore
+    io.PrintLine("BENCH|" + name + "|" + strconv.Itoa64(ops) + "|" + strconv.Itoa64(total) + "|" + strconv.Itoa(checksum) + "|" + strconv.Itoa64(liveDelta) + "|" + strconv.Itoa64(liveBytesDelta))
+}
+
+// useString is deliberately tiny so call overhead and ownership traffic dominate.
+fn useString(s: string) -> int {
+    return len(s)
+}
+
+// useSlice is deliberately tiny so slice parameter ownership traffic dominates.
+fn useSlice(a: []int) -> int {
+    return len(a)
+}
+
+// stringScanSum scans every byte and adds it into a checksum.
+fn stringScanSum(data: string, iterations: int) -> int {
+    sum := 0
+    for r := 0; r < iterations; r = r + 1 {
+        for i := 0; i < len(data); i = i + 1 {
+            sum = sum + data[i]
+        }
+    }
+    return sum
+}
+
+// sliceScanSum scans every integer element and adds it into a checksum.
+fn sliceScanSum(data: []int, iterations: int) -> int {
+    sum := 0
+    for r := 0; r < iterations; r = r + 1 {
+        for i := 0; i < len(data); i = i + 1 {
+            sum = sum + data[i]
+        }
+    }
+    return sum
+}
+
+// dotProduct repeatedly multiplies two vectors whose product is exactly 1/2 per element.
+fn dotProduct(a: []float, b: []float, iterations: int) -> int {
+    total := 0.0
+    for r := 0; r < iterations; r = r + 1 {
+        acc := 0.0
+        for i := 0; i < len(a); i = i + 1 {
+            acc = acc + a[i] * b[i]
+        }
+        total = total + acc
+    }
+    return int(total)
+}
+
+// benchStringParam repeatedly passes a non-escaping string parameter.
+fn benchStringParam(s: string, iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        sum = sum + useString(s)
+    }
+    return sum
+}
+
+// benchSliceParam repeatedly passes a non-escaping slice parameter.
+fn benchSliceParam(a: []int, iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        sum = sum + useSlice(a)
+    }
+    return sum
+}
+
+// benchRetainRelease directly measures the runtime retain/release fast path.
+fn benchRetainRelease(s: string, iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        p := Skink_rc_retain(s)
+        Skink_rc_release(p)
+        sum = sum + 1
+    }
+    return sum
+}
+
+// benchConcatChain exercises the emitter's binary string concatenation lowering.
+fn benchConcatChain(iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        s := "alpha" + "-" + "beta" + "-" + "gamma"
+        sum = sum + (len(s) + s[0] + s[len(s) - 1] + i)
+    }
+    return sum
+}
+
+// benchInterpolation exercises one multi-part string interpolation expression.
+fn benchInterpolation(iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        s := "alpha{i}beta{i + 1}gamma"
+        sum = sum + (len(s) + s[0] + s[len(s) - 1] + i)
+    }
+    return sum
+}
+
+// benchSplit exercises repeated separator scanning and substring allocation.
+fn benchSplit(input: string, iterations: int) -> int {
+    sum := 0
+    for r := 0; r < iterations; r = r + 1 {
+        parts := str.Split(input, ",")
+        for i := 0; i < len(parts); i = i + 1 {
+            sum = sum + (len(parts[i]) + parts[i][0] + r + i)
+        }
+    }
+    return sum
+}
+
+// benchJoin exercises exact-size join behavior on a fixed parts slice.
+fn benchJoin(parts: []string, iterations: int) -> int {
+    sum := 0
+    for r := 0; r < iterations; r = r + 1 {
+        joined := str.Join(parts, ",")
+        sum = sum + (len(joined) + joined[0] + joined[len(joined) - 1] + r)
+    }
+    return sum
+}
+
+// benchReplace exercises scanning and output construction with a present separator.
+fn benchReplace(input: string, iterations: int) -> int {
+    sum := 0
+    for r := 0; r < iterations; r = r + 1 {
+        replaced := str.Replace(input, ",", ";")
+        sum = sum + (len(replaced) + replaced[0] + replaced[len(replaced) - 1] + r)
+    }
+    return sum
+}
+
+// benchAppendSelf exercises the canonical x = append(x, value) growth pattern.
+fn benchAppendSelf(iterations: int) -> int {
+    var arr []int
+    for i := 0; i < iterations; i = i + 1 {
+        arr = append(arr, i % 17)
+    }
+    return len(arr) ^ arr[iterations - 1]
+}
+
+// benchAppendSpread exercises bulk spread append in fixed-size chunks.
+fn benchAppendSpread(iterations: int) -> int {
+    var arr []int
+    chunk := []int{1, 2, 3, 4, 5, 6, 7, 8}
+    for i := 0; i < iterations; i = i + 1 {
+        arr = append(arr, chunk...)
+    }
+    return len(arr) ^ arr[len(arr) - 1]
+}
+
+// Pair is a small struct containing one scalar and one heap-managed field.
+struct Pair {
+    a: int
+    b: string
+}
+
+// benchStructCreate measures representative struct literal construction and field access.
+fn benchStructCreate(iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        p := Pair{a: i % 31, b: "x"}
+        sum = sum + (p.a + len(p.b) + i)
+    }
+    return sum
+}
+
+// benchClosureCreate measures construction plus one call of a capturing closure.
+fn benchClosureCreate(iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        x := i
+        f := fn() -> int { return x }
+        sum = sum + (f() + i)
+    }
+    return sum
+}
+
+// Counter is a minimal template interface used to measure coercion/dispatch cost.
+template Counter {
+    fn Count(self: Counter) -> int
+}
+
+// Counted is a concrete Counter implementation.
+struct Counted {
+    n: int
+
+    pub fn Count(self: *Counted) -> int {
+        return self.n
+    }
+}
+
+// acceptCounter forces a concrete pointer through template coercion.
+fn acceptCounter(c: Counter) -> int {
+    return c.Count()
+}
+
+// benchTemplateCoerce measures template-interface conversion plus one dynamic call.
+fn benchTemplateCoerce(iterations: int) -> int {
+    sum := 0
+    for i := 0; i < iterations; i = i + 1 {
+        c := Counted{n: i % 23}
+        sum = sum + (acceptCounter(&c) + i)
+    }
+    return sum
+}
+
+// scannerWordByte mirrors Studio's identifier-boundary test.
+fn scannerWordByte(b: int) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+// scannerLiteralMatch mirrors Studio's token-delimited direct byte comparison
+// for one marker at an absolute content position. Newlines are non-word
+// bytes, so an explicit line-end boundary is not needed for the fixed tags.
+fn scannerLiteralMatch(text: string, pos: int, tag: string) -> bool {
+    end := pos + len(tag)
+    if end > len(text) { return false }
+    for j := 0; j < len(tag); j = j + 1 {
+        if text[pos + j] != tag[j] { return false }
+    }
+    if end < len(text) && scannerWordByte(text[end]) { return false }
+    return true
+}
+
+// scannerMatchAbsolute mirrors Studio's optimized scanner: markers are
+// matched in place with direct byte comparisons rather than per-probe
+// substrings.
+fn scannerMatchAbsolute(text: string, pos: int) -> int {
+    first := text[pos]
+    if pos > 0 && scannerWordByte(text[pos - 1]) { return 0 }
+    if first == 84 && scannerLiteralMatch(text, pos, "TODO") { return 4 }
+    if first == 70 && scannerLiteralMatch(text, pos, "FIXME") { return 5 }
+    if first == 88 && scannerLiteralMatch(text, pos, "XXX") { return 3 }
+    if first == 72 && scannerLiteralMatch(text, pos, "HACK") { return 4 }
+    return 0
+}
+
+// benchStudioScanShape scans content in the same single-pass shape as
+// Studio's optimized TODO scanner. Hit count and scanned-byte count are
+// identical to the old split-then-scan workload.
+fn benchStudioScanShape(content: string) -> int {
+    hits := 0
+    bytes := 0
+    n := len(content)
+    lineStart := 0
+    hitLen := 0
+    for idx := 0; idx < n; idx = idx + 1 {
+        c := content[idx]
+        if c != 10 {
+            if hitLen == 0 && (c == 84 || c == 70 || c == 88 || c == 72) {
+                m := scannerMatchAbsolute(content, idx)
+                if m > 0 {
+                    hitLen = m
+                }
+            }
+            continue
+        }
+        bytes = bytes + (idx - lineStart)
+        hits = hits + hitLen
+        hitLen = 0
+        lineStart = idx + 1
+    }
+    bytes = bytes + (n - lineStart)
+    hits = hits + hitLen
+    return hits ^ bytes
+}
+
+// makeInts creates deterministic small integer values without randomness.
+fn makeInts(n: int) -> []int {
+    arr := make([]int, n)
+    for i := 0; i < n; i = i + 1 {
+        arr[i] = (i * 7 + 3) % 251
+    }
+    return arr
+}
+
+// makeDoubles creates deterministic exactly-representable vector data.
+fn makeDoubles(n: int, scale: float) -> []float {
+    arr := make([]float, n)
+    for i := 0; i < n; i = i + 1 {
+        arr[i] = scale
+    }
+    return arr
+}
+
+// makeStudioScanContent builds mostly untagged lines with one TODO line every
+// ten lines, so scanning actually exercises the per-byte no-hit path rather
+// than terminating immediately at a tag on every line.
+fn makeStudioScanContent(lines: int) -> string {
+    todoLine := "// TODO: deterministic benchmark line 0123456789abcdefghijklmnopqrstuvwxyz
+"
+    plainLine := "// ordinary deterministic benchmark line 0123456789abcdefghijklmnopqrstuvwxyz
+"
+    result := ""
+    for i := 0; i < lines; i = i + 1 {
+        if i % 10 == 0 {
+            result = str.Concat(result, todoLine)
+        } else {
+            result = str.Concat(result, plainLine)
+        }
+    }
+    return result
+}
+
+// timeAndReport centralizes live-object and timing capture for one workload.
+fn timeAndReport(name: string, ops: int64, checksum: int, start: int64, liveBefore: int64, liveBytesBefore: int64) {
+    report(name, ops, start, checksum, liveBefore, liveBytesBefore)
+}
+
+// main runs the complete deterministic core benchmark corpus once.
+pub fn main() -> int {
+    text4096 := str.Repeat("abcd", 1024)
+    text16384 := str.Repeat("abcd", 4096)
+    text65536 := str.Repeat("abcd", 16384)
+    ints4096 := makeInts(4096)
+    ints16384 := makeInts(16384)
+    ints65536 := makeInts(65536)
+    floats4096 := makeDoubles(4096, 2.0)
+    halves4096 := makeDoubles(4096, 0.5)
+    csv := "alpha,beta,gamma,delta,epsilon,zeta,eta,theta"
+    parts := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+    scan16k := makeStudioScanContent(210)
+    scan32k := makeStudioScanContent(420)
+    scan64k := makeStudioScanContent(840)
+    // Dynamic row names are built before the timed/live-object windows.
+    // Constructing them inside the report call would otherwise measure the
+    // concatenation and count two still-live temporary objects as scanner
+    // growth even though scanning itself allocates nothing.
+    scan16name := "skink.studio_scan_shape." + strconv.Itoa(len(scan16k))
+    scan32name := "skink.studio_scan_shape." + strconv.Itoa(len(scan32k))
+    scan64name := "skink.studio_scan_shape." + strconv.Itoa(len(scan64k))
+
+    liveBefore := Skink_rc_live_objects()
+    liveBytesBefore := Skink_rc_live_bytes()
+    start := time.MonotonicNano()
+    checksum := stringScanSum(text4096, 200)
+    timeAndReport("skink.string_index_scan.4096", int64(4096 * 200), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = stringScanSum(text16384, 50)
+    timeAndReport("skink.string_index_scan.16384", int64(16384 * 50), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = stringScanSum(text65536, 15)
+    timeAndReport("skink.string_index_scan.65536", int64(65536 * 15), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = sliceScanSum(ints4096, 200)
+    timeAndReport("skink.slice_index_scan.4096", int64(4096 * 200), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = sliceScanSum(ints16384, 50)
+    timeAndReport("skink.slice_index_scan.16384", int64(16384 * 50), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = sliceScanSum(ints65536, 15)
+    timeAndReport("skink.slice_index_scan.65536", int64(65536 * 15), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = dotProduct(floats4096, halves4096, 100)
+    timeAndReport("skink.dot_product.4096", int64(4096 * 100), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchStringParam(text4096, 200000)
+    timeAndReport("skink.string_param_call", int64(200000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchSliceParam(ints4096, 200000)
+    timeAndReport("skink.slice_param_call", int64(200000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchRetainRelease(text4096, 200000)
+    timeAndReport("skink.arc_retain_release.pair", int64(200000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchConcatChain(50000)
+    timeAndReport("skink.concat_chain.small", int64(50000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchInterpolation(20000)
+    timeAndReport("skink.interpolation.small", int64(20000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchSplit(csv, 5000)
+    timeAndReport("skink.str_split.fixed", int64(5000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchJoin(parts, 5000)
+    timeAndReport("skink.str_join.fixed", int64(5000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchReplace(csv, 5000)
+    timeAndReport("skink.str_replace.fixed", int64(5000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchAppendSelf(50000)
+    timeAndReport("skink.append_self.50000", int64(50000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchAppendSpread(6250)
+    timeAndReport("skink.append_spread.50000", int64(50000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchStructCreate(100000)
+    timeAndReport("skink.struct_create.heapfield", int64(100000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchClosureCreate(20000)
+    timeAndReport("skink.closure_create_call", int64(20000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchTemplateCoerce(20000)
+    timeAndReport("skink.template_coerce_call", int64(20000), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchStudioScanShape(scan16k)
+    timeAndReport(scan16name, int64(len(scan16k)), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchStudioScanShape(scan32k)
+    timeAndReport(scan32name, int64(len(scan32k)), checksum, start, liveBefore, liveBytesBefore)
+
+    liveBefore = Skink_rc_live_objects()
+    liveBytesBefore = Skink_rc_live_bytes()
+    start = time.MonotonicNano()
+    checksum = benchStudioScanShape(scan64k)
+    timeAndReport(scan64name, int64(len(scan64k)), checksum, start, liveBefore, liveBytesBefore)
+
+    return 0
+}

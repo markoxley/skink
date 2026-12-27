@@ -140,7 +140,11 @@ pub struct Buffer {
         if toCopy < self.len {
             dest := string(int64(self.data))
             src := string(int64(self.data) + int64(toCopy))
-            libc.memcpy(dest, src, self.len - toCopy)
+            // The remaining-byte shift always overlaps its destination
+            // (dest < src < end of the copied range), so memcpy is undefined
+            // here even on platforms where its current implementation happens
+            // to copy forwards. memmove is the only correct primitive.
+            libc.memmove(dest, src, self.len - toCopy)
         }
         self.len = self.len - toCopy
         return toCopy
