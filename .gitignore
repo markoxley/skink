@@ -28,6 +28,8 @@ version.skink
 /dump_tokens
 /plus_test
 __skink_test_bin
+__skink_test_bin_*
+__skink_test_main_*.skink
 # Local artifacts (stale binaries, scratch tests, planning notes)
 artifacts/
 AGENTS.md

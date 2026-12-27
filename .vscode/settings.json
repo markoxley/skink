@@ -7,14 +7,10 @@
         "**/stage0/**": true
     },
     "makefile.configureOnOpen": false,
-    // Pin the Skink extension to THIS REPO's freshly built compiler and
-    // canonical stdlib. Without this the extension's fallback search finds
-    // the ancient system-wide install at /usr/local/bin/skink (Sep 25) while
-    // SKINK_HOME resolves to ~/.local/skink/std — an old compiler against a
-    // new stdlib, which produces dozens of spurious compile errors in the
-    // IDE test runner. The repo binary is rebuilt by `make`; after rebuilding,
-    // the IDE toolchain is automatically current.
-    "skink.compilerPath": "/home/mark/Projects/skink-lang/skink/skink",
+    // Use THIS REPO's canonical stdlib. The extension auto-detects the
+    // workspace-local ./skink binary for builds and test runs; a workspace
+    // skink.compilerPath entry would not help because that setting is
+    // machine-scoped and VS Code intentionally ignores it in workspace files.
     "skink.skinkHome": "/home/mark/Projects/skink-lang/skink/std",
     "skink.lspPath": "/home/mark/.local/skink/bin/skink-lsp"
 }

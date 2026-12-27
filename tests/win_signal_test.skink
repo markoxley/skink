@@ -3,8 +3,8 @@
 // tests/win_signal_test.skink — Windows console-control signal handling
 // regression test (NewTODO item 2). Cross-compiled for Windows by
 // tests/run_win_signal_test.sh and executed under Wine or on a real
-// Windows machine — it does not compile meaningfully on POSIX (the
-// kernel32 Sleep extern only resolves on Windows).
+// Windows machine. Direct POSIX discovery runs compile the same file but
+// skip immediately because console-control delivery is Windows-only.
 //
 // Verifies:
 //   1. Registering a handler for SIGINT (2) succeeds and the handler is
@@ -22,11 +22,14 @@ module main
 
 import "std/os"
 import "std/io"
+import "std/runtime"
 
-// Sleep is the kernel32 millisecond sleep; the handler dispatched by the
-// console control mechanism runs on a separate system thread, so the
-// main thread must yield wall-clock time while waiting for it.
-extern fn Sleep(ms: int)
+// Skink_sleep_ms is the portable runtime millisecond sleep; the handler
+// dispatched by the console control mechanism runs on a separate system
+// thread, so the main thread must yield wall-clock time while waiting for
+// it. Unlike a direct kernel32 Sleep extern, this helper also lets direct
+// discovery runners compile the test on POSIX and skip it at runtime.
+extern fn Skink_sleep_ms(ms: int64)
 
 var sigintFired = 0
 
@@ -50,6 +53,11 @@ fn sigtermHandler() {
 }
 
 fn main() {
+    if runtime.OS() != "windows" {
+        io.PrintLine("SKIP win_signal_test (requires a Windows build)")
+        return
+    }
+
     failures := 0
 
     // Synchronous validation: unmapped and out-of-range signal numbers
@@ -101,7 +109,7 @@ fn main() {
     // READY tells the runner to inject SIGINT.
     io.PrintLine("READY")
     for i := 0; i < 600; i = i + 1 {
-        Sleep(100)
+        Skink_sleep_ms(int64(100))
         if sigintFired == 1 {
             io.PrintLine("PASS: SIGINT handler fired on CTRL_C_EVENT")
             io.PrintLine("WIN_SIGNAL_TEST_PASS")

@@ -39,7 +39,11 @@ fn check(ok: bool, msg: string) {
 fn main() {
     dsn := os.Getenv("SKINK_PG_LIVE_DSN")
     if str.Len(dsn) == 0 {
-        panic("SKINK_PG_LIVE_DSN is not set")
+        // The live database is supplied by tests/pg_live_test.sh. Direct
+        // discovery runners (editors and `skink -t`) must skip cleanly rather
+        // than fail merely because no PostgreSQL service was provisioned.
+        io.PrintLine("SKIP pg_live_test (SKINK_PG_LIVE_DSN is not set)")
+        return
     }
     c, err := pg.Connect(dsn)
     check(err.message == "", str.Concat("connect tls: ", err.message))

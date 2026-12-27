@@ -25,6 +25,8 @@
 
 #include "skink_compat.h"
 
+#include <stdint.h>
+
 #ifdef _WIN32
 
 // === Windows includes ===
@@ -205,6 +207,18 @@ long Skink_rt_page_size(void) {
   long n = sysconf(_SC_PAGESIZE);
   return n > 0 ? n : 4096;
 #endif
+}
+
+// Skink_sleep_ms is the portable millisecond sleep primitive used by tests
+// and runtime support code that must compile identically for POSIX and
+// Windows targets. It chunks long requests so the microsecond-based POSIX
+// implementation cannot overflow its usecond-sized argument.
+void Skink_sleep_ms(int64_t ms) {
+  while (ms > 0) {
+    int chunk = ms > 1000 ? 1000 : (int)ms;
+    SKINK_USLEEP((unsigned long)chunk * 1000ul);
+    ms -= chunk;
+  }
 }
 
 #ifdef _WIN32

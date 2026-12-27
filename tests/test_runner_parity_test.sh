@@ -51,6 +51,25 @@ out="$(SKINK_HOME="$REPO_ROOT/std" ./skink -t std/web/web_test.skink 2>&1)" \
 grep -q 'PASS std/web/web_test.skink' <<<"$out" \
     || fail "nested web test did not report PASS: $out"
 
+# Harness-provisioned integration tests must not fail merely because an
+# editor or direct `skink -t` invocation discovers them without supplying
+# their special platform/environment. They compile standalone, print SKIP,
+# and exit successfully; their companion shell harnesses remain responsible
+# for exercising the real Windows/PostgreSQL behavior.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        out="$(SKINK_HOME="$REPO_ROOT/std" ./skink -t tests/win_signal_test.skink 2>&1)" \
+            || fail "direct Windows-signal discovery run failed: $out"
+        grep -q 'SKIP win_signal_test' <<<"$out" \
+            || fail "direct Windows-signal discovery run did not skip: $out"
+        ;;
+esac
+out="$(env -u SKINK_PG_LIVE_DSN SKINK_HOME="$REPO_ROOT/std" ./skink -t tests/pg_live_test.skink 2>&1)" \
+    || fail "direct PostgreSQL discovery run failed: $out"
+grep -q 'SKIP pg_live_test' <<<"$out" \
+    || fail "direct PostgreSQL discovery run did not skip: $out"
+
 # Directory discovery is recursive and uses the same broad '*_test*.skink'
 # pattern as run_tests.sh.
 grep -q "name '\*_test\*\.skink'" skink_test.sh \
