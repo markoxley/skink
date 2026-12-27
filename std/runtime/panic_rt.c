@@ -164,6 +164,15 @@ void Skink_bounds_check(int lo, int hi, int len) {
   }
 }
 
+// Skink_bounds_fail is the cold out-of-line failure half of an inlined
+// bounds check. Keeping only the comparisons and the not-taken branch in
+// generated code lets LLVM reason about loop induction bounds (and avoids a
+// full runtime call on every in-bounds element access), while preserving the
+// exact panic behavior for invalid indexes (comp_error.md #188).
+void Skink_bounds_fail(void) {
+  Skink_panic((char *)"slice bounds out of range");
+}
+
 // Skink_panic triggers a panic with the given message, transferring control to the nearest handler or exiting.
 void Skink_panic(char *msg) {
   panic_pending = 1;

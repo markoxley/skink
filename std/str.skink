@@ -18,6 +18,12 @@ module str
 import "std/libc"
 
 extern fn Skink_mem_alloc(size: int64) -> string
+// Skink_string_length returns the logical byte length of a string in O(1)
+// for RC-managed strings, falling back to strlen for foreign C text.
+extern fn Skink_string_length(s: string) -> int64
+// Skink_str_set_len records the logical length of an RC-managed growable
+// string buffer whose allocation capacity exceeds its current contents.
+extern fn Skink_str_set_len(ptr: string, len: int64) -> int
 // Skink_mem_write_byte stores a byte at ptr+idx WITHOUT the string
 // bounds check — used only for the NUL terminator byte at the end of a
 // freshly allocated buffer (index == allocation size - 1 == the semantic
@@ -28,6 +34,15 @@ extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 // managedAlloc allocates a GC-managed string of the given byte size.
 fn managedAlloc(size: int) -> string {
     return Skink_mem_alloc(int64(size))
+}
+
+// setBuilderLogicalLen publishes a Builder buffer's logical length to the
+// runtime. Builder buffers deliberately have spare capacity, so allocation
+// size cannot be used as their current text length.
+fn setBuilderLogicalLen(buf: string, n: int) {
+    if Skink_str_set_len(buf, int64(n)) == 0 {
+        panic("str.Builder: length tracking failed")
+    }
 }
 
 // Builder is a growable byte buffer for efficiently constructing strings.
@@ -45,6 +60,7 @@ pub fn NewBuilder(cap: int) -> Builder {
     }
     b := Builder{buf: managedAlloc(cap), len: 0, cap: cap}
     Skink_mem_write_byte(b.buf, int64(0), 0)
+    setBuilderLogicalLen(b.buf, 0)
     return b
 }
 
@@ -59,12 +75,13 @@ pub fn Write(self: *Builder, s: string) {
     self.len = self.len + n
     // Terminator byte — index == the buffer's last byte (raw write).
     Skink_mem_write_byte(self.buf, int64(self.len), 0)
+    setBuilderLogicalLen(self.buf, self.len)
 }
 
 // WriteByte appends a single byte b to the builder.
-// NUL bytes are rejected (comp_error.md #151): strings are NUL-terminated
-// C strings (Len is strlen), so an embedded NUL would silently truncate
-// every downstream operation.
+// NUL bytes are rejected (comp_error.md #151): strings remain interoperable
+// NUL-terminated C text, so an embedded NUL would silently truncate foreign
+// string operations even though Skink tracks a logical length.
 pub fn WriteByte(self: *Builder, b: int) {
     if b == 0 {
         panic("str.Builder: NUL byte in string")
@@ -74,6 +91,7 @@ pub fn WriteByte(self: *Builder, b: int) {
     self.len = self.len + 1
     // Terminator byte — index == the buffer's last byte (raw write).
     Skink_mem_write_byte(self.buf, int64(self.len), 0)
+    setBuilderLogicalLen(self.buf, self.len)
 }
 
 // String returns a null-terminated copy of the builder's contents.
@@ -87,9 +105,40 @@ pub fn String(self: Builder) -> string {
     return result
 }
 
-// BuilderValue returns the builder's internal buffer without copying.
+// BuilderValue returns the builder's current backing buffer without
+// copying. This is an aliasing view of the current backing allocation, not
+// an independent copy: writes that do not reallocate update the same logical
+// string length and bytes. Reallocating growth replaces the backing
+// allocation, so the view then remains tied to the previous allocation; use
+// BuilderValue only as an ephemeral view across operations that cannot grow,
+// String for an independent copy, or Builder.Take when the builder is
+// finished and ownership of its current buffer can move instead.
 pub fn BuilderValue(self: Builder) -> string {
     return self.buf
+}
+
+// Take moves the builder's backing buffer out as a string and resets the
+// builder to a fresh empty allocation. Unlike BuilderValue's alias, the
+// returned string is disconnected from the builder: later writes through the
+// builder cannot mutate its bytes or logical length.
+pub fn Take(self: *Builder) -> string {
+    if self.cap <= 0 {
+        return ""
+    }
+    result := self.buf
+    self.buf = managedAlloc(1)
+    Skink_mem_write_byte(self.buf, int64(0), 0)
+    setBuilderLogicalLen(self.buf, 0)
+    self.len = 0
+    self.cap = 1
+    return result
+}
+
+// BuilderTake is the module-function spelling of Builder.Take, provided for
+// call sites that hold the builder as a struct field and prefer explicit
+// namespace qualification.
+pub fn BuilderTake(self: *Builder) -> string {
+    return self.Take()
 }
 
 // LenBuilder returns the number of bytes currently stored in the builder.
@@ -103,6 +152,7 @@ pub fn Reset(self: *Builder) {
     if self.cap > 0 {
         // Terminator byte (raw write — buffer may have cap == 1).
         Skink_mem_write_byte(self.buf, int64(0), 0)
+        setBuilderLogicalLen(self.buf, 0)
     }
 }
 
@@ -133,6 +183,16 @@ fn ensure(self: *Builder, extra: int) {
     if newCap < need64 {
         newCap = need64
     }
+    // A zero-value Builder has no backing allocation. Allocate through the
+    // RC-managed builder path rather than realloc(NULL): Skink_mem_realloc's
+    // null case is raw untracked memory, which cannot carry the logical
+    // string length Builder is required to maintain (comp_error.md #188).
+    if self.cap <= 0 {
+        self.buf = managedAlloc(int(newCap))
+        self.cap = int(newCap)
+        setBuilderLogicalLen(self.buf, 0)
+        return
+    }
     // An unchecked realloc NULL would leave self.buf zeroed while len
     // still points into freed memory — fail loudly instead (VULN-11).
     grown := libc.realloc(self.buf, int(newCap))
@@ -143,12 +203,14 @@ fn ensure(self: *Builder, extra: int) {
     self.cap = int(newCap)
 }
 
-// Len returns the length of s in bytes (excluding the null terminator).
+// Len returns the logical length of s in bytes (excluding the null
+// terminator). RC-managed strings carry that length in the runtime registry
+// and emitted string literals register their compile-time length at startup,
+// so byte-wise loops bounded by str.Len remain linear instead of quadratic
+// (comp_error.md #188). Only foreign C text without Skink length metadata
+// uses the runtime's strlen fallback.
 pub fn Len(s: string) -> int {
-    if s == "" {
-        return 0
-    }
-    return libc.strlen(s)
+    return int(Skink_string_length(s))
 }
 
 // Compare compares two strings lexicographically.

@@ -50,6 +50,7 @@ extern fn Skink_close_fd(fd: int) -> int
 extern fn shutdown(fd: int, how: int) -> int
 extern fn Skink_mem_alloc(size: int64) -> string
 extern fn Skink_mem_realloc(ptr: string, size: int64) -> string
+extern fn Skink_str_set_len(ptr: string, len: int64) -> int
 
 // TLSConfig holds certificate and private key file paths for HTTPS.
 pub struct TLSConfig {
@@ -505,6 +506,11 @@ pub struct Server {
                 return empty, code
             }
             Skink_mem_write_byte(body, int64(blen), 0)
+            // Chunked assembly uses a doubling capacity buffer; publishing
+            // bodyLen prevents spare capacity from becoming visible text.
+            if Skink_str_set_len(body, int64(blen)) == 0 {
+                panic("web server: chunked body length tracking failed")
+            }
             req.bodyBuf = body
             req.bodyLen = blen
             req.body = body
@@ -601,6 +607,15 @@ struct connReader {
             newCap := self.bufCap * 2
             if newCap > self.max { newCap = self.max }
             self.buf = libc.realloc(self.buf, newCap)
+            // connReader uses the string allocation as a capacity-managed
+            // byte buffer and performs checked indexing while parsing.
+            // Realloc now preserves logical string length as content
+            // metadata (#188), so republish the indexable capacity here;
+            // the request body/text lengths remain tracked separately in
+            // self.len and the exact body buffers.
+            if Skink_str_set_len(self.buf, int64(newCap - 1)) == 0 {
+                panic("web server: connection buffer length tracking failed")
+            }
             self.bufCap = newCap
         }
         n := 0
@@ -1070,6 +1085,11 @@ fn stripCRLF(v: string) -> string {
         }
     }
     Skink_mem_write_byte(out, int64(j), 0)
+    // CR/LF removal shrinks the string inside an allocation sized for the
+    // input; the logical length is the filtered byte count, not capacity.
+    if Skink_str_set_len(out, int64(j)) == 0 {
+        panic("web server: header length tracking failed")
+    }
     return out
 }
 

@@ -183,6 +183,15 @@ pub fn TestWriteBytesNegativePanics() {
     wbNegPanic()
 }
 
+// TestURLDecodeLogicalLength guards comp_error.md #188: percent-decoding
+// shrinks input inside a capacity-sized allocation, so str.Len must report
+// the decoded length rather than the original upper bound.
+pub fn TestURLDecodeLogicalLength() {
+    d := types.URLDecode("/%41%42+x", true)
+    testing.AssertEqualString("/AB x", d, "percent-decoded text")
+    testing.AssertEqualInt(5, str.Len(d), "percent-decoded logical length")
+}
+
 // TestURLDecodeNulRejected guards #153: %00 must not decode into a NUL
 // byte (the resulting string would be truncated by strlen everywhere,
 // turning /a%00b into /a — path confusion).

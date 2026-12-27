@@ -579,6 +579,49 @@ fn main() -> int {
 - **Fix:** `checkMakeExpr` now fully checks every size/capacity expression and requires an integer type. Checking the expression both diagnoses invalid sizes and records the nested index target types needed by the emitter; the emitted indexing path then unwraps the outer slice header with `Skink_slice_data` before loading the element.
 - **Regression:** `std/compiler_collections_test.skink` `TestNestedGlobalSliceLenInMake` (failed with `expected 4, got 1` before the fix); `std/compilefail/cf_make_size_type.skink` covers rejection of a floating-point make size.
 
+
+## #188 — string byte indexing emits per-access `strlen`-class work: O(n²) loops, ~450x slower than C -O0 — FIXED 2026-12-26
+
+- **Severity:** high performance defect — any byte-wise text processing (parsers, scanners, formatters) is two to three orders of magnitude slower than native expectations. Skink is meant to be Rust-comparable; for these loop shapes it currently is not.
+- **Symptom:** a loop of the shape `for i := 0; i < len(s); i = i + 1 { if s[i] == 84 { ... } }` over a 40362-byte string, iterated 100 times, takes **2614-2679 ms** in the compiled binary. The identical algorithm in C is 6 ms at `-O0` and 1 ms at `-O2` — a 435x/2600x gap, far beyond optimization-level differences and consistent with per-access O(n) work (e.g. `strlen` inside the index path), making the loop O(n²). The same loop over an `[]int` slice takes 231 ms — 10x faster than string indexing but still ~38x slower than C -O0, indicating a second, smaller codegen-quality gap (bounds checks and/or absent LLVM optimization pipeline in the driver). The compiled binary contains 128 `strlen` call sites.
+- **Minimal repro** (`/tmp/bench.skink`, `/tmp/bench.c` preserved; compile with the plain driver invocation `skink -c bench.skink -o bench`):
+
+```skink
+module main
+
+import "std/io"
+import "std/strconv"
+import "std/time"
+import "std/fs"
+
+pub fn main() -> int {
+    content, _ := fs.ReadAll("input.txt")   // ~40 KB
+    hits := 0
+    start := time.NowUnixNano()
+    for iter := 0; iter < 100; iter = iter + 1 {
+        for i := 0; i < len(content); i = i + 1 {
+            if content[i] == 84 {
+                hits = hits + 1
+            }
+        }
+    }
+    io.PrintLine(strconv.Itoa64((time.NowUnixNano() - start) / 1000000))
+    return 0
+}
+```
+
+- **Measured (2026-12-26, x86-64 Fedora, quiet machine):** string-index loop 2614-2679 ms; int-slice loop 231 ms; C -O0 6 ms; C -O2 1 ms.
+- **Notes:** `len()` re-evaluation per iteration cannot explain the string/slice gap (both forms re-evaluate `len`). The string index path plausibly recomputes the logical length (strlen) or otherwise re-validates per access; if strings are strlen-based, caching the length once per index expression or tracking logical length in the string header would restore O(1) indexing. The residual slice gap suggests the emitted bounds-check/load arithmetic is not being optimized at all — worth checking whether the driver pipes the generated IR through any LLVM pass pipeline before clang assembly.
+- **Found via:** Skink Studio TODO-panel freeze — a project-wide byte-oriented scan measured 14.7 s for ~5 MB of text, freezing the GTK main thread into GNOME's force-quit dialog. Reproduced standalone outside GTK.
+- **Workaround (while affected):** none practical in pure Skink for byte-heavy scans; run such work on spawned worker threads (as the IDE now does) so the UI stays responsive, or restructure algorithms to avoid per-byte indexing (e.g. `str.IndexOf`-driven scanning where the stdlib implementation is cheaper).
+
+- **Root cause:** two independent defects compounded. First, both the loop-condition `len(s)` and the bounds check for `s[i]` emitted `strlen`-class calls on every iteration; because `strlen` is O(n), a byte loop over a length-n string became O(n²). `str.Len` also delegated to `libc.strlen`, so stdlib/compiler loops using it had the same complexity. Second, slice indexing delegated the whole success/failure decision to an opaque runtime call, `Skink_bounds_check`, and slice header accessors had no memory/termination attributes, so LLVM could not hoist slice bounds even in read-only scans or vectorize those scans.
+- **Fix — logical string length:** `RCEntry` now carries `str_len` for kind-0 string allocations. `Skink_str_len` looks up the logical length in O(1), `Skink_str_set_len` records exact lengths for over-allocated file/interoperability buffers, and hash-table rehash/remove operations preserve the value. Reallocating a capacity-backed buffer preserves logical length across growth and clamps/reterminates it when the allocation shrinks; abstractions that append after growth republish their new exact length. Emitted string literals are registered at startup through an `llvm.global_ctors` initializer (`Skink_strlit_register`) because literals have no RC header; raw byte stores may alter their bytes but not their logical length. `std/str.Len` uses the runtime length shim rather than `libc.strlen`.
+- **Fix — over-allocated buffers:** file readers, resolver/compiler path buffers, filtered web URL/header decoding, connection-buffer capacity growth, and chunked web bodies now publish exact logical/indexable lengths or copy fixed-size C output buffers down to exact strings. `str.Builder` explicitly maintains its logical length across writes/reset/growth, including lazily allocated zero-value builders. `BuilderValue` keeps zero-copy aliasing semantics — spare capacity cannot become visible text, and non-reallocating writes are visible through the alias; reallocating growth necessarily replaces the backing allocation, so the alias is ephemeral. The new `BuilderTake`/`Builder.Take` transfers the builder's current buffer and leaves the builder reset for callers who want move semantics.
+- **Fix — loop codegen:** string and slice length/data runtime functions are declared with precise memory, `nounwind`, and `willreturn` attributes. Index bounds checks are emitted inline as comparisons branching to a cold `Skink_bounds_fail` (`noreturn` via `Skink_panic`) instead of calling the opaque per-element `Skink_bounds_check` wrapper. The older runtime entry points remain for slice-routine and internal uses. The truthful annotation is `readonly`, not `readnone`: foreign NUL-terminated text can still depend on memory, so raw byte stores and `Skink_str_set_len` remain optimization barriers, while read-only scans hoist/vectorize normally.
+- **Measured after fix (same machine/input):** the original string benchmark prints **0 ms** (integer-millisecond timing; previously 2614-2679 ms) with the correct hit count 8900. The canonical int-slice scan also prints **0 ms** with the correct hit count 8900 (previously about 154-231 ms). Both use the ordinary compiler driver path (`-march=native -O2`). `len` remains re-evaluated across append mutation, covered by regression tests.
+- **Regression:** `std/compiler_regress_test.skink` `TestStringByteLoopLenCodegen` inspects emitted IR for the absence of loop-local `strlen`, use of `Skink_str_len`, correct length attributes, inline bounds failure, and `Skink_string_length` in `str.Len`; `TestSliceLoopCodegen` verifies slice accessor attributes and inline failure branches; `TestSliceAppendLenReevaluated` guards mutation correctness. `std/str_test.skink` covers builder logical lengths, aliasing/take, zero-value builders and mutable-literal length stability; `std/web/web_test.skink` covers percent-decoded logical length, existing live web tests cover chunked capacity buffers, and `std/libc_test.skink` verifies foreign NUL-terminated text is re-read after mutation (the correctness boundary that rules out `readnone`). `tests/runtime_alloc_test.c` verifies realloc growth/shrink logical-length preservation and termination.
+
 ## Verification notes — two older IDE-documented bugs now FIXED (2026-12-26)
 
 - "Function values returning strings miscompile (invalid inttoptr from an already-pointer result)" — NO LONGER REPRODUCES: both direct `var f fn() -> string = give; f()` and pass-as-argument `runit(give)` compile and print correct results. The IDE's `fn()`-plus-setter workarounds in dbquery/dbpanel can be reverted whenever convenient.

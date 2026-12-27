@@ -26,6 +26,7 @@ import "std/str"
 
 extern fn Skink_mem_alloc(size: int64) -> string
 extern fn Skink_mem_realloc(ptr: string, size: int64) -> string
+extern fn Skink_str_set_len(ptr: string, len: int64) -> int
 
 // Request represents an incoming HTTP request with method, path, query,
 // headers, and body. Header keys are stored lowercased; Header() performs
@@ -214,8 +215,13 @@ pub fn URLDecode(s: string, plusAsSpace: bool) -> string {
         j = j + 1
         i = i + 1
     }
-    // Terminator byte (raw write — index == allocation size - 1).
+    // Terminator byte, then publish the exact decoded length. The n+1
+    // allocation is only a capacity upper bound because %XX sequences
+    // shrink three input bytes to one output byte (comp_error.md #188).
     Skink_mem_write_byte(out, int64(j), 0)
+    if Skink_str_set_len(out, int64(j)) == 0 {
+        panic("web.URLDecode: length tracking failed")
+    }
     return out
 }
 

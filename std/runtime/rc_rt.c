@@ -112,6 +112,15 @@ typedef struct {
   void *key;      // payload pointer (NULL = empty slot)
   SkinkDtor dtor; // destructor (NULL = no destructor)
   int64_t size;
+  // kind-0 logical string length. Most strings allocate exactly len+1
+  // bytes, so insertion initializes this to size-1. Reallocating a
+  // capacity-backed kind-0 buffer preserves this logical length across
+  // growth and clamps it on shrink; growable string abstractions
+  // (str.Builder, chunked/body buffers) explicitly republish their exact
+  // logical length with Skink_str_set_len after appending. Non-string
+  // payloads never use the field;
+  // kind 1/2/3 entries keep it at -1.
+  int64_t str_len;
   int kind;
   void *view_base;             // kind 3: owning RC payload pointer
   atomic_int_fast64_t refs;    // kind 3: view refcount
@@ -241,6 +250,7 @@ static int rc_table_grow(void) {
       rc_table[idx].key = old[i].key;
       rc_table[idx].dtor = old[i].dtor;
       rc_table[idx].size = old[i].size;
+      rc_table[idx].str_len = old[i].str_len;
       rc_table[idx].kind = old[i].kind;
       rc_table[idx].view_base = old[i].view_base;
       atomic_store(&rc_table[idx].refs, atomic_load(&old[i].refs));
@@ -298,6 +308,8 @@ static int rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
       rc_table[idx].dtor = dtor;
       rc_table[idx].size = size;
       rc_table[idx].kind = kind;
+      // Preserve the logical string length for an existing allocation;
+      // capacity-only updates do not inherently change the text length.
       return 1;
     }
     idx = (idx + 1) % rc_table_cap;
@@ -305,6 +317,8 @@ static int rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
   rc_table[idx].key = key;
   rc_table[idx].dtor = dtor;
   rc_table[idx].size = size;
+  rc_table[idx].str_len =
+      (kind == 0) ? (size > 0 ? size - 1 : 0) : -1;
   rc_table[idx].kind = kind;
   rc_table_count++;
   return 1;
@@ -321,6 +335,7 @@ static void rc_table_remove(void *key) {
       rc_table[idx].key = NULL;
       rc_table[idx].dtor = NULL;
       rc_table[idx].size = 0;
+      rc_table[idx].str_len = -1;
       rc_table[idx].kind = 0;
       rc_table_count--;
       // Re-insert subsequent entries to maintain probe chain.
@@ -329,12 +344,14 @@ static void rc_table_remove(void *key) {
         void *rekey = rc_table[next].key;
         SkinkDtor redtor = rc_table[next].dtor;
         int64_t resize = rc_table[next].size;
+        int64_t restrlen = rc_table[next].str_len;
         int rekind = rc_table[next].kind;
         void *rebase = rc_table[next].view_base;
         int64_t rerefs = atomic_load(&rc_table[next].refs);
         rc_table[next].key = NULL;
         rc_table[next].dtor = NULL;
         rc_table[next].size = 0;
+        rc_table[next].str_len = -1;
         rc_table[next].kind = 0;
         rc_table[next].view_base = NULL;
         atomic_store(&rc_table[next].refs, 0);
@@ -346,6 +363,7 @@ static void rc_table_remove(void *key) {
         rc_table[reidx].key = rekey;
         rc_table[reidx].dtor = redtor;
         rc_table[reidx].size = resize;
+        rc_table[reidx].str_len = restrlen;
         rc_table[reidx].kind = rekind;
         rc_table[reidx].view_base = rebase;
         atomic_store(&rc_table[reidx].refs, rerefs);
@@ -900,6 +918,9 @@ int64_t Skink_rc_registered_size(const void *ptr) {
   return sz;
 }
 
+// Defined below; realloc publishes preserved/clamped logical lengths through it.
+int Skink_str_set_len(void *p, int64_t len);
+
 // Skink_mem_realloc resizes a block, copying existing data and releasing the old block.
 void *Skink_mem_realloc(void *ptr, int64_t size) {
   if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX)
@@ -922,11 +943,18 @@ void *Skink_mem_realloc(void *ptr, int64_t size) {
     // Preserve the destructor on the replacement: Skink_rc_alloc alone
     // would drop it, leaking the new block's elements (comp_error.md
     // #153). The old block's destructor runs via the release below.
+    // Logical string length is content metadata as much as the bytes are:
+    // growing a capacity-backed string must not make spare capacity
+    // visible as text, while shrinking truncates the logical length to
+    // the largest representable prefix (comp_error.md #188).
     SkinkDtor dtor = NULL;
+    int64_t oldStrLen = -1;
     pthread_rwlock_rdlock(&rc_lock);
     RCEntry *src = rc_table_find(ptr);
-    if (src != NULL)
+    if (src != NULL) {
       dtor = src->dtor;
+      oldStrLen = src->str_len;
+    }
     pthread_rwlock_unlock(&rc_lock);
     void *replacement =
         dtor ? Skink_rc_alloc_typed(size, dtor) : Skink_rc_alloc(size);
@@ -935,6 +963,16 @@ void *Skink_mem_realloc(void *ptr, int64_t size) {
     int64_t copySize = oldSize < size ? oldSize : size;
     if (copySize > 0)
       memcpy(replacement, ptr, (size_t)copySize);
+    if (oldStrLen >= 0 && size > 0) {
+      int64_t logicalLen = oldStrLen;
+      if (logicalLen >= size) {
+        logicalLen = size - 1;
+        // Truncation must leave a valid NUL-terminated text value; the
+        // copied prefix otherwise ends at the allocation boundary.
+        ((char *)replacement)[logicalLen] = '\0';
+      }
+      (void)Skink_str_set_len(replacement, logicalLen);
+    }
     Skink_rc_release(ptr);
     return replacement;
   }
@@ -1236,35 +1274,176 @@ int64_t Skink_arr_count(void *p) {
   return p ? *((int64_t *)((char *)p - 8)) : 0;
 }
 
-// Skink_str_len returns the byte length of a NUL-terminated string.
+// === Static string literal length registry ===
 //
-// Registered RC kind-0 blocks carry their allocation size at payload-8
-// (the RCHeader size field), and strings are always allocated as exactly
-// len+1 bytes (Concat/Substr/Repeat/Builder.String/snprintf-probe), so
-// the length is O(1) — this keeps per-character string indexing in hot
-// loops (lexer, parser) linear instead of re-running strlen per access.
-// Untracked pointers (string literals, C strings, raw malloc'd text)
-// fall back to strlen; NULL yields 0.
+// String literals are writable global byte buffers (each literal site gets
+// its own storage), but they have no RC allocation header. The emitter
+// registers every literal's compile-time logical length before user code
+// runs. That makes len() a stable logical-length query rather than a scan
+// whose result changes if low-level byte stores write a NUL into the buffer.
+// Foreign C strings that were never registered still use the strlen fallback.
+
+typedef struct {
+  void *key;
+  int64_t len;
+} SkinkStrlitEntry;
+
+static SkinkStrlitEntry *strlit_table = NULL;
+static size_t strlit_cap = 0;
+static size_t strlit_count = 0;
+static pthread_rwlock_t strlit_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+// strlit_init allocates the literal registry backing store.
+// Must be called with strlit_lock held for writing.
+static int strlit_init(void) {
+  if (strlit_table != NULL)
+    return 1;
+  strlit_cap = 1024;
+  strlit_table = (SkinkStrlitEntry *)calloc(strlit_cap, sizeof(SkinkStrlitEntry));
+  if (!strlit_table) {
+    strlit_cap = 0;
+    return 0;
+  }
+  return 1;
+}
+
+// strlit_slot finds the slot for key, or the first empty insertion slot when
+// key is absent. Must be called with the lock held and a non-empty table.
+// The probe is bounded so even a catastrophically full table (growth failure
+// under OOM) cannot spin forever.
+static size_t strlit_slot(void *key) {
+  size_t idx = rc_table_hash(key, strlit_cap);
+  for (size_t probes = 0; probes < strlit_cap; probes++) {
+    if (strlit_table[idx].key == NULL || strlit_table[idx].key == key)
+      return idx;
+    idx = (idx + 1) % strlit_cap;
+  }
+  return strlit_cap;
+}
+
+// strlit_grow doubles the literal registry. Must be called with the write
+// lock held. Failure leaves the existing table intact.
+static int strlit_grow(void) {
+  size_t oldcap = strlit_cap;
+  SkinkStrlitEntry *oldtab = strlit_table;
+  size_t newcap = oldcap * 2;
+  SkinkStrlitEntry *newtab =
+      (SkinkStrlitEntry *)calloc(newcap, sizeof(SkinkStrlitEntry));
+  if (!newtab)
+    return 0;
+  for (size_t i = 0; i < oldcap; i++) {
+    if (!oldtab[i].key)
+      continue;
+    size_t idx = rc_table_hash(oldtab[i].key, newcap);
+    while (newtab[idx].key != NULL)
+      idx = (idx + 1) % newcap;
+    newtab[idx] = oldtab[i];
+  }
+  free(oldtab);
+  strlit_table = newtab;
+  strlit_cap = newcap;
+  return 1;
+}
+
+// Skink_strlit_register records the compile-time logical length of one
+// emitted string-literal storage object. Registration is idempotent and is
+// performed by generated program initialization before user code runs.
+void Skink_strlit_register(void *ptr, int64_t len) {
+  if (!ptr || len < 0)
+    return;
+  pthread_rwlock_wrlock(&strlit_lock);
+  if (!strlit_init()) {
+    pthread_rwlock_unlock(&strlit_lock);
+    return;
+  }
+  if ((double)(strlit_count + 1) / (double)strlit_cap > 0.7)
+    (void)strlit_grow();
+  if (strlit_count >= strlit_cap) {
+    pthread_rwlock_unlock(&strlit_lock);
+    return;
+  }
+  size_t idx = strlit_slot(ptr);
+  if (idx == strlit_cap) {
+    pthread_rwlock_unlock(&strlit_lock);
+    return;
+  }
+  if (!strlit_table[idx].key)
+    strlit_count++;
+  strlit_table[idx].key = ptr;
+  strlit_table[idx].len = len;
+  pthread_rwlock_unlock(&strlit_lock);
+}
+
+// strlit_lookup returns a registered literal length in out and 1 when found.
+static int strlit_lookup(void *ptr, int64_t *out) {
+  int found = 0;
+  pthread_rwlock_rdlock(&strlit_lock);
+  if (strlit_table != NULL) {
+    size_t idx = strlit_slot(ptr);
+    if (idx < strlit_cap && strlit_table[idx].key == ptr) {
+      *out = strlit_table[idx].len;
+      found = 1;
+    }
+  }
+  pthread_rwlock_unlock(&strlit_lock);
+  return found;
+}
+
+// Skink_str_len returns the logical byte length of a string.
 //
-// Used by the emitter's string index bounds checks (comp_error.md #149):
-// a Skink string index that previously skipped the bounds check (reads
-// past the allocation — info leak; writes — heap corruption) now checks
-// against this length. Slice values never reach this function: they are
-// headers and use Skink_slice_len instead.
+// Registered RC kind-0 blocks carry a logical string length in their
+// registry entry. Ordinary strings allocate exactly len+1 bytes, so the
+// length is initialized from the allocation size; growable string buffers
+// with spare capacity (notably str.Builder) explicitly maintain the logical
+// length with Skink_str_set_len. Either way the lookup is O(1), keeping
+// per-character string indexing in hot loops (lexer, parser) linear instead
+// of re-running strlen per access. Untracked pointers (foreign C strings
+// and raw malloc'd text) fall back to strlen; NULL yields 0.
+//
+// Used by builtin len(), str.Len, and the emitter's string index bounds
+// checks (comp_error.md #149/#188): a Skink string index that previously
+// skipped the bounds check (reads past the allocation — info leak; writes —
+// heap corruption) now checks against this length, while len() in a loop
+// condition no longer rescans the whole string on every iteration. Slice
+// values never reach this function: they are headers and use
+// Skink_slice_len instead.
 int64_t Skink_str_len(void *p) {
   if (!p)
     return 0;
   pthread_rwlock_rdlock(&rc_lock);
   RCEntry *e = rc_table_find(p);
-  int64_t size = (e != NULL && e->kind == 0) ? e->size : -1;
+  int64_t len = (e != NULL && e->kind == 0) ? e->str_len : -1;
   pthread_rwlock_unlock(&rc_lock);
-  if (size >= 0) {
-    if (size > 0)
-      return size - 1;
-    return 0;
-  }
+  if (len >= 0)
+    return len;
+  if (strlit_lookup(p, &len))
+    return len;
   return (int64_t)strlen((const char *)p);
 }
+
+// Skink_str_set_len records the logical string length for an RC-managed
+// kind-0 allocation whose capacity may be larger than its current text.
+// len must leave room for the NUL terminator (len < allocation size).
+// Returns 1 on success and 0 for untracked/non-RC/invalid inputs.
+int Skink_str_set_len(void *p, int64_t len) {
+  if (!p || len < 0)
+    return 0;
+  pthread_rwlock_wrlock(&rc_lock);
+  RCEntry *e = rc_table_find(p);
+  int ok = 0;
+  if (e != NULL && e->kind == 0 && len < e->size) {
+    e->str_len = len;
+    ok = 1;
+  }
+  pthread_rwlock_unlock(&rc_lock);
+  return ok;
+}
+
+// Skink_string_length is the stdlib-facing spelling of Skink_str_len. A
+// separate symbol lets std/str declare it without colliding with the
+// emitter's predeclared Skink_str_len in bootstrap compilers that do not
+// yet reserve that runtime name against duplicate extern declarations.
+int64_t Skink_string_length(void *p) { return Skink_str_len(p); }
 
 // Skink_mem_write_byte stores one byte at ptr+idx WITHOUT the string
 // bounds check. Internal stdlib API for building byte buffers that are

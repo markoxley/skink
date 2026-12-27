@@ -40,6 +40,9 @@ extern fn fflush(fp: int64) -> int
 // libc.malloc buffer is only freed by an explicit libc.free and leaks in
 // every caller that just drops the reference (comp_error.md #153).
 extern fn Skink_mem_alloc(size: int64) -> string
+// Skink_str_set_len records the logical text length in an RC-managed file
+// buffer whose seek-derived allocation may be larger than the bytes read.
+extern fn Skink_str_set_len(ptr: string, len: int64) -> int
 // Skink_mem_write_byte stores a byte without the string bounds check —
 // used for the NUL terminator at the end of a freshly allocated buffer
 // (comp_error.md #149). Caller guarantees the allocation covers idx+1.
@@ -240,7 +243,8 @@ pub fn Open(path: string, mode: string) -> (File, errors.Error) {
 // readAllRaw reads an entire file into an RC-managed NUL-terminated raw
 // buffer and returns the explicit number of bytes read. The byte count is
 // authoritative for binary data: the buffer may contain embedded NULs, so
-// strlen/len are not meaningful measures of the file contents.
+// strlen-style text operations are not meaningful measures of the file
+// contents even though the RC buffer's logical len matches the byte count.
 fn readAllRaw(path: string) -> (string, int, errors.Error) {
     if isIntPath(path) {
         key := intKey(path)
@@ -258,6 +262,9 @@ fn readAllRaw(path: string) -> (string, int, errors.Error) {
         }
         // Terminator byte (raw write — index == allocation size - 1).
         Skink_mem_write_byte(buf, int64(count), 0)
+        if Skink_str_set_len(buf, int64(count)) == 0 {
+            return "", 0, errors.New("open failed")
+        }
         return buf, count, errors.New("")
     }
     fp := fopen(path, "rb")
@@ -286,16 +293,22 @@ fn readAllRaw(path: string) -> (string, int, errors.Error) {
     count := int(size)
     buf := Skink_mem_alloc(int64(count + 1))
     n := fread(buf, 1, count, fp)
-    // Null-terminate the buffer at the actual read count (raw write).
+    // Null-terminate the buffer at the actual read count (raw write) and
+    // publish that count as the logical text length. A short read must not
+    // expose the unread spare allocation as input bytes.
     Skink_mem_write_byte(buf, int64(n), 0)
     fclose(fp)
+    if Skink_str_set_len(buf, int64(n)) == 0 {
+        return "", 0, errors.New("read failed")
+    }
     return buf, n, errors.New("")
 }
 
 // ReadAll reads the entire contents of a file into a string.
-// Text-only contract: the result is NUL-terminated, so a binary file
-// containing NUL bytes is truncated by len/strlen-style text operations.
-// Use ReadAllBytes for binary data (comp_error.md #151/#161).
+// Text-only contract: the result is NUL-terminated and its logical len is
+// the stored byte count, but a binary file containing NUL bytes is
+// truncated by strlen-style text, comparison, concatenation, and C-interop
+// operations. Use ReadAllBytes for binary data (comp_error.md #151/#161).
 pub fn ReadAll(path: string) -> (string, errors.Error) {
     buf, _, err := readAllRaw(path)
     return buf, err

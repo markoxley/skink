@@ -50,6 +50,24 @@ pub fn TestStrcmp() {
     }
 }
 
+
+// TestForeignCStringLenTracksMutation guards the correctness boundary of
+// comp_error.md #188's readonly length annotation: unmanaged foreign text
+// still uses NUL discovery, so a mutation through a raw byte store must be
+// visible to a later str.Len. If the emitter incorrectly used readnone,
+// LLVM could reuse the first length across the store.
+pub fn TestForeignCStringLenTracksMutation() {
+    buf := libc.malloc(4)
+    Skink_mem_write_byte(buf, int64(0), 97)
+    Skink_mem_write_byte(buf, int64(1), 98)
+    Skink_mem_write_byte(buf, int64(2), 99)
+    Skink_mem_write_byte(buf, int64(3), 0)
+    testing.AssertEqualInt(3, str.Len(buf), "foreign C string initial strlen fallback")
+    Skink_mem_write_byte(buf, int64(0), 0)
+    testing.AssertEqualInt(0, str.Len(buf), "foreign C string mutation is re-read")
+    libc.free(buf)
+}
+
 // TestMemcpy verifies memory copy.
 pub fn TestMemcpy() {
     src := "hello"

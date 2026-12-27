@@ -32,9 +32,11 @@ extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 extern fn Skink_str_from_slice(h: any) -> string
 
 // FromString copies the bytes of a NUL-free Skink string into a byte slice.
-// Because strings use strlen as their public length, this function is for
-// text/binary data known not to contain embedded NUL bytes. Use FromRaw
-// with an explicit length when importing foreign binary memory.
+// Skink string length is logical, but strings remain text carriers whose
+// concatenation, comparison, and C interoperation are NUL-sensitive; this
+// function is therefore for text/binary data known not to contain embedded
+// NUL bytes. Use FromRaw with an explicit length when importing foreign
+// binary memory.
 pub fn FromString(s: string) -> []uint8 {
     n := len(s)
     out := make([]uint8, n)
@@ -64,10 +66,12 @@ pub fn FromRaw(raw: string, n: int) -> []uint8 {
 }
 
 // RawString copies b into a NUL-terminated raw carrier allocation. The
-// return type is string only because string is Skink's raw pointer carrier:
-// callers must keep len(b) as the authoritative byte length and must not
-// use len(result), strlen, concatenation, or other text operations to infer
-// the binary length. The copy is suitable for explicit-length C/file APIs.
+// return type is string only because string is Skink's raw pointer carrier.
+// The RC carrier's logical len(result) does match the copied byte count,
+// but the value is not semantic text: callers must keep len(b) as the
+// authoritative byte length and must not use strlen, concatenation, or
+// other text operations on embedded-NUL data. The copy is suitable for
+// explicit-length C/file APIs.
 pub fn RawString(b: []uint8) -> string {
     return Skink_str_from_slice(b)
 }

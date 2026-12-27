@@ -17,9 +17,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 
 void *Skink_rc_alloc(int64_t payload_size);
 void Skink_rc_release(void *ptr);
+void *Skink_mem_realloc(void *ptr, int64_t size);
+int64_t Skink_str_len(void *p);
+int Skink_str_set_len(void *p, int64_t len);
 
 // rc_rt.c references Skink_panic only on impossible/defensive paths. The
 // harness supplies a tiny implementation so the runtime object links alone.
@@ -82,6 +86,35 @@ int main(void) {
     for (int i = 0; i < 730; i++) {
         Skink_rc_release(ptrs[i]);
     }
+    fail_calloc_after_first = 0;
+
+    // Reallocating an RC string preserves its logical length across growth
+    // and clamps it when the allocation shrinks (comp_error.md #188).
+    // Treating the replacement as a fresh capacity-sized string would make
+    // spare capacity visible as text and regress byte-index bounds checks.
+    char *logical = (char *)Skink_rc_alloc(4);
+    if (!logical) {
+        fprintf(stderr, "logical-length test allocation failed\n");
+        return 1;
+    }
+    memcpy(logical, "abc", 4);
+    if (!Skink_str_set_len(logical, 3)) {
+        fprintf(stderr, "logical-length initial publish failed\n");
+        return 1;
+    }
+    char *grown = (char *)Skink_mem_realloc(logical, 128);
+    if (!grown || Skink_str_len(grown) != 3 || memcmp(grown, "abc", 4) != 0) {
+        fprintf(stderr, "realloc growth did not preserve logical string length\n");
+        return 1;
+    }
+    char *shrunk = (char *)Skink_mem_realloc(grown, 3);
+    if (!shrunk || Skink_str_len(shrunk) != 2 || shrunk[0] != 'a' ||
+        shrunk[1] != 'b' || shrunk[2] != '\0') {
+        fprintf(stderr, "realloc shrink did not clamp and terminate logical string\n");
+        return 1;
+    }
+    Skink_rc_release(shrunk);
+
     puts("runtime allocation failure checks passed");
     return 0;
 }

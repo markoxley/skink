@@ -268,6 +268,15 @@ pub struct CodeGen {
     // contexts where type erasure prevents content-based comparison.
     stringIntern:    map[string]string
 
+    // String literal logical lengths. Every literal site has private
+    // writable storage and no RC header; generated program initialization
+    // registers these compile-time lengths with the runtime so len() is a
+    // stable logical-length query rather than a strlen scan (comp_error.md
+    // #188). The parallel arrays hold the LLVM global name (including '@')
+    // and the byte length excluding the NUL terminator.
+    stringLitNames:  []string
+    stringLitLens:   []int
+
     // Checker reference for type info
     checker: *checker.Checker
 
@@ -407,6 +416,8 @@ pub fn newCodeGen(c: *checker.Checker, dbgEnabled: bool, covEnabled: bool, targe
     cg.currentModule = ""
     cg.importsStdTensor = false
     cg.stringIntern = make(map[string]string)
+    cg.stringLitNames = []string{}
+    cg.stringLitLens = []int{}
     cg.declaredExterns = make(map[string]bool)
     cg.externFns = make(map[string]bool)
     cg.escapedVars = make(map[string]bool)
@@ -5385,6 +5396,8 @@ fn emitStringLiteral(cg: *CodeGen, value: string) -> string {
     globalName := nextStrGlobal(cg)
     escaped := escapeLLVMString(value)
     length := str.Len(value) + 1  // +1 for null terminator
+    cg.stringLitNames = append(cg.stringLitNames, globalName)
+    cg.stringLitLens = append(cg.stringLitLens, length - 1)
     parts := []string{}
     parts = append(parts, globalName)
     parts = append(parts, " = private global [")
@@ -11630,18 +11643,19 @@ fn emitFromEndExpr(cg: *CodeGen, e: ast.Expr) -> string {
 // emitLenCallRaw computes len() for a given target register and type,
 // without going through the EX_CALL dispatch. Used by emitFromEndExpr.
 // The source expression is supplied so i8* values can be disambiguated:
-// strings use strlen, while []uint8/[]int8 slices read length from offset -8.
+// strings use the runtime string-length operation, while []uint8/[]int8
+// slices read length through the slice runtime.
 fn emitLenCallRaw(cg: *CodeGen, target: string, leftType: string, expr: ast.Expr) -> string {
-    // String (null-safe). Byte slices ([]uint8/[]int8) share the i8* LLVM type
-    // and must fall through to the array path below.
+    // String (null-safe). Skink_str_len is O(1) for RC-managed strings
+    // because their logical length is recorded in the RC registry, and
+    // compile-time literal lengths are registered at program startup. Only
+    // foreign C strings fall back to strlen. Emitting strlen
+    // here made the canonical loop `for i < len(s) { s[i] ... }` rescan the
+    // whole string once per byte (comp_error.md #188). Byte slices share the
+    // i8* LLVM type and must fall through to the slice path below.
     if str.Equal(leftType, "i8*") && !exprIsByteSlice(cg, expr) {
-        nullCheck := nextReg(cg)
-        emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{nullCheck, target})
-        safePtr := nextReg(cg)
-        emptyStr := emitStringLiteral(cg, "")
-        emitfmt(cg, "  %s = select i1 %s, i8* %s, i8* %s\n", []string{safePtr, nullCheck, emptyStr, target})
         r := nextReg(cg)
-        emitfmt(cg, "  %s = call i64 @strlen(i8* %s)\n", []string{r, safePtr})
+        emitfmt(cg, "  %s = call i64 @Skink_str_len(i8* %s)\n", []string{r, target})
         r2 := nextReg(cg)
         emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{r2, r})
         return r2
@@ -11725,8 +11739,8 @@ fn i64Operand(cg: *CodeGen, op32: string) -> string {
 // element index `a[i]` — unchecked indexing is silent UB
 // (comp_error.md #78). Slice-typed targets are checked via
 // Skink_slice_len; plain strings via Skink_str_len (O(1) for RC strings —
-// the header size field at payload-8 — so per-char loops stay linear;
-// strlen only for literals/foreign NUL-terminated text). Previously
+// the logical length is kept in the RC registry — so per-char loops stay
+// linear; strlen only for foreign NUL-terminated text). Previously
 // strings were unchecked: `s[i]` read past the allocation (info leak)
 // and `s[i] = c` wrote past it (heap corruption) (comp_error.md #149).
 // Reads are bounded by the allocation length (len+1: the NUL terminator
@@ -11775,13 +11789,37 @@ fn emitIndexBoundsCheck(cg: *CodeGen, targetExpr: ast.Expr, target: string, left
             lenReg = plusOne
         }
     }
-    // Skink_bounds_check takes i32 params; coerce the index and length.
+    // Coerce the index and length to the i32 domain used by the check.
     lo := emitIndexAsI32(cg, idxReg, idxExpr)
     hi := nextReg(cg)
     emitfmt(cg, "  %s = add i32 %s, 1\n", []string{hi, lo})
     len32 := nextReg(cg)
     emitfmt(cg, "  %s = trunc i64 %s to i32\n", []string{len32, lenReg})
-    emitfmt(cg, "  call void @Skink_bounds_check(i32 %s, i32 %s, i32 %s)\n", []string{lo, hi, len32})
+
+    // Inline the success-path comparisons and keep only the panic in a cold
+    // block. An opaque Skink_bounds_check call costs roughly 20 ns per
+    // element even when LLVM has optimized everything around it, and its
+    // unknown memory effects prevent len/data from being loop-invariant in
+    // read-only scans (comp_error.md #188). Exposing the comparisons lets
+    // LLVM prove the canonical `for i < len(a) { a[i] }` check redundant;
+    // invalid indexes still take exactly the same runtime panic path.
+    badLo := nextReg(cg)
+    emitfmt(cg, "  %s = icmp slt i32 %s, 0\n", []string{badLo, lo})
+    badOrder := nextReg(cg)
+    emitfmt(cg, "  %s = icmp slt i32 %s, %s\n", []string{badOrder, hi, lo})
+    badHi := nextReg(cg)
+    emitfmt(cg, "  %s = icmp sgt i32 %s, %s\n", []string{badHi, hi, len32})
+    badLoOrder := nextReg(cg)
+    emitfmt(cg, "  %s = or i1 %s, %s\n", []string{badLoOrder, badLo, badOrder})
+    bad := nextReg(cg)
+    emitfmt(cg, "  %s = or i1 %s, %s\n", []string{bad, badLoOrder, badHi})
+    failLabel := nextLabel(cg)
+    okLabel := nextLabel(cg)
+    emitCondBranch(cg, bad, failLabel, okLabel)
+    emitLabel(cg, failLabel)
+    emitln(cg, "  call void @Skink_bounds_fail()")
+    emitln(cg, "  unreachable")
+    emitLabel(cg, okLabel)
 }
 
 // emitIndexExpr emits an index access expression (arr[i], m[key], s[i]).
@@ -12235,7 +12273,7 @@ fn emitSliceExpr(cg: *CodeGen, e: ast.Expr) -> string {
     // array-slice path (length at offset -8).
     if str.Equal(targetType, "i8*") && !exprIsByteSlice(cg, e.sliceTarget[0]) {
         // Compute the source length — Skink_str_len is O(1) for RC
-        // strings (payload-8 size field) and strlen for literals.
+        // strings (logical RC length) and registered-literal/foreign fallback.
         srcLen := nextReg(cg)
         emitfmt(cg, "  %s = call i64 @Skink_str_len(i8* %s)\n", []string{srcLen, target})
         srcLen32 := nextReg(cg)
@@ -12250,7 +12288,7 @@ fn emitSliceExpr(cg: *CodeGen, e: ast.Expr) -> string {
             lowVal = emitIndexAsI32(cg, emitExpression(cg, e.sliceLow[0]), e.sliceLow[0])
         }
 
-        // Determine high (default = strlen)
+        // Determine high (default = logical source length)
         highVal := srcLen32
         if len(e.sliceHigh) > 0 {
             highVal = emitIndexAsI32(cg, emitExpression(cg, e.sliceHigh[0]), e.sliceHigh[0])
@@ -17409,17 +17447,28 @@ fn dirNameCG(p: string) -> string {
     return str.Substr(p, 0, idx)
 }
 
+// boundedCStringLenCG finds a NUL terminator written by a C API within
+// the first max bytes of a writable string buffer.
+fn boundedCStringLenCG(buf: string, max: int) -> int {
+    n := 0
+    for n < max && buf[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
 // canonicalPathCG returns the canonical absolute form of p via realpath,
-// or "" when the path cannot be resolved. Skink strings are writable
-// byte buffers, so a 4096-padded string serves as the resolved buffer
-// (PATH_MAX).
+// or "" when the path cannot be resolved. The fixed-size writable buffer is
+// copied into an exact-length string before use; otherwise spare capacity
+// becomes the path's logical length (comp_error.md #188).
 fn canonicalPathCG(p: string) -> string {
     buf := str.Repeat(" ", 4096)
     r := realpath(p, buf)
     if int64(r) == 0 {
         return ""
     }
-    return r
+    n := boundedCStringLenCG(buf, 4096)
+    return str.Substr(buf, 0, n)
 }
 
 // joinPathCG joins two path segments with a single slash.
@@ -17591,6 +17640,28 @@ fn isStringSliceAstType(t: ast.Type) -> bool {
     return e.kind == ast.TY_NAMED && str.Equal(e.name, "string")
 }
 
+// emitStringLiteralCtor emits a module-local static constructor that
+// registers every string literal's compile-time logical length. It is called
+// only after all bodies that can create literals (including generated global
+// initializers) have been emitted.
+fn emitStringLiteralCtor(cg: *CodeGen) {
+    if len(cg.stringLitNames) == 0 {
+        return
+    }
+    emitHeader(cg, "@llvm.global_ctors = appending global [1 x { i32, void ()*, i8* }] [{ i32, void ()*, i8* } { i32 65535, void ()* @_skink_strlit_init, i8* null }]\n")
+    emitln(cg, "define private void @_skink_strlit_init() {\n")
+    emitln(cg, "entry:\n")
+    i := 0
+    for i < len(cg.stringLitNames) {
+        litLen := cg.stringLitLens[i]
+        arrLen := strconv.Itoa(litLen + 1)
+        emitfmt(cg, "  call void @Skink_strlit_register(i8* getelementptr inbounds ([%s x i8], [%s x i8]* %s, i64 0, i64 0), i64 %s)\n", []string{arrLen, arrLen, cg.stringLitNames[i], strconv.Itoa(litLen)})
+        i = i + 1
+    }
+    emitln(cg, "  ret void\n")
+    emitln(cg, "}\n")
+}
+
 // emitRuntimeMain emits the C entry point that initialises the runtime
 // (argc/argv capture, panic handler setup) and invokes the user's main,
 // forwarding argv when main declares the single []string parameter form
@@ -17628,6 +17699,9 @@ fn emitRuntimeMain(cg: *CodeGen, decls: []ast.Stmt) {
         i = i + 1
     }
     if !mainFound {
+        // A separately linked library still needs its literals registered;
+        // its private constructor is merged through llvm.global_ctors.
+        emitStringLiteralCtor(cg)
         // Library module (no main): emit forward declarations for the runtime
         // helpers so that extern references to them verify as valid IR. When
         // this module is linked into a program that has a main, the actual
@@ -17751,6 +17825,11 @@ fn emitRuntimeMain(cg: *CodeGen, decls: []ast.Stmt) {
     // from anywhere, including module-level init code.
     emitEmbedTables(cg)
 
+    // Register compile-time string literal lengths through a module-local
+    // static constructor. This must be emitted after global initializer
+    // generation because those initializers may themselves create literals.
+    emitStringLiteralCtor(cg)
+
     // Emit C entry point
     emitln(cg, "define i32 @main(i32 %argc, i8** %argv) {\n")
     emitln(cg, "entry:\n")
@@ -17817,10 +17896,23 @@ fn emitRuntimeDecls(cg: *CodeGen) {
     emitHeader(cg, "declare void @Skink_array_dtor_sized(i8*, i64, i8*)\n")
     emitHeader(cg, "declare i64 @Skink_rc_count(i8*)\n")
     emitHeader(cg, "declare i8* @Skink_slice_ensure(i8*, i64)\n")
-    emitHeader(cg, "declare i64 @Skink_slice_len(i8*)\n")
-    emitHeader(cg, "declare i64 @Skink_str_len(i8*)\n")
+    // Slice headers are mutable through append, so these are readonly
+    // rather than readnone: LLVM may hoist them only across code that cannot
+    // write memory. In read-only element loops the inlined bounds branch is
+    // provably cold/dead, permitting that hoisting without making append
+    // semantics incorrect.
+    emitHeader(cg, "declare i64 @Skink_slice_len(i8*) readonly nounwind willreturn\n")
+    // String length reads memory (the RC registry, literal registry, or
+    // foreign NUL-terminated bytes) but never writes user-visible state.
+    // readonly — not readnone — is the truthful annotation: raw byte stores
+    // and Skink_str_set_len remain optimization barriers where they can
+    // affect the result, while read-only loops still allow LICM/vectorizer
+    // hoisting after the bounds check is exposed inline (comp_error.md #188).
+    emitHeader(cg, "declare i64 @Skink_str_len(i8*) readonly nounwind willreturn\n")
+    emitHeader(cg, "declare i64 @Skink_string_length(i8*) readonly nounwind willreturn\n")
+    emitHeader(cg, "declare void @Skink_strlit_register(i8*, i64)\n")
     emitHeader(cg, "declare i64 @Skink_slice_cap(i8*)\n")
-    emitHeader(cg, "declare i8* @Skink_slice_data(i8*)\n")
+    emitHeader(cg, "declare i8* @Skink_slice_data(i8*) readonly nounwind willreturn\n")
     emitHeader(cg, "declare i8* @Skink_slice_base(i8*)\n")
     emitHeader(cg, "declare i8* @Skink_slice_hdr(i8*, i64, i64, i8*)\n")
     emitHeader(cg, "declare i8* @Skink_slice_sub(i8*, i64, i64, i64)\n")
@@ -17839,8 +17931,9 @@ fn emitRuntimeDecls(cg: *CodeGen) {
     // be hashed/compared with strcmp (#141).
     emitHeader(cg, "declare i32 @reflect_equals(i8*, i8*, i8*)\n")
     emitHeader(cg, "declare i32 @reflect_hash(i8*, i8*)\n")
-    emitHeader(cg, "declare void @Skink_panic(i8*)\n")
+    emitHeader(cg, "declare void @Skink_panic(i8*) noreturn\n")
     emitHeader(cg, "declare void @Skink_bounds_check(i32, i32, i32)\n")
+    emitHeader(cg, "declare void @Skink_bounds_fail() noreturn\n")
     emitHeader(cg, "declare i32 @setjmp(i8*) returns_twice\n")
     emitHeader(cg, "declare i8* @Skink_panic_acquire()\n")
     emitHeader(cg, "declare void @Skink_panic_commit()\n")
@@ -17878,8 +17971,9 @@ fn emitRuntimeDecls(cg: *CodeGen) {
         "Skink_rc_count", "Skink_slice_ensure",
         "Skink_slice_len", "Skink_slice_cap", "Skink_slice_data",
         "Skink_slice_base", "Skink_slice_hdr", "Skink_slice_sub",
+        "Skink_str_len", "Skink_string_length", "Skink_strlit_register",
         "Skink_str_from_slice", "Skink_arr_count", "Skink_rc_capacity",
-        "Skink_panic", "Skink_bounds_check", "setjmp",
+        "Skink_panic", "Skink_bounds_check", "Skink_bounds_fail", "setjmp",
         "Skink_panic_acquire", "Skink_panic_commit",
         "Skink_panic_push_handler", "Skink_panic_pop_handler",
         "Skink_panic_pending", "Skink_panic_recover", "Skink_panic_reraise",

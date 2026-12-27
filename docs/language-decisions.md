@@ -95,13 +95,29 @@ OS-entropy backed. Anything security-sensitive must use
 
 ## Binary data is `[]uint8`, not string
 
-Skink strings are NUL-terminated text carriers. Embedded NUL bytes are
-rejected in string literals and string builders because every text
-operation treats NUL as the end of the value. Binary data must use
-`[]uint8` and the explicit-length APIs in `std/binary`, `std/fs`, and
-`std/io` (`ReadAllBytes`, `WriteAllBytes`, Reader/Writer byte variants).
+Skink strings are NUL-terminated text carriers, but their language-level
+length is explicit logical length rather than a rescan of bytes: RC-managed
+strings record it in the runtime and compiled literals register their
+compile-time length at startup. This makes indexing loops linear and keeps
+a string's length stable even if a low-level byte store writes a NUL byte
+inside it. NUL is still rejected in string literals/builders and still
+terminates text at foreign C boundaries. Binary data must use `[]uint8`
+and the explicit-length APIs in `std/binary`, `std/fs`, and `std/io`
+(`ReadAllBytes`, `WriteAllBytes`, Reader/Writer byte variants).
 `binary.RawString` exists only as a carrier pointer for explicit-length
-C/file APIs; its string length is not meaningful for binary data.
+C/file APIs. Its logical string length normally equals the copied byte
+count, but the value is still not semantic text when it contains NUL or
+non-text bytes; keep the byte slice length authoritative. Foreign C strings
+without Skink length metadata remain NUL-discovered and must not be treated
+as authoritative binary containers.
+
+Because logical length is no longer merely allocation size in effect, any
+RC-managed capacity-backed buffer whose current contents are shorter than its
+allocation must publish the exact length with `Skink_str_set_len` before the
+buffer is exposed as a string. Reallocating such a buffer preserves the
+logical length across growth and clamps/reterminates it if the allocation
+shrinks; builders, filtered decoders, and network body assembly republish
+their exact length after appending or completion.
 
 ## Memory management: RC, cycles, and weak references
 

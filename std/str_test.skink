@@ -31,6 +31,79 @@ pub fn TestLen() {
     }
 }
 
+// TestLogicalLengthStableAfterByteStore guards comp_error.md #188's logical
+// string-length model: a low-level byte store may write a NUL into mutable
+// string storage, but it must not change the string value's length. The
+// literal case also proves startup literal registration is active; before
+// that fix both queries fell back to strlen and returned 0 here.
+pub fn TestLogicalLengthStableAfterByteStore() {
+    lit := "abc"
+    lit[0] = 0
+    testing.AssertEqualInt(3, len(lit), "literal logical length after NUL byte store")
+    testing.AssertEqualInt(3, str.Len(lit), "str.Len literal logical length after NUL byte store")
+
+    rc := str.Concat("abc", "")
+    rc[0] = 0
+    testing.AssertEqualInt(3, len(rc), "RC string logical length after NUL byte store")
+    testing.AssertEqualInt(3, str.Len(rc), "str.Len RC logical length after NUL byte store")
+}
+
+// TestZeroValueBuilder guards comp_error.md #188's logical-length invariant
+// for the supported zero-value builder form: lazily allocated storage must
+// be RC-managed so Write can publish its logical length.
+pub fn TestZeroValueBuilder() {
+    var b str.Builder
+    b.Write("abc")
+    b.WriteByte(100)
+    testing.AssertEqualString("abcd", b.String(), "zero-value builder contents")
+    testing.AssertEqualInt(4, str.Len(b.String()), "zero-value builder length")
+}
+
+// TestBuilderValueLogicalLength guards comp_error.md #188's string-length
+// invariant: a Builder allocation has spare capacity, but BuilderValue must
+// still report the logical text length through both builtin len() and
+// str.Len — before, during, and after geometric buffer growth.
+pub fn TestBuilderValueLogicalLength() {
+    b := str.NewBuilder(64)
+    b.Write("abc")
+    v := str.BuilderValue(b)
+    testing.AssertEqualInt(3, len(v), "builder spare capacity is not logical length")
+    testing.AssertEqualInt(3, str.Len(v), "str.Len builder spare capacity is not logical length")
+
+    b.Write(str.Repeat("x", 57))
+    b.Write("abcd")
+    grown := str.BuilderValue(b)
+    testing.AssertEqualInt(64, len(grown), "grown builder preserves logical length")
+    testing.AssertEqualInt(64, str.Len(grown), "str.Len grown builder preserves logical length")
+
+    b.Reset()
+    reset := str.BuilderValue(b)
+    testing.AssertEqualInt(0, len(reset), "reset builder logical length")
+    testing.AssertEqualInt(0, str.Len(reset), "str.Len reset builder logical length")
+}
+
+// TestBuilderValueAliasingAndTake guards comp_error.md #188 while preserving
+// BuilderValue's documented no-copy aliasing contract. Spare capacity must
+// not become visible length, but a later builder write is an aliased mutation
+// of the same backing string and must be reflected in len(v). Take, unlike
+// the aliasing view, disconnects the builder from that backing store.
+pub fn TestBuilderValueAliasingAndTake() {
+    b := str.NewBuilder(8)
+    b.Write("abc")
+    v := str.BuilderValue(b)
+    testing.AssertEqualInt(3, len(v), "BuilderValue initial logical length")
+    b.Write("d")
+    testing.AssertEqualInt(4, len(v), "BuilderValue aliases later logical-length growth")
+    testing.AssertEqualInt(4, str.Len(v), "str.Len observes aliased builder growth")
+    testing.AssertEqualInt(100, v[3], "BuilderValue aliases later bytes")
+
+    taken := b.Take()
+    testing.AssertEqualInt(4, len(taken), "Builder.Take preserves current length")
+    b.Write("xy")
+    testing.AssertEqualInt(4, len(taken), "Builder.Take result is disconnected")
+    testing.AssertEqualInt(2, str.LenBuilder(b), "Builder.Take resets receiver")
+}
+
 // TestEqual checks equality comparison for same, different, and empty strings.
 pub fn TestEqual() {
     if str.Equal("a", "a") == false {

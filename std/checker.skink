@@ -48,16 +48,30 @@ fn ckDirName(p: string) -> string {
     return str.Substr(p, 0, idx)
 }
 
+// ckBoundedCStringLen finds a NUL terminator written by a C API within
+// the first max bytes of a writable string buffer. The buffer's logical
+// Skink length is its allocation length, so strlen-style discovery is still
+// required at the foreign-call boundary.
+fn ckBoundedCStringLen(buf: string, max: int) -> int {
+    n := 0
+    for n < max && buf[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
 // ckCanonical returns the canonical absolute form of p via realpath, or
-// "" when the path cannot be resolved. The 4096-byte buffer serves as
-// the resolved buffer (PATH_MAX).
+// "" when the path cannot be resolved. The fixed-size writable buffer is
+// copied into an exact-length string before use; otherwise the spare
+// capacity would become the path's logical length (comp_error.md #188).
 fn ckCanonical(p: string) -> string {
     buf := str.Repeat(" ", 4096)
     r := realpath(p, buf)
     if int64(r) == 0 {
         return ""
     }
-    return r
+    n := ckBoundedCStringLen(buf, 4096)
+    return str.Substr(buf, 0, n)
 }
 
 // ckJoin joins two path segments with a single slash.

@@ -18,6 +18,9 @@
 module compiler_regress_test
 
 import "testing"
+import "std/os"
+import "std/io"
+import "std/str"
 
 // === Numeric literal fixes (B1/B17) ===
 
@@ -325,4 +328,122 @@ pub fn TestSliceBoundsOk() {
     testing.AssertEqualInt(2, len(sub), "string slice")
     arr := []int{1, 2, 3}
     testing.AssertEqualInt(2, arr[1], "index still works")
+}
+
+
+// TestSliceLoopCodegen verifies the second half of comp_error.md #188:
+// slice indexing exposes bounds comparisons inline (instead of hiding them
+// inside an opaque per-element runtime call) and marks slice header accessors
+// readonly/willreturn. Together those annotations let LLVM hoist header
+// reads in read-only scans and vectorize them while still re-evaluating len
+// correctly across append mutation.
+pub fn TestSliceLoopCodegen() {
+    path := "/tmp/compiler_regress_slice_loop.skink"
+    src := "module main\n\n" +
+        "fn scan(a: []int) -> int {\n" +
+        "    hits := 0\n" +
+        "    for i := 0; i < len(a); i = i + 1 {\n" +
+        "        if a[i] == 84 {\n" +
+        "            hits = hits + 1\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return hits\n" +
+        "}\n\n" +
+        "pub fn main() -> int {\n" +
+        "    a := []int{84, 1, 84}\n" +
+        "    return scan(a)\n" +
+        "}\n"
+    io.WriteFile(path, src)
+
+    args := []string{crCompilerBin(), "-emit-ll", path}
+    ir, rc := os.ExecWithOutput(args)
+    testing.AssertEqualInt(0, rc, "emit LLVM IR for slice loop")
+    testing.AssertTrue(str.Contains(ir, "declare i64 @Skink_slice_len(i8*) readonly nounwind willreturn"), "slice length must be readonly/willreturn for loop hoisting")
+    testing.AssertTrue(str.Contains(ir, "declare i8* @Skink_slice_data(i8*) readonly nounwind willreturn"), "slice data must be readonly/willreturn for loop hoisting")
+    testing.AssertTrue(str.Contains(ir, "call void @Skink_bounds_fail()"), "slice indexing should use an inline check with a cold failure call")
+    testing.AssertFalse(str.Contains(ir, "call void @Skink_bounds_check(i32"), "hot indexing must not use the opaque per-element bounds-call")
+}
+
+// TestSliceAppendLenReevaluated guards the correctness boundary of the
+// readonly slice-length annotation: append can mutate a slice header, so
+// len(a) must be re-evaluated when the loop body appends. If the annotation
+// were incorrectly strengthened to readnone, this loop would either not
+// terminate or terminate with the wrong length.
+pub fn TestSliceAppendLenReevaluated() {
+    a := []int{1}
+    for len(a) < 4 {
+        a = append(a, len(a) + 1)
+    }
+    testing.AssertEqualInt(4, len(a), "append-mutated slice length")
+    testing.AssertEqualInt(1, a[0], "append-mutated slice element 0")
+    testing.AssertEqualInt(2, a[1], "append-mutated slice element 1")
+    testing.AssertEqualInt(3, a[2], "append-mutated slice element 2")
+    testing.AssertEqualInt(4, a[3], "append-mutated slice element 3")
+}
+
+// === String indexing loop length codegen (comp_error.md #188) ===
+
+// crCompilerBin returns the compiler binary used by the test harness.
+fn crCompilerBin() -> string {
+    b := os.Getenv("SKINK_BIN")
+    if str.Len(b) > 0 {
+        return b
+    }
+    return "./skink"
+}
+
+// TestStringByteLoopLenCodegen verifies that len(string) in a byte-indexing
+// loop is emitted through the constant-time runtime length operation rather
+// than a per-iteration strlen call. This is an IR-level regression test for
+// comp_error.md #188: the old emitter made `for i < len(s) { s[i] ... }`
+// quadratic by rescanning the whole string once per byte.
+pub fn TestStringByteLoopLenCodegen() {
+    path := "/tmp/compiler_regress_string_len_loop.skink"
+    src := "module main\n\n" +
+        "import \"std/str\"\n\n" +
+        "fn scan(s: string) -> int {\n" +
+        "    hits := 0\n" +
+        "    if str.Len(s) < 0 {\n" +
+        "        return -1\n" +
+        "    }\n" +
+        "    for i := 0; i < len(s); i = i + 1 {\n" +
+        "        if s[i] == 84 {\n" +
+        "            hits = hits + 1\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return hits\n" +
+        "}\n\n" +
+        "pub fn main() -> int {\n" +
+        "    return scan(\"TT\")\n" +
+        "}\n"
+    io.WriteFile(path, src)
+
+    args := []string{crCompilerBin(), "-emit-ll", path}
+    ir, rc := os.ExecWithOutput(args)
+    testing.AssertEqualInt(0, rc, "emit LLVM IR for string byte loop")
+    testing.AssertTrue(str.Contains(ir, "declare i64 @Skink_str_len(i8*) readonly nounwind willreturn"), "str length must be marked readonly/willreturn so LLVM can hoist it from read-only byte loops")
+    testing.AssertTrue(str.Contains(ir, "declare i64 @Skink_string_length(i8*) readonly nounwind willreturn"), "str.Len runtime shim must be marked readonly/willreturn")
+    testing.AssertTrue(str.Contains(ir, "@llvm.global_ctors"), "string literal lengths must be registered by a module constructor")
+    testing.AssertTrue(str.Contains(ir, "call void @Skink_strlit_register"), "string literal lengths must be registered before user code")
+
+    // Inspect only the scan body: unrelated string routines may legitimately
+    // use strlen for concatenation or foreign-text interoperability.
+    scanStart := str.IndexOf(ir, "define i32 @scan(")
+    testing.AssertTrue(scanStart >= 0, "emitted IR must include scan")
+    scanRest := str.Substr(ir, scanStart, str.Len(ir) - scanStart)
+    scanEnd := str.IndexOf(scanRest, "\ndefine ")
+    testing.AssertTrue(scanEnd > 0, "scan body must be delimited")
+    scanBody := str.Substr(scanRest, 0, scanEnd)
+    testing.AssertFalse(str.Contains(scanBody, "call i64 @strlen"), "len(string) loop condition must not call strlen per iteration")
+    testing.AssertTrue(str.Contains(scanBody, "call i64 @Skink_str_len"), "string indexing should use the runtime length operation")
+
+    // str.Len is the stdlib spelling of the same operation used throughout
+    // scanners and parsers.
+    start := str.IndexOf(ir, "define i32 @str.Len(")
+    testing.AssertTrue(start >= 0, "emitted IR must include str.Len")
+    rest := str.Substr(ir, start, str.Len(ir) - start)
+    end := str.IndexOf(rest, "\ndefine ")
+    testing.AssertTrue(end > 0, "str.Len body must be delimited")
+    body := str.Substr(rest, 0, end)
+    testing.AssertTrue(str.Contains(body, "call i64 @Skink_string_length"), "str.Len must use the constant-time runtime length operation for managed strings")
 }
