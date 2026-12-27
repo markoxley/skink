@@ -853,3 +853,36 @@ pub fn TestStructInt64Field() {
         Errorf("minInt64 struct field should round-trip exactly")
     }
 }
+
+
+// TestMarshalEscapesAndNestedExact guards the direct builder renderer:
+// escaped bytes, nested arrays/objects, and exact integer lexemes must be
+// emitted in order without extra whitespace or missing separators.
+pub fn TestMarshalEscapesAndNestedExact() {
+    arr := [json.FromString("a\n\t\"q\\"), json.FromInt64(int64(9007199254740993)), json.FromBool(false)]
+    inner := json.FromArray(arr)
+    keys := ["nested", "empty"]
+    emptyArr := []json.Value{}
+    vals := [inner, json.FromArray(emptyArr)]
+    obj := json.FromObject(keys, vals)
+    got := json.MarshalValue(obj)
+    want := "{\"nested\":[\"a\\n\\t\\\"q\\\\\",9007199254740993,false],\"empty\":[]}"
+    if got != want {
+        Errorf("marshal nested exact output mismatch: " + got)
+    }
+}
+
+// TestMarshalEntriesExactOutput guards the one-builder legacy entry renderer
+// for empty input, escaping in keys and values, separators, and exact length.
+pub fn TestMarshalEntriesExactOutput() {
+    keys := ["a\n", "b"]
+    vals := ["x\"y", ""]
+    got := json.MarshalEntries(keys, vals, 2)
+    want := "{\"a\\n\":\"x\\\"y\",\"b\":\"\"}"
+    if got != want {
+        Errorf("MarshalEntries exact output mismatch: " + got)
+    }
+    if str.Len(got) != str.Len(want) {
+        Errorf("MarshalEntries exact length mismatch")
+    }
+}

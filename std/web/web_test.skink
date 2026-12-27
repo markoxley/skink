@@ -84,6 +84,24 @@ pub fn TestTmplExecute() {
     }
 }
 
+// TestTmplSimpleFastPathRepeated covers parse-time extraction of literal
+// ranges and variable keys: repeated renders must use the predecoded keys
+// while preserving whitespace trimming, escaping, adjacent variables, and
+// literal byte order.
+pub fn TestTmplSimpleFastPathRepeated() {
+    t, _ := tmpl.Parse("A{{ .name }}{{.mode}}Z{{.missing}}!")
+    data := make(map[string]string)
+    data["name"] = "<Ada>"
+    data["mode"] = "&fast"
+    want := "A&lt;Ada&gt;&amp;fastZ!"
+    for i := 0; i < 3; i = i + 1 {
+        rendered, err := tmpl.Execute(t, data)
+        if err.message != "" || rendered != want {
+            Errorf("simple fast-path render mismatch: " + rendered)
+        }
+    }
+}
+
 // TestTmplIf checks conditional blocks. Guards the regression where
 // executeImpl advanced only past "{{" of {{end}}, leaking "end}}" into
 // the rendered output.
@@ -202,5 +220,37 @@ pub fn TestURLDecodeNulRejected() {
     }
     if str.Len(d) != 6 {
         Errorf("URLDecode of /a%%00b should pass through unchanged")
+    }
+}
+
+
+// TestTmplNestedEscapeAndMalformed guards the direct-range renderer: nested
+// if/range blocks execute in place, all HTML-sensitive bytes are escaped,
+// unknown tags remain visible, and malformed templates still fail closed.
+pub fn TestTmplNestedEscapeAndMalformed() {
+    t, _ := tmpl.Parse("A{{if .show}}<{{range .items}}{{.x}}:{{.$}};{{end}}>{{else}}no{{end}}Z")
+    data := make(map[string]string)
+    data["show"] = "1"
+    data["items"] = "a,b"
+    data["x"] = "<&\""
+    rendered, err := tmpl.Execute(t, data)
+    if err.message != "" {
+        Errorf("nested template should execute: " + err.message)
+    }
+    want := "A<&lt;&amp;&quot;:a;&lt;&amp;&quot;:b;>Z"
+    if rendered != want {
+        Errorf("nested escaped render mismatch: " + rendered)
+    }
+
+    ut, _ := tmpl.Parse("x{{wat}}y")
+    unknown, uerr := tmpl.Execute(ut, data)
+    if uerr.message != "" || unknown != "x{{wat}}y" {
+        Errorf("unknown template tag behavior changed")
+    }
+
+    bad, _ := tmpl.Parse("{{if .show}}missing")
+    _, berr := tmpl.Execute(bad, data)
+    if berr.message == "" {
+        Errorf("missing end tag must return an error")
     }
 }

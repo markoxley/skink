@@ -292,3 +292,40 @@ pub fn TestHasPrefixAlias() {
     testing.AssertTrue(str.HasPrefix("hello", ""), "empty prefix")
     testing.AssertTrue(!str.HasPrefix("", "x"), "empty string non-empty prefix")
 }
+
+
+// TestSplitJoinReplaceExactOutput guards the exact-size allocation and
+// pre-sized slice implementations. It covers adjacent/trailing separators,
+// shrinking and expanding replacements, empty replacements, and joined
+// output length/content rather than only the simple happy path.
+pub fn TestSplitJoinReplaceExactOutput() {
+    parts := str.Split(",alpha,,omega,", ",")
+    testing.AssertEqualInt(5, len(parts), "split field count")
+    testing.AssertEqualString("", parts[0], "split leading empty field")
+    testing.AssertEqualString("alpha", parts[1], "split first field")
+    testing.AssertEqualString("", parts[2], "split adjacent empty field")
+    testing.AssertEqualString("omega", parts[3], "split final nonempty field")
+    testing.AssertEqualString("", parts[4], "split trailing empty field")
+
+    joined := str.Join(parts, "|")
+    testing.AssertEqualString("|alpha||omega|", joined, "join exact output")
+    testing.AssertEqualInt(14, len(joined), "join logical length")
+
+    testing.AssertEqualString("x;;x", str.Replace("x,,x", ",", ";"), "replace same length")
+    testing.AssertEqualString("xx", str.Replace("x,,x", ",", ""), "replace shrinking output")
+    testing.AssertEqualString("x<><>x", str.Replace("x,,x", ",", "<>"), "replace expanding output")
+    testing.AssertEqualString("abc", str.Replace("abc", "z", "q"), "replace without match")
+}
+
+
+// TestBuilderWriteRange guards the no-intermediate substring copy path used
+// by serializers and template rendering: exact byte ranges are appended in
+// order, empty ranges are no-ops, and logical length remains visible.
+pub fn TestBuilderWriteRange() {
+    b := str.NewBuilder(4)
+    b.WriteRange("--alpha--omega--", 2, 5)
+    b.WriteRange("--alpha--omega--", 9, 5)
+    b.WriteRange("x", 1, 0)
+    testing.AssertEqualString("alphaomega", b.String(), "WriteRange contents")
+    testing.AssertEqualInt(10, len(b.String()), "WriteRange logical length")
+}

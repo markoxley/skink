@@ -21,6 +21,13 @@ import "std/errors"
 import "std/strconv"
 import "std/reflect"
 import "std/base64"
+import "std/libc"
+
+extern fn Skink_mem_alloc(size: int64) -> string
+extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
+extern fn Skink_str_set_len(ptr: string, len: int64) -> int
+extern fn Skink_json_escape_write(dst: string, src: string, len: int64) -> int64
+extern fn Skink_json_escape_len(src: string, len: int64) -> int64
 
 // Value is a dynamic JSON value that can represent any JSON type.
 // Use the kind field (0=null, 1=bool, 2=number, 3=string, 4=array, 5=object)
@@ -412,16 +419,31 @@ pub fn MarshalValue(v: Value) -> string {
     return marshalValueInternal(v)
 }
 
-// marshalValueInternal dispatches serialization by Value kind.
+// marshalValueInternal dispatches serialization by Value kind. The public
+// string-returning shape is retained for internal compatibility, but the
+// implementation renders into one builder rather than concatenating nested
+// fragments into increasingly large intermediate strings.
 fn marshalValueInternal(v: Value) -> string {
+    b := str.NewBuilder(64)
+    marshalValueInto(v, &b)
+    return str.BuilderTake(&b)
+}
+
+// marshalValueInto writes v directly to out. Recursion appends nested arrays
+// and objects in place, so each byte is copied only when it enters the final
+// output buffer rather than once per tree level.
+fn marshalValueInto(v: Value, out: *str.Builder) {
     if v.kind == 0 {
-        return "null"
+        str.Write(out, "null")
+        return
     }
     if v.kind == 1 {
         if v.boolVal {
-            return "true"
+            str.Write(out, "true")
+        } else {
+            str.Write(out, "false")
         }
-        return "false"
+        return
     }
     if v.kind == 2 {
         // Integer lexemes (parsed integer source text or FromInt64
@@ -430,83 +452,124 @@ fn marshalValueInternal(v: Value) -> string {
         // and lexeme-less numbers go through shortest-round-trip float
         // formatting.
         if isIntegerLexeme(v.numRaw) {
-            return v.numRaw
+            str.Write(out, v.numRaw)
+        } else {
+            str.Write(out, floatToString(v.numVal))
         }
-        return floatToString(v.numVal)
+        return
     }
     if v.kind == 3 {
-        return escapeString(v.strVal)
+        writeEscapedString(out, v.strVal)
+        return
     }
     if v.kind == 4 {
-        return marshalArray(v.arr)
+        marshalArrayInto(v.arr, out)
+        return
     }
     if v.kind == 5 {
-        return marshalObject(v.objKeys, v.objVals)
+        marshalObjectInto(v.objKeys, v.objVals, out)
+        return
     }
     // Unknown kind; default to null
-    return "null"
+    str.Write(out, "null")
 }
 
 // marshalArray serializes a slice of Values as a JSON array string.
 fn marshalArray(arr: []Value) -> string {
-    res := "["
+    b := str.NewBuilder(32)
+    marshalArrayInto(arr, &b)
+    return str.BuilderTake(&b)
+}
+
+// marshalArrayInto writes arr as a JSON array directly to out.
+fn marshalArrayInto(arr: []Value, out: *str.Builder) {
+    str.Write(out, "[")
     n := len(arr)
     for i := 0; i < n; i = i + 1 {
         if i > 0 {
             // Separate elements with a comma
-            res = str.Concat(res, ",")
+            str.Write(out, ",")
         }
-        res = str.Concat(res, marshalValueInternal(arr[i]))
+        marshalValueInto(arr[i], out)
     }
-    res = str.Concat(res, "]")
-    return res
+    str.Write(out, "]")
 }
 
 // marshalObject serializes parallel key/value slices as a JSON object string.
 fn marshalObject(keys: []string, vals: []Value) -> string {
-    res := "{"
+    b := str.NewBuilder(32)
+    marshalObjectInto(keys, vals, &b)
+    return str.BuilderTake(&b)
+}
+
+// marshalObjectInto writes parallel key/value slices as a JSON object
+// directly to out.
+fn marshalObjectInto(keys: []string, vals: []Value, out: *str.Builder) {
+    str.Write(out, "{")
     n := len(keys)
     for i := 0; i < n; i = i + 1 {
         if i > 0 {
             // Separate pairs with a comma
-            res = str.Concat(res, ",")
+            str.Write(out, ",")
         }
-        res = str.Concat(res, escapeString(keys[i]))
-        res = str.Concat(res, ":")
-        res = str.Concat(res, marshalValueInternal(vals[i]))
+        writeEscapedString(out, keys[i])
+        str.Write(out, ":")
+        marshalValueInto(vals[i], out)
     }
-    res = str.Concat(res, "}")
-    return res
+    str.Write(out, "}")
 }
 
 // escapeString wraps s in double quotes and escapes special characters
 // per the JSON specification (RFC 8259).
 fn escapeString(s: string) -> string {
-    res := "\""
+    b := str.NewBuilder(str.Len(s) + 2)
+    writeEscapedString(&b, s)
+    return str.BuilderTake(&b)
+}
+
+// writeEscapedString writes a quoted JSON string directly to out. Runs of
+// unescaped bytes are copied as ranges; the former implementation appended
+// one-character substrings and recopied the growing result for every byte.
+fn writeEscapedString(out: *str.Builder, s: string) {
+    str.Write(out, "\"")
     n := str.Len(s)
+    runStart := 0
     for i := 0; i < n; i = i + 1 {
         c := s[i]
-        if c == 34 { // \"
-            res = str.Concat(res, "\\\"")
-        } else if c == 92 { // \
-            res = str.Concat(res, "\\\\")
-        } else if c == 8 { // \b
-            res = str.Concat(res, "\\b")
-        } else if c == 12 { // \f
-            res = str.Concat(res, "\\f")
-        } else if c == 10 { // \n
-            res = str.Concat(res, "\\n")
-        } else if c == 13 { // \r
-            res = str.Concat(res, "\\r")
-        } else if c == 9 { // \t
-            res = str.Concat(res, "\\t")
-        } else {
-            // Pass through printable characters unchanged
-            res = str.Concat(res, str.Substr(s, i, 1))
+        entity := ""
+        // Fast reject for ordinary printable bytes. The chain below is
+        // needed only for control characters, quotes, and backslashes;
+        // most JSON text is alphanumeric/punctuation and must not pay
+        // seven byte comparisons per input byte.
+        if c < 32 || c == 34 || c == 92 {
+            if c == 34 { // quote
+                entity = "\\\""
+            } else if c == 92 { // backslash
+                entity = "\\\\"
+            } else if c == 8 { // backspace
+                entity = "\\b"
+            } else if c == 12 { // form feed
+                entity = "\\f"
+            } else if c == 10 { // newline
+                entity = "\\n"
+            } else if c == 13 { // carriage return
+                entity = "\\r"
+            } else if c == 9 { // tab
+                entity = "\\t"
+            }
+        }
+        if entity != "" {
+            if i > runStart {
+                str.WriteRange(out, s, runStart, i - runStart)
+            }
+            str.Write(out, entity)
+            runStart = i + 1
         }
     }
-    res = str.Concat(res, "\"")
-    return res
+    if n > runStart {
+        str.WriteRange(out, s, runStart, n - runStart)
+    }
+    str.Write(out, "\"")
 }
 
 // floatToString converts a float to its JSON string representation using
@@ -1168,19 +1231,41 @@ pub struct Entry {
 }
 
 // MarshalEntries serializes parallel key and value slices into a JSON object
-// string. Only the first n pairs are included.
+// string. Only the first n pairs are included. Rendering uses one builder so
+// large entry lists do not recopy the accumulated object for every field.
 pub fn MarshalEntries(keys: []string, values: []string, n: int) -> string {
-    res := "{"
+    outLen := 2 + n
+    if n > 0 {
+        outLen = outLen + n - 1
+    }
+    for i := 0; i < n; i = i + 1 {
+        outLen = outLen + int(Skink_json_escape_len(keys[i], int64(str.Len(keys[i]))))
+        outLen = outLen + int(Skink_json_escape_len(values[i], int64(str.Len(values[i]))))
+    }
+    out := Skink_mem_alloc(int64(outLen + 1))
+    if int64(out) == 0 {
+        return ""
+    }
+    pos := 0
+    Skink_mem_write_byte(out, int64(pos), 123)
+    pos = pos + 1
     for i := 0; i < n; i = i + 1 {
         if i > 0 {
-            res = str.Concat(res, ",")
+            Skink_mem_write_byte(out, int64(pos), 44)
+            pos = pos + 1
         }
-        res = str.Concat(res, escapeString(keys[i]))
-        res = str.Concat(res, ":")
-        res = str.Concat(res, escapeString(values[i]))
+        pos = pos + int(Skink_json_escape_write(string(int64(out) + int64(pos)), keys[i], int64(str.Len(keys[i]))))
+        Skink_mem_write_byte(out, int64(pos), 58)
+        pos = pos + 1
+        pos = pos + int(Skink_json_escape_write(string(int64(out) + int64(pos)), values[i], int64(str.Len(values[i]))))
     }
-    res = str.Concat(res, "}")
-    return res
+    Skink_mem_write_byte(out, int64(pos), 125)
+    pos = pos + 1
+    Skink_mem_write_byte(out, int64(pos), 0)
+    if pos != outLen {
+        panic("json.MarshalEntries: exact length calculation mismatch")
+    }
+    return out
 }
 
 // UnmarshalEntries parses a JSON object string into a slice of Entry pairs.

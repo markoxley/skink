@@ -17,18 +17,21 @@
 module context
 
 import "std/time"
+import "std/sync"
 
 // Context carries a cancellation signal and optional key-value pairs
-// through a chain of parent contexts.
+// through a chain of parent contexts. Cancellation is cross-thread visible:
+// the flag uses sync atomics so an optimized polling Done loop cannot hoist
+// the load and miss a Cancel performed by another thread.
 pub struct Context {
-    done:   bool  // the done
+    done:   int  // the atomic cancellation flag
     parent: *Context  // the parent
     key:    string  // the key
     val:    string  // the value
 
     // Done reports whether the context has been cancelled.
     pub fn Done(self: Context) -> bool {
-        if self.done {
+        if sync.AtomicLoad(&self.done) != 0 {
             return true
         }
         // Walk up the parent chain to check for cancellation
@@ -40,7 +43,7 @@ pub struct Context {
 
     // Cancel marks the context as cancelled.
     pub fn Cancel(self: *Context) {
-        self.done = true
+        sync.AtomicStore(&self.done, 1)
     }
 
     // Value returns the value associated with this context for key, or "" if none.
@@ -59,7 +62,7 @@ pub struct Context {
 // Background returns a non-nil, never-cancelled root context.
 pub fn Background() -> Context {
     return Context{
-        done:   false,
+        done:   0,
         parent: nil,
         key:    "",
         val:    ""
@@ -69,7 +72,7 @@ pub fn Background() -> Context {
 // WithCancel returns a new child context linked to the parent.
 pub fn WithCancel(parent: *Context) -> Context {
     return Context{
-        done:   false,
+        done:   0,
         parent: parent,
         key:    "",
         val:    ""
@@ -79,7 +82,7 @@ pub fn WithCancel(parent: *Context) -> Context {
 // WithValue returns a copy of parent in which the value associated with key is val.
 pub fn WithValue(parent: *Context, key: string, val: string) -> Context {
     return Context{
-        done:   false,
+        done:   0,
         parent: parent,
         key:    key,
         val:    val
@@ -119,7 +122,7 @@ pub struct DeadlineContext {
 // WithDeadline returns a context that expires at the given Unix-nanosecond deadline.
 pub fn WithDeadline(parent: *Context, deadline: int64) -> DeadlineContext {
     ctx := Context{
-        done:   false,
+        done:   0,
         parent: parent,
         key:    "",
         val:    ""

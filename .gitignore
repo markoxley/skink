@@ -39,3 +39,10 @@ MEGAPLAN.md
 # Optional locally built llama.cpp backend (build_llama_cpp.sh)
 /vendor/llama.cpp/
 *.gguf
+
+# Benchmark build artifacts
+bench/.build/
+bench/results/
+
+# Python test/cache artifacts
+__pycache__/

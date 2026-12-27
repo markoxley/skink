@@ -99,6 +99,8 @@ typedef struct {
 
 #define RC_TABLE_INITIAL_CAP 1024
 #define RC_TABLE_MAX_LOAD 0.7
+// Table capacities are always powers of two (the initial capacity doubled
+// by growth), so slot probing uses masks rather than integer division.
 
 // RCEntry represents one slot in the RC pointer registry hash table.
 //
@@ -132,14 +134,64 @@ static RCEntry *rc_table = NULL;
 static size_t rc_table_cap = 0;
 // rc_table_count is the number of entries currently in the RC pointer registry.
 static size_t rc_table_count = 0;
-// rc_lock protects the RC pointer registry hash table for thread-safe access.
-static pthread_rwlock_t rc_lock = PTHREAD_RWLOCK_INITIALIZER;
+// rc_lock_state protects the RC pointer registry hash table for thread-safe
+// access. The registry is on virtually every len/retain/release path, so the
+// pthread rwlock used previously dominated otherwise nanosecond-scale
+// operations even when uncontended. This compact reader-writer lock uses one
+// atomic word: bit 0 is the writer-owned/waiting bit and the remaining bits
+// count active readers. The uncontended fast path is two atomics for a reader
+// (enter/leave) rather than pthread's significantly heavier internal state
+// machine. Writers exclude new readers immediately, then wait for existing
+// readers to drain; readers retry while a writer holds the bit. As with the
+// pthread lock it replaces, the lock is not recursive and writers never run
+// destructors while holding it.
+static atomic_int_fast64_t rc_lock_state = 0;
+
+// rc_rwlock_rdlock acquires a shared registry lock.
+static inline void rc_rwlock_rdlock(atomic_int_fast64_t *state) {
+  for (;;) {
+    int64_t cur = atomic_load(state);
+    if ((cur & 1) == 0 &&
+        atomic_compare_exchange_weak(state, &cur, cur + 2)) {
+      return;
+    }
+  }
+}
+
+// rc_rwlock_rdunlock releases a shared registry lock.
+static inline void rc_rwlock_rdunlock(atomic_int_fast64_t *state) {
+  atomic_fetch_sub(state, 2);
+}
+
+// rc_rwlock_wrlock acquires the exclusive registry lock.
+static inline void rc_rwlock_wrlock(atomic_int_fast64_t *state) {
+  for (;;) {
+    int64_t cur = atomic_load(state);
+    if ((cur & 1) == 0 &&
+        atomic_compare_exchange_weak(state, &cur, cur | 1)) {
+      break;
+    }
+  }
+  while ((atomic_load(state) & ~(int64_t)1) != 0) {
+  }
+}
+
+// rc_rwlock_wrunlock releases the exclusive registry lock.
+static inline void rc_rwlock_wrunlock(atomic_int_fast64_t *state) {
+  atomic_store(state, 0);
+}
 // rc_live_bytes tracks the total bytes currently allocated by the RC runtime.
 static atomic_int_fast64_t rc_live_bytes = 0;
 // rc_peak_bytes tracks the maximum bytes ever allocated by the RC runtime.
 static atomic_int_fast64_t rc_peak_bytes = 0;
 // rc_live_objects tracks the number of RC-managed objects currently alive.
 static atomic_int_fast64_t rc_live_objects = 0;
+
+// rc_weak_live_count is the number of linked weakref nodes. When zero,
+// final-release fast paths can reuse small objects without taking the
+// write-side weak-zeroing critical section. Defined with the other global
+// counters because the release fast path appears before the weak table.
+static atomic_int_fast64_t rc_weak_live_count = 0;
 
 // rc_pending tracks blocks whose registry entry has been removed but whose
 // memory has not yet been freed.  free() can only run after the registry
@@ -173,7 +225,7 @@ static void rc_pending_push(void *raw) {
 // The node list stores raw bases purely for reachability; values are never
 // dereferenced, so a stale pointer to a recycled chunk is harmless.
 static void rc_pending_pop(void *raw) {
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   RCPending **pp = &rc_pending;
   while (*pp) {
     if ((*pp)->raw == raw) {
@@ -184,7 +236,7 @@ static void rc_pending_pop(void *raw) {
     }
     pp = &(*pp)->next;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
 }
 
 // rc_record_alloc updates the global allocation counters when a new RC block is allocated.
@@ -203,13 +255,26 @@ static void rc_record_free(int64_t size) {
   atomic_fetch_sub(&rc_live_objects, 1);
 }
 
+// rc_record_bytes_delta adjusts only the byte counter for an in-place
+// realloc capacity change. The allocation identity (and therefore the live
+// object count) does not change across realloc.
+static void rc_record_bytes_delta(int64_t delta) {
+  int64_t live = atomic_fetch_add(&rc_live_bytes, delta) + delta;
+  if (delta > 0) {
+    int64_t peak = atomic_load(&rc_peak_bytes);
+    while (live > peak &&
+           !atomic_compare_exchange_weak(&rc_peak_bytes, &peak, live)) {
+    }
+  }
+}
+
 // rc_table_hash mixes pointer bits for hashing.
 static inline size_t rc_table_hash(void *key, size_t cap) {
   uintptr_t v = (uintptr_t)key;
   v ^= v >> 16;
   v *= 0x45d9f3bULL;
   v ^= v >> 16;
-  return (size_t)(v % cap);
+  return (size_t)(v & (cap - 1));
 }
 
 // rc_table_init initializes the table if needed.
@@ -245,7 +310,7 @@ static int rc_table_grow(void) {
     if (old[i].key != NULL) {
       size_t idx = rc_table_hash(old[i].key, rc_table_cap);
       while (rc_table[idx].key != NULL) {
-        idx = (idx + 1) % rc_table_cap;
+        idx = (idx + 1) & (rc_table_cap - 1);
       }
       rc_table[idx].key = old[i].key;
       rc_table[idx].dtor = old[i].dtor;
@@ -270,7 +335,7 @@ static RCEntry *rc_table_find(void *key) {
   while (rc_table[idx].key != NULL) {
     if (rc_table[idx].key == key)
       return &rc_table[idx];
-    idx = (idx + 1) % rc_table_cap;
+    idx = (idx + 1) & (rc_table_cap - 1);
   }
   return NULL;
 }
@@ -312,7 +377,7 @@ static int rc_table_insert(void *key, SkinkDtor dtor, int64_t size, int kind) {
       // capacity-only updates do not inherently change the text length.
       return 1;
     }
-    idx = (idx + 1) % rc_table_cap;
+    idx = (idx + 1) & (rc_table_cap - 1);
   }
   rc_table[idx].key = key;
   rc_table[idx].dtor = dtor;
@@ -339,7 +404,7 @@ static void rc_table_remove(void *key) {
       rc_table[idx].kind = 0;
       rc_table_count--;
       // Re-insert subsequent entries to maintain probe chain.
-      size_t next = (idx + 1) % rc_table_cap;
+      size_t next = (idx + 1) & (rc_table_cap - 1);
       while (rc_table[next].key != NULL) {
         void *rekey = rc_table[next].key;
         SkinkDtor redtor = rc_table[next].dtor;
@@ -358,7 +423,7 @@ static void rc_table_remove(void *key) {
         rc_table_count--;
         size_t reidx = rc_table_hash(rekey, rc_table_cap);
         while (rc_table[reidx].key != NULL) {
-          reidx = (reidx + 1) % rc_table_cap;
+          reidx = (reidx + 1) & (rc_table_cap - 1);
         }
         rc_table[reidx].key = rekey;
         rc_table[reidx].dtor = redtor;
@@ -368,11 +433,11 @@ static void rc_table_remove(void *key) {
         rc_table[reidx].view_base = rebase;
         atomic_store(&rc_table[reidx].refs, rerefs);
         rc_table_count++;
-        next = (next + 1) % rc_table_cap;
+        next = (next + 1) & (rc_table_cap - 1);
       }
       return;
     }
-    idx = (idx + 1) % rc_table_cap;
+    idx = (idx + 1) & (rc_table_cap - 1);
   }
 }
 
@@ -463,7 +528,7 @@ static void rc_sweep_resources(void) {
   for (;;) {
     void *key = NULL;
     SkinkDtor dtor = NULL;
-    pthread_rwlock_wrlock(&rc_lock);
+    rc_rwlock_wrlock(&rc_lock_state);
     if (rc_table != NULL) {
       for (size_t i = 0; i < rc_table_cap; i++) {
         if (rc_table[i].key != NULL && rc_table[i].kind == 2) {
@@ -475,7 +540,7 @@ static void rc_sweep_resources(void) {
         }
       }
     }
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     if (key == NULL)
       break;
     // The dtor owns teardown entirely: some C APIs (sqlite3_close_v2,
@@ -493,14 +558,14 @@ static void rc_sweep_resources(void) {
 void Skink_res_track(void *ptr, SkinkDtor dtor) {
   if (!ptr)
     return;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   (void)rc_table_insert(ptr, dtor, 0, 2);
   if (!rc_sweep_installed) {
     rc_sweep_installed = 1;
     // atexit() performs no rc_lock access; safe inside the critical section.
     atexit(rc_sweep_resources);
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
 }
 
 // Skink_res_untrack removes a tracked external resource so an explicit free
@@ -509,9 +574,9 @@ void Skink_res_track(void *ptr, SkinkDtor dtor) {
 void Skink_res_untrack(void *ptr) {
   if (!ptr)
     return;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   rc_table_remove(ptr);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
 }
 
 // is_rc_ptr returns 1 if ptr is an RC-managed payload pointer, 0 otherwise.
@@ -520,11 +585,80 @@ void Skink_res_untrack(void *ptr) {
 static int is_rc_ptr(void *ptr) {
   if (!ptr)
     return 0;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *entry = rc_table_find(ptr);
   int found = entry != NULL && entry->kind == 0;
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return found;
+}
+
+static void *rc_pool_lookup(int64_t payload_size, void *dtor_ptr);
+static int rc_pool_slot_empty(int64_t payload_size, void *dtor_ptr);
+static int rc_pool_try_store(void *payload, int64_t payload_size, void *dtor_ptr, int ready);
+static int rc_pool_mark_ready(void *payload, int64_t payload_size, void *dtor_ptr);
+
+// Memory-reuse serial for thread-local string-length caching. It is advanced
+// whenever an RC payload dies, is reallocated, or has its logical length
+// changed. A fresh allocation cannot reuse an address until the old object's
+// death has already advanced the serial, so creation itself does not need to
+// invalidate these caches.
+static atomic_int_fast64_t rc_mem_serial;
+static inline int64_t rc_serial_next(void) {
+  return atomic_fetch_add(&rc_mem_serial, 1) + 1;
+}
+
+// Logical string lengths have a separate serial. Length mutation does not
+// change allocation identity, so it must not invalidate the retain/release
+// classification cache; doing so on every Builder append turned one local
+// metadata update into a global hot-path flush. The length cache alone uses
+// this serial.
+static atomic_int_fast64_t rc_strlen_serial;
+static inline int64_t rc_strlen_serial_next(void) {
+  return atomic_fetch_add(&rc_strlen_serial, 1) + 1;
+}
+
+// Thread-local classification cache for retain/release hot paths. Entries
+// are validated against the global memory-reuse serial: allocation, death,
+// and reallocation all advance that serial, so a cached address can never be
+// confused with a later object at the same address. The cache only records
+// that a pointer is (or is not) a kind-0 RC block; the refcount itself remains
+// atomic and authoritative. Correct ARC callers always hold a live reference
+// while retaining or releasing, so skipping the registry read lock for this
+// already-classified block cannot make a live object disappear underneath
+// the operation. Foreign/untracked pointers still take the registry path.
+#define RC_LOCAL_CACHE_SIZE 128
+#define RC_LOCAL_MISS 0
+#define RC_LOCAL_KIND0 1
+#define RC_LOCAL_FOREIGN 2
+typedef struct {
+  void *key;
+  int64_t serial;
+  int state;
+} RCLocalEntry;
+static __thread RCLocalEntry rc_local_cache[RC_LOCAL_CACHE_SIZE];
+
+// rc_local_index chooses a direct-mapped thread-local cache slot.
+static inline size_t rc_local_index(void *ptr) {
+  uintptr_t v = (uintptr_t)ptr;
+  v ^= v >> 12;
+  return (size_t)(v & (RC_LOCAL_CACHE_SIZE - 1));
+}
+
+// rc_local_lookup returns RC_LOCAL_KIND0 or RC_LOCAL_FOREIGN for a currently
+// valid cache entry, otherwise RC_LOCAL_MISS.
+static inline int rc_local_lookup(void *ptr) {
+  RCLocalEntry *e = &rc_local_cache[rc_local_index(ptr)];
+  if (e->key == ptr && e->serial == atomic_load(&rc_mem_serial))
+    return e->state;
+  return RC_LOCAL_MISS;
+}
+
+// rc_local_store remembers a registry classification for this thread.
+static inline void rc_local_store(void *ptr, int state) {
+  RCLocalEntry *e = &rc_local_cache[rc_local_index(ptr)];
+  e->key = ptr;
+  e->serial = atomic_load(&rc_mem_serial);
+  e->state = state;
 }
 
 // checked_rc_allocation_size validates payload size and computes the total allocation size.
@@ -558,56 +692,202 @@ static int checked_byte_count(int64_t count, int64_t size, size_t *total_out) {
   return 1;
 }
 
-// Skink_rc_alloc allocates a block with no destructor.
-void *Skink_rc_alloc(int64_t payload_size) {
+// rc_alloc_impl is the shared allocation path. Uninit allocations skip
+// payload clearing entirely for callers that provably overwrite every byte
+// before exposure. Zeroed allocations deliberately keep malloc+memset rather
+// than calloc so fault-injection tests can distinguish registry allocations
+// (calloc) from payload allocations (malloc) by allocation class.
+static void *rc_alloc_impl(int64_t payload_size, void *dtor_ptr, int zeroed) {
   size_t total;
   if (!checked_rc_allocation_size(payload_size, &total))
     return NULL;
+  // Reuse a dead block of the exact size and destructor class when this
+  // thread has one cached. Its registry entry stayed in place while dead,
+  // so reuse does not need the registry write lock at all.
+  void *reused = rc_pool_lookup(payload_size, dtor_ptr);
+  if (reused != NULL) {
+    RCHeader *h = (RCHeader *)((char *)reused - RC_PREFIX_SIZE);
+    atomic_store(&h->count, 1);
+    h->magic = RC_MAGIC;
+    h->size = payload_size;
+    if (zeroed) {
+      int64_t payload_bytes = payload_size == 0 ? 1 : payload_size;
+      memset(reused, 0, (size_t)payload_bytes);
+    }
+    rc_record_alloc(payload_size);
+    return reused;
+  }
   void *raw = malloc(total);
   if (!raw)
     return NULL;
-  memset(raw, 0, total);
+  if (zeroed)
+    memset(raw, 0, total);
   RCHeader *h = (RCHeader *)raw;
   atomic_store(&h->count, 1);
   h->magic = RC_MAGIC;
   h->size = payload_size;
   void *payload = (char *)raw + RC_PREFIX_SIZE;
-  pthread_rwlock_wrlock(&rc_lock);
-  if (!rc_table_insert(payload, NULL, payload_size, 0)) {
-    pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
+  if (!rc_table_insert(payload, (SkinkDtor)dtor_ptr, payload_size, 0)) {
+    rc_rwlock_wrunlock(&rc_lock_state);
     free(raw);
     return NULL;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   rc_record_alloc(payload_size);
   return payload;
 }
 
-// Skink_rc_alloc_typed allocates a block with an associated destructor.
+// Skink_rc_alloc allocates a zeroed block with no destructor.
+void *Skink_rc_alloc(int64_t payload_size) {
+  return rc_alloc_impl(payload_size, NULL, 1);
+}
+
+// Skink_rc_alloc_uninit allocates a block with no destructor without
+// clearing its payload. This is strictly for runtimes that overwrite the
+// entire allocation before any read; using it for partially-written or
+// pointer-containing data would expose indeterminate memory.
+void *Skink_rc_alloc_uninit(int64_t payload_size) {
+  return rc_alloc_impl(payload_size, NULL, 0);
+}
+
+// Skink_rc_alloc_typed allocates a zeroed block with an associated destructor.
 // The destructor is called on the payload pointer when the refcount
 // drops to zero, before the block is freed.  Pass NULL for no destructor.
 void *Skink_rc_alloc_typed(int64_t payload_size, void *dtor_ptr) {
-  size_t total;
-  if (!checked_rc_allocation_size(payload_size, &total))
-    return NULL;
-  void *raw = malloc(total);
-  if (!raw)
-    return NULL;
-  memset(raw, 0, total);
-  RCHeader *h = (RCHeader *)raw;
-  atomic_store(&h->count, 1);
-  h->magic = RC_MAGIC;
-  h->size = payload_size;
-  void *payload = (char *)raw + RC_PREFIX_SIZE;
-  pthread_rwlock_wrlock(&rc_lock);
-  if (!rc_table_insert(payload, (SkinkDtor)dtor_ptr, payload_size, 0)) {
-    pthread_rwlock_unlock(&rc_lock);
-    free(raw);
-    return NULL;
+  return rc_alloc_impl(payload_size, dtor_ptr, 1);
+}
+
+// === Thread-local small-object reuse cache ===
+//
+// Very small destructor-free objects dominate string/serialization hot
+// loops: a temporary is allocated, copied into, and released one iteration
+// later. Re-entering the global registry on every allocation and removal
+// costs two write-side critical sections per temporary even when the same
+// size is reused forever. This cache keeps at most one dead block per exact
+// payload size (<=2048 bytes) per thread. Crucially, a cached block's registry
+// entry is left intact and its memory is never freed while cached, so reuse
+// needs no table mutation at all: the count is reset from 0 to 1 and the
+// payload is cleared. This is safe only for entries with no destructor and
+// an unmodified initial logical length. Logical live-byte/object counters
+// still drop while a block is cached and rise when it is reused.
+//
+// The cache uses exact-size indexing through 2048 bytes, at the cost of
+// roughly 64 KiB of thread-local slot metadata per thread. It is not a general
+// allocator, does not change ownership semantics, and cannot resurrect a
+// legally reachable object: storing happens only after the refcount reaches
+// zero, when no valid strong reference may remain. A racy stale reader may
+// continue to inspect valid memory, exactly as with the retire quarantine;
+// it must never retain through that stale pointer.
+#define RC_POOL_SMALL_MAX 2048
+#define RC_POOL_POWER_MAX 16384
+#define RC_POOL_INDEX_COUNT (RC_POOL_SMALL_MAX + 7)
+#define RC_POOL_WAYS 2
+static __thread void *rc_pool[RC_POOL_WAYS][RC_POOL_INDEX_COUNT];
+static __thread void *rc_pool_dtor[RC_POOL_WAYS][RC_POOL_INDEX_COUNT];
+// A typed block reserves its slot while its destructor runs but must not be
+// reused until destruction completes. This closes a reentrancy hole for user
+// Drop implementations that allocate objects of the same size/class.
+static __thread unsigned char rc_pool_ready[RC_POOL_WAYS][RC_POOL_INDEX_COUNT];
+
+// rc_pool_index maps exact small sizes and power-of-two large sizes to a
+// compact cache index. Sizes already covered exactly take their exact slot;
+// larger powers of two use the reserved slots after the exact range. The power
+// extension covers common tensor and buffer backing sizes without retaining
+// one dead block for every possible large byte count.
+static int rc_pool_index(int64_t payload_size) {
+  if (payload_size >= 0 && payload_size <= RC_POOL_SMALL_MAX)
+    return (int)payload_size;
+  if (payload_size < 512 || payload_size > RC_POOL_POWER_MAX ||
+      (payload_size & (payload_size - 1)) != 0)
+    return -1;
+  int log2 = 0;
+  int64_t v = payload_size;
+  while (v > 1) {
+    log2++;
+    v >>= 1;
   }
-  pthread_rwlock_unlock(&rc_lock);
-  rc_record_alloc(payload_size);
-  return payload;
+  return RC_POOL_SMALL_MAX + log2 - 8;
+}
+
+// rc_pool_lookup returns a cached payload for an exact logical size and the
+// same destructor class, or NULL when none is available. Destructor identity
+// matters because the registry entry remains intact while the dead block is
+// cached; reusing it for another type would install the wrong finalizer.
+static void *rc_pool_lookup(int64_t payload_size, void *dtor_ptr) {
+  int idx = rc_pool_index(payload_size);
+  if (idx < 0)
+    return NULL;
+  for (int way = 0; way < RC_POOL_WAYS; way++) {
+    void *p = rc_pool[way][idx];
+    if (p && rc_pool_dtor[way][idx] == dtor_ptr && rc_pool_ready[way][idx]) {
+      rc_pool[way][idx] = NULL;
+      rc_pool_dtor[way][idx] = NULL;
+      rc_pool_ready[way][idx] = 0;
+      return p;
+    }
+  }
+  return NULL;
+}
+
+// rc_pool_slot_empty reports whether this thread can cache this size/class.
+static int rc_pool_slot_empty(int64_t payload_size, void *dtor_ptr) {
+  int idx = rc_pool_index(payload_size);
+  if (idx < 0)
+    return 0;
+  int empty = 0;
+  for (int way = 0; way < RC_POOL_WAYS; way++) {
+    if (rc_pool[way][idx] == NULL) {
+      empty = 1;
+    } else if (rc_pool_dtor[way][idx] == dtor_ptr) {
+      // A second dead object of the same exact size/class cannot be cached:
+      // rc_pool_try_store deliberately keeps only one object per class in a
+      // size bucket. Reporting availability here would make the read-side
+      // final-release fast path believe an unconditional store succeeded.
+      return 0;
+    }
+  }
+  return empty;
+}
+
+// rc_pool_try_store attempts to cache a dead payload of the exact size and
+// destructor class. Returns 1 when stored; the caller must leave its registry
+// entry intact. Two ways per size reduce collisions between same-sized strings
+// and typed headers while bounding retained memory per thread.
+static int rc_pool_try_store(void *payload, int64_t payload_size, void *dtor_ptr, int ready) {
+  int idx = rc_pool_index(payload_size);
+  if (!payload || idx < 0)
+    return 0;
+  int empty = -1;
+  for (int way = 0; way < RC_POOL_WAYS; way++) {
+    if (rc_pool[way][idx] == payload)
+      return 0;
+    if (rc_pool[way][idx] != NULL && rc_pool_dtor[way][idx] == dtor_ptr)
+      return 0;
+    if (empty < 0 && rc_pool[way][idx] == NULL)
+      empty = way;
+  }
+  if (empty < 0)
+    return 0;
+  rc_pool[empty][idx] = payload;
+  rc_pool_dtor[empty][idx] = dtor_ptr;
+  rc_pool_ready[empty][idx] = ready ? 1 : 0;
+  return 1;
+}
+
+// rc_pool_mark_ready publishes a reserved typed payload after its destructor
+// has completed. Pool state is thread-local, so no lock is needed here.
+static int rc_pool_mark_ready(void *payload, int64_t payload_size, void *dtor_ptr) {
+  int idx = rc_pool_index(payload_size);
+  if (!payload || idx < 0)
+    return 0;
+  for (int way = 0; way < RC_POOL_WAYS; way++) {
+    if (rc_pool[way][idx] == payload && rc_pool_dtor[way][idx] == dtor_ptr) {
+      rc_pool_ready[way][idx] = 1;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 // rc_weak_zero_target_locked zeroes every weakref naming a dying target.
@@ -618,7 +898,9 @@ static void rc_weak_zero_target_locked(void *target);
 // rc_release_locked decrements the refcount under the write lock and prepares the block for freeing.
 // Returns 0 = not releasable, 1 = still referenced, 2 = block dead (free it),
 // 3 = slice-view entry dead (release *viewBaseOut after unlocking — the
-// recursive Skink_rc_release must not run under rc_lock).
+// recursive Skink_rc_release must not run under rc_lock), 4 = destructor-free
+// dead block stored in the reuse cache, or 5 = typed dead block stored in the
+// reuse cache whose destructor must still run after unlocking.
 static int rc_release_locked(void *ptr, SkinkDtor *dtorOut,
                              RCHeader **headerOut, int64_t *sizeOut,
                              void **viewBaseOut) {
@@ -646,14 +928,23 @@ static int rc_release_locked(void *ptr, SkinkDtor *dtorOut,
     return 1;
   }
   atomic_store(&h->count, 0);
-  // Zero all weak references to ptr BEFORE the registry removal completes
-  // the death critical section — upgrades must never hand out a strong
-  // reference to a dying object, and destructors (which run after the lock
-  // is dropped) may cascade, so this is the last safe point.
+  // Zero all weak references to ptr BEFORE the object becomes reusable or
+  // registry removal completes the death critical section — upgrades must
+  // never hand out a strong reference to a dying object.
   rc_weak_zero_target_locked(ptr);
   *dtorOut = e->dtor;
   *headerOut = h;
   *sizeOut = e->size;
+  // Reuse only exact-size, destructor-free blocks whose logical string
+  // length was never republished. The registry entry intentionally remains
+  // in place while cached; reuse is then just a refcount/payload reset and
+  // does not mutate shared registry state. Blocks with a republished short
+  // logical length are excluded because the entry is not reset on reuse.
+  if (e->size >= 0 && rc_pool_index(e->size) >= 0 &&
+      e->str_len == (e->size > 0 ? e->size - 1 : 0) &&
+      rc_pool_try_store(ptr, e->size, (void *)e->dtor, e->dtor == NULL)) {
+    return e->dtor == NULL ? 4 : 5;
+  }
   // Keep the raw block rooted on the pending-free list until the caller's
   // free() completes (see rc_pending above).
   rc_pending_push(h);
@@ -667,19 +958,37 @@ static int rc_release_locked(void *ptr, SkinkDtor *dtorOut,
 void *Skink_rc_retain(void *ptr) {
   if (!ptr)
     return ptr;
+  // Thread-local fast path: a known kind-0 block needs only its atomic
+  // refcount increment. The registry lock is not needed for correctness
+  // because the caller necessarily holds a live reference while retaining.
+  if (rc_local_lookup(ptr) == RC_LOCAL_KIND0) {
+    RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+    // A positive thread-local classification is generation-checked: death
+    // advances the global serial, so a hit cannot name a dead object. The
+    // increment itself is the only atomic needed on the hot path.
+    atomic_fetch_add(&h->count, 1);
+    return ptr;
+  } else if (rc_local_lookup(ptr) == RC_LOCAL_FOREIGN) {
+    return ptr;
+  }
   // Retain is a read-only table lookup + atomic increment. Use a read
   // lock so concurrent retains do not serialize unnecessarily.
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find(ptr);
+  int localState = RC_LOCAL_FOREIGN;
   if (e != NULL && e->kind == 0) {
     RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
     if (atomic_load(&h->count) > 0) {
       atomic_fetch_add(&h->count, 1);
     }
+    localState = RC_LOCAL_KIND0;
   } else if (e != NULL && e->kind == 3) {
     atomic_fetch_add(&e->refs, 1);
+    localState = RC_LOCAL_MISS;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
+  if (localState != RC_LOCAL_MISS)
+    rc_local_store(ptr, localState);
   return ptr;
 }
 
@@ -687,19 +996,126 @@ void *Skink_rc_retain(void *ptr) {
 void Skink_rc_release(void *ptr) {
   if (!ptr)
     return;
+  // Thread-local fast path for the overwhelmingly common non-final release
+  // of a known kind-0 RC block. Compare-exchange preserves the single-owner
+  // finalization protocol; count 1 falls through to the registry path.
+  int localState = rc_local_lookup(ptr);
+  if (localState == RC_LOCAL_FOREIGN)
+    return;
+  if (localState == RC_LOCAL_KIND0) {
+    RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+    // One fetch-sub handles the ordinary non-final release. When it observes
+    // count 1 the object is final, so restore the count and let the registry
+    // path perform the lifetime-critical finalization. A generation-checked
+    // positive cache entry cannot refer to a dead object.
+    int64_t oldCount = atomic_fetch_sub(&h->count, 1);
+    if (oldCount > 1)
+      return;
+    atomic_fetch_add(&h->count, 1);
+  }
+  // Fast path: most releases only drop a reference from count N>1 to N-1.
+  // That operation does not mutate the registry, so it can run under the
+  // read lock. A compare-exchange loop is essential: two threads may both
+  // observe count 2, but only one may perform that transition; the loser
+  // re-reads count 1 and takes the locked final-release path.
+  rc_rwlock_rdlock(&rc_lock_state);
+  RCEntry *fast = rc_table_find(ptr);
+  if (fast == NULL) {
+    rc_rwlock_rdunlock(&rc_lock_state);
+    rc_local_store(ptr, RC_LOCAL_FOREIGN);
+    return;
+  }
+  int fastKind = fast->kind;
+  if (fastKind == 3) {
+    for (;;) {
+      int64_t refs = atomic_load(&fast->refs);
+      if (refs <= 1)
+        break;
+      if (atomic_compare_exchange_weak(&fast->refs, &refs, refs - 1)) {
+        rc_rwlock_rdunlock(&rc_lock_state);
+        return;
+      }
+    }
+  } else if (fastKind == 0) {
+    RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+    for (;;) {
+      int64_t count = atomic_load(&h->count);
+      if (count < 1)
+        break;
+      if (count == 1) {
+        // Final release of a small destructor-free object can complete
+        // entirely under the read lock because thread-local caching does
+        // not mutate the registry. This is unavailable whenever any weak
+        // references exist: death must zero them in the write-side
+        // critical section before the address may be reused.
+        if (atomic_load(&rc_weak_live_count) == 0 &&
+            fast->size >= 0 && rc_pool_index(fast->size) >= 0 &&
+            fast->str_len == (fast->size > 0 ? fast->size - 1 : 0) &&
+            rc_pool_slot_empty(fast->size, fast->dtor) &&
+            atomic_compare_exchange_weak(&h->count, &count, 0)) {
+          // The compare-exchange publishes death before the thread-local
+          // cache reserves the block. The store cannot fail here because
+          // the slot was empty and thread-local state cannot race itself.
+          // A typed destructor runs only after the registry read lock is
+          // released, then publishes the reserved slot as reusable.
+          SkinkDtor fastDtor = fast->dtor;
+          int64_t fastSize = fast->size;
+          (void)rc_pool_try_store(ptr, fastSize, fastDtor, fastDtor == NULL);
+          rc_rwlock_rdunlock(&rc_lock_state);
+          if (fastDtor) {
+            fastDtor(ptr);
+            (void)rc_pool_mark_ready(ptr, fastSize, fastDtor);
+          }
+          rc_record_free(fastSize);
+          return;
+        }
+        // A weak/CAS failure leaves all shared state unchanged; the slow
+        // write-lock path re-reads the count and either decrements or
+        // finalizes through the ordinary removal path.
+        break;
+      }
+      if (atomic_compare_exchange_weak(&h->count, &count, count - 1)) {
+        rc_rwlock_rdunlock(&rc_lock_state);
+        return;
+      }
+    }
+  }
+  rc_rwlock_rdunlock(&rc_lock_state);
+  if (fastKind == 0)
+    rc_local_store(ptr, RC_LOCAL_KIND0);
+
   SkinkDtor dtor = NULL;
   RCHeader *header = NULL;
   int64_t allocSize = 0;
   void *viewBase = NULL;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   int status = rc_release_locked(ptr, &dtor, &header, &allocSize, &viewBase);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   if (status == 2) {
     if (dtor)
       dtor(ptr);
     rc_record_free(allocSize);
+    (void)rc_serial_next();
+    (void)rc_strlen_serial_next();
     rc_retire(header, allocSize + RC_PREFIX_SIZE);
     rc_pending_pop(header);
+  } else if (status == 5) {
+    // Typed cached blocks still need their destructor once; the memory and
+    // registry entry are retained for reuse after that destructor has run.
+    if (dtor) {
+      dtor(ptr);
+      (void)rc_pool_mark_ready(ptr, allocSize, dtor);
+    }
+    // Pooled blocks deliberately retain allocation identity for exact-size
+    // reuse. No serial invalidation is needed: a valid caller cannot retain
+    // or observe the dead reference, and the reused registry entry has the
+    // same size, destructor class, and initial logical length.
+    rc_record_free(allocSize);
+  } else if (status == 4) {
+    // The block remains allocated and registered in this thread's reuse
+    // cache. Only the logical live counters change while it is dead; see
+    // the pooled-identity comment above.
+    rc_record_free(allocSize);
   } else if (status == 3) {
     // Last reference to a slice view dropped: release the view's hold on
     // its backing array. Done outside the lock — release is not reentrant
@@ -732,6 +1148,29 @@ void Skink_template_box_dtor(void *box) {
   void **bp = (void **)box;
   if (bp)
     Skink_rc_release(*bp);
+}
+
+// Skink_map_dtor releases the three backing allocations owned by a native
+// map object. Every emitted map layout begins with keys, values, and occupied
+// pointers regardless of the key/value element types; element ownership is
+// handled by those backing arrays' own destructors.
+void Skink_map_dtor(void *map) {
+  void **mp = (void **)map;
+  if (!mp)
+    return;
+  Skink_rc_release(mp[0]);
+  Skink_rc_release(mp[1]);
+  Skink_rc_release(mp[2]);
+}
+
+// Skink_set_dtor releases the backing array owned by a native set object.
+// All emitted set layouts place the backing-array pointer in field zero;
+// element ownership inside that array is handled by the array destructor
+// selected when the backing allocation was created.
+void Skink_set_dtor(void *set) {
+  void **sp = (void **)set;
+  if (sp)
+    Skink_rc_release(*sp);
 }
 
 // Skink_array_dtor_sized iterates over array elements and calls the element destructor on each.
@@ -773,14 +1212,14 @@ void Skink_array_dtor_sized(void *arr, int64_t elemSize,
 void *Skink_slice_ensure(void *ptr, int64_t needBytes) {
   if (!ptr || needBytes < 0)
     return NULL;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   RCEntry *e = rc_table_find(ptr);
   if (e == NULL || e->kind != 0) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     return NULL;
   }
   if (e->size >= needBytes) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     return ptr; /* existing capacity suffices — no grow needed */
   }
   int64_t oldBytes = e->size;
@@ -794,15 +1233,15 @@ void *Skink_slice_ensure(void *ptr, int64_t needBytes) {
   void *oldraw = (char *)ptr - RC_PREFIX_SIZE;
   rc_pending_push(oldraw);
   rc_table_remove(ptr);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
 
   void *newraw = realloc(oldraw, RC_PREFIX_SIZE + (size_t)newBytes);
   if (!newraw) {
     // Growth failed; the old block is untouched. Re-register it so it stays
     // tracked and freeable, then report failure to the caller.
-    pthread_rwlock_wrlock(&rc_lock);
+    rc_rwlock_wrlock(&rc_lock_state);
     (void)rc_table_insert(ptr, dtor, oldBytes, 0);
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     rc_pending_pop(oldraw);
     return NULL;
   }
@@ -816,15 +1255,18 @@ void *Skink_slice_ensure(void *ptr, int64_t needBytes) {
   // leave h->size alone; the emitter writes the new element count itself.
   h->magic = RC_MAGIC;
 
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   (void)rc_table_insert(newpayload, dtor, newBytes, 0);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
 
   // realloc() freed the old block; drop its pending node.
   rc_pending_pop(oldraw);
 
-  // Keep the global accounting honest: only the capacity delta is new.
-  rc_record_alloc(newBytes - oldBytes);
+  // Keep the byte accounting honest without fabricating a second live
+  // object: realloc changes capacity, not allocation identity.
+  rc_record_bytes_delta(newBytes - oldBytes);
+  (void)rc_serial_next();
+  (void)rc_strlen_serial_next();
   return newpayload;
 }
 
@@ -838,13 +1280,13 @@ void *Skink_raw_alloc(int64_t size) {
   void *ptr = malloc((size_t)size);
   if (!ptr)
     return NULL;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   if (!rc_table_insert(ptr, NULL, size, 1)) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     free(ptr);
     return NULL;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   return ptr;
 }
 
@@ -856,13 +1298,13 @@ void *Skink_raw_calloc(int64_t count, int64_t size) {
   void *ptr = calloc((size_t)count, (size_t)size);
   if (!ptr)
     return NULL;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   if (!rc_table_insert(ptr, NULL, (int64_t)total, 1)) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     free(ptr);
     return NULL;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   return ptr;
 }
 
@@ -900,9 +1342,9 @@ void *Skink_rc_alloc_array(int64_t count, int64_t size) {
 int Skink_rc_is_registered(const void *ptr) {
   if (!ptr)
     return 0;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find((void *)ptr);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return e != NULL ? 1 : 0;
 }
 
@@ -911,10 +1353,10 @@ int Skink_rc_is_registered(const void *ptr) {
 int64_t Skink_rc_registered_size(const void *ptr) {
   if (!ptr)
     return -1;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find((void *)ptr);
   int64_t sz = (e != NULL && (e->kind == 0 || e->kind == 1)) ? e->size : -1;
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return sz;
 }
 
@@ -927,11 +1369,11 @@ void *Skink_mem_realloc(void *ptr, int64_t size) {
     return NULL;
   if (!ptr)
     return Skink_raw_alloc(size);
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *entry = rc_table_find(ptr);
   int kind = entry != NULL ? entry->kind : -1;
   int64_t oldSize = entry != NULL ? entry->size : 0;
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   if (kind < 0)
     return NULL;
   if (kind == 2)
@@ -949,13 +1391,13 @@ void *Skink_mem_realloc(void *ptr, int64_t size) {
     // the largest representable prefix (comp_error.md #188).
     SkinkDtor dtor = NULL;
     int64_t oldStrLen = -1;
-    pthread_rwlock_rdlock(&rc_lock);
+    rc_rwlock_rdlock(&rc_lock_state);
     RCEntry *src = rc_table_find(ptr);
     if (src != NULL) {
       dtor = src->dtor;
       oldStrLen = src->str_len;
     }
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_rdunlock(&rc_lock_state);
     void *replacement =
         dtor ? Skink_rc_alloc_typed(size, dtor) : Skink_rc_alloc(size);
     if (!replacement)
@@ -983,11 +1425,11 @@ void *Skink_mem_realloc(void *ptr, int64_t size) {
   int64_t copySize = oldSize < size ? oldSize : size;
   if (copySize > 0)
     memcpy(replacement, ptr, (size_t)copySize);
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   rc_pending_push(ptr);
   rc_table_remove(ptr);
   (void)rc_table_insert(replacement, NULL, size, 1);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   rc_retire(ptr, oldSize);
   rc_pending_pop(ptr);
   return replacement;
@@ -1003,7 +1445,7 @@ void Skink_mem_free(void *ptr) {
   int raw = 0;
   int status = 0;
   void *viewBase = NULL;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   RCEntry *entry = rc_table_find(ptr);
   if (entry != NULL && entry->kind == 1) {
     allocSize = entry->size;
@@ -1013,7 +1455,7 @@ void Skink_mem_free(void *ptr) {
   } else if (entry != NULL && (entry->kind == 0 || entry->kind == 3)) {
     status = rc_release_locked(ptr, &dtor, &header, &allocSize, &viewBase);
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   if (raw) {
     rc_retire(ptr, allocSize);
     rc_pending_pop(ptr);
@@ -1033,7 +1475,7 @@ int64_t Skink_rc_count(void *ptr) {
   if (!ptr)
     return 0;
   int64_t count = 0;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find(ptr);
   if (e != NULL && e->kind == 0) {
     RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
@@ -1041,7 +1483,40 @@ int64_t Skink_rc_count(void *ptr) {
   } else if (e != NULL && e->kind == 3) {
     count = atomic_load(&e->refs);
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
+  return count;
+}
+
+// Skink_rc_count_known is the slice-append fast form of Skink_rc_count.
+// Once the thread-local classifier has proven the pointer is a kind-0 RC
+// block, the refcount can be read directly without a registry lookup or
+// lock. Misses deliberately fall back to the registry rather than reading
+// memory before the pointer, because a slice may still wrap foreign data.
+int64_t Skink_rc_count_known(void *ptr) {
+  if (!ptr)
+    return 0;
+  int localState = rc_local_lookup(ptr);
+  if (localState == RC_LOCAL_FOREIGN)
+    return 0;
+  if (localState == RC_LOCAL_KIND0) {
+    RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+    return atomic_load(&h->count);
+  }
+  int64_t count = 0;
+  int state = RC_LOCAL_FOREIGN;
+  rc_rwlock_rdlock(&rc_lock_state);
+  RCEntry *e = rc_table_find(ptr);
+  if (e != NULL && e->kind == 0) {
+    RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+    count = atomic_load(&h->count);
+    state = RC_LOCAL_KIND0;
+  } else if (e != NULL && e->kind == 3) {
+    count = atomic_load(&e->refs);
+    state = RC_LOCAL_MISS;
+  }
+  rc_rwlock_rdunlock(&rc_lock_state);
+  if (state != RC_LOCAL_MISS)
+    rc_local_store(ptr, state);
   return count;
 }
 
@@ -1093,23 +1568,23 @@ void *Skink_slice_view(void *src, void *view_ptr, int64_t len) {
   if (!src || !view_ptr)
     return NULL;
   void *base = src;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   RCEntry *ve = rc_table_find(view_ptr);
   if (ve != NULL) {
     if (ve->kind == 3 && ve->size == len) {
       // Same interior pointer, same length — another owner.
       atomic_fetch_add(&ve->refs, 1);
-      pthread_rwlock_unlock(&rc_lock);
+      rc_rwlock_wrunlock(&rc_lock_state);
       return view_ptr;
     }
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     return NULL;
   }
   RCEntry *se = rc_table_find(src);
   if (se != NULL && se->kind == 3)
     base = se->view_base;
   if (!rc_table_insert(view_ptr, NULL, len, 3)) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     return NULL;
   }
   RCEntry *ne = rc_table_find(view_ptr);
@@ -1117,7 +1592,7 @@ void *Skink_slice_view(void *src, void *view_ptr, int64_t len) {
     ne->view_base = base;
     atomic_store(&ne->refs, 1);
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
   // Retain outside the table lock: Skink_rc_retain acquires rc_lock.
   Skink_rc_retain(base);
   return view_ptr;
@@ -1204,7 +1679,7 @@ int64_t Skink_slice_len(void *ptr) {
     return 0;
   int kind = -1;
   int64_t n = -1;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find(ptr);
   if (e != NULL) {
     kind = e->kind;
@@ -1213,7 +1688,7 @@ int64_t Skink_slice_len(void *ptr) {
     else if (kind == 0 && e->dtor == Skink_slicehdr_dtor)
       n = ((SkinkSliceHdr *)ptr)->len;   // fat-slice header
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   if (n >= 0)
     return n;
   // Legacy raw backing array: count lives at payload-8. Only reachable
@@ -1229,9 +1704,9 @@ int64_t Skink_slice_len(void *ptr) {
 int64_t Skink_slice_cap(void *h) {
   if (!h)
     return 0;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   int isHdr = rc_is_slice_hdr(h);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return isHdr ? ((SkinkSliceHdr *)h)->cap : 0;
 }
 
@@ -1242,9 +1717,9 @@ int64_t Skink_slice_cap(void *h) {
 void *Skink_slice_data(void *h) {
   if (!h)
     return NULL;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   int isHdr = rc_is_slice_hdr(h);
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return isHdr ? ((SkinkSliceHdr *)h)->data : h;
 }
 
@@ -1255,7 +1730,7 @@ void *Skink_slice_base(void *h) {
   if (!h)
     return NULL;
   void *base = NULL;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find(h);
   if (e != NULL) {
     if (e->kind == 3)
@@ -1263,7 +1738,7 @@ void *Skink_slice_base(void *h) {
     else if (e->kind == 0)
       base = (e->dtor == Skink_slicehdr_dtor) ? ((SkinkSliceHdr *)h)->base : h;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return base;
 }
 
@@ -1410,15 +1885,44 @@ static int strlit_lookup(void *ptr, int64_t *out) {
 int64_t Skink_str_len(void *p) {
   if (!p)
     return 0;
-  pthread_rwlock_rdlock(&rc_lock);
+
+  // Hot scanners call len() for the same few strings on every byte. The
+  // authoritative registry lookup is correct but costs an rwlock critical
+  // section even when nothing has changed. Keep a tiny thread-local cache
+  // tagged by the memory-reuse serial: any RC allocation/death/reallocation
+  // invalidates it, while the common no-allocation scan hits in a few
+  // instructions. Foreign strlen-backed strings are deliberately not cached
+  // because their terminating NUL can be mutated outside the RC runtime.
+  enum { RC_STRLEN_CACHE_N = 4 };
+  static __thread void *cache_ptr[RC_STRLEN_CACHE_N];
+  static __thread int64_t cache_len[RC_STRLEN_CACHE_N];
+  static __thread int64_t cache_serial[RC_STRLEN_CACHE_N];
+  static __thread unsigned cache_next;
+  int64_t serial = atomic_load(&rc_strlen_serial);
+  for (unsigned i = 0; i < RC_STRLEN_CACHE_N; i++) {
+    if (cache_ptr[i] == p && cache_serial[i] == serial)
+      return cache_len[i];
+  }
+
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find(p);
   int64_t len = (e != NULL && e->kind == 0) ? e->str_len : -1;
-  pthread_rwlock_unlock(&rc_lock);
-  if (len >= 0)
-    return len;
-  if (strlit_lookup(p, &len))
-    return len;
-  return (int64_t)strlen((const char *)p);
+  rc_rwlock_rdunlock(&rc_lock_state);
+  int cacheable = len >= 0;
+  if (len < 0) {
+    if (strlit_lookup(p, &len)) {
+      cacheable = 1;
+    } else {
+      return (int64_t)strlen((const char *)p);
+    }
+  }
+  if (cacheable) {
+    unsigned slot = cache_next++ % RC_STRLEN_CACHE_N;
+    cache_ptr[slot] = p;
+    cache_len[slot] = len;
+    cache_serial[slot] = serial;
+  }
+  return len;
 }
 
 // Skink_str_set_len records the logical string length for an RC-managed
@@ -1428,14 +1932,16 @@ int64_t Skink_str_len(void *p) {
 int Skink_str_set_len(void *p, int64_t len) {
   if (!p || len < 0)
     return 0;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   RCEntry *e = rc_table_find(p);
   int ok = 0;
   if (e != NULL && e->kind == 0 && len < e->size) {
     e->str_len = len;
     ok = 1;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
+  if (ok)
+    (void)rc_strlen_serial_next();
   return ok;
 }
 
@@ -1444,6 +1950,466 @@ int Skink_str_set_len(void *p, int64_t len) {
 // emitter's predeclared Skink_str_len in bootstrap compilers that do not
 // yet reserve that runtime name against duplicate extern declarations.
 int64_t Skink_string_length(void *p) { return Skink_str_len(p); }
+
+// str_concat_part_len resolves one concatenation input length. The emitter
+// supplies nonnegative lengths for compile-time string literals, avoiding
+// two locked registry lookups per literal; -1 means the provenance is
+// dynamic and the normal logical-length path must be used.
+static inline int64_t str_concat_part_len(void *part, int64_t known) {
+  return known >= 0 ? known : Skink_str_len(part);
+}
+
+// Skink_str_concat_many_lens concatenates count strings into one freshly
+// allocated RC string. lens is either NULL or a parallel array whose entries
+// are nonnegative compile-time logical byte lengths or -1 for dynamic inputs.
+// Dynamic entries are resolved once and cached back into this caller-owned
+// scratch array for the copy pass.
+// It performs one allocation and one copy per input, avoiding the quadratic
+// intermediate copies and temporary objects produced by pairwise
+// concatenation. NULL inputs are empty; embedded NUL bytes in logical string
+// data are copied.
+void *Skink_str_concat_many_lens(int64_t count, void **parts, int64_t *lens) {
+  if (count <= 0 || !parts) {
+    void *empty = Skink_rc_alloc(1);
+    if (empty)
+      ((char *)empty)[0] = '\0';
+    return empty;
+  }
+  int64_t total = 0;
+  for (int64_t i = 0; i < count; i++) {
+    int64_t known = lens ? lens[i] : -1;
+    int64_t n = str_concat_part_len(parts[i], known);
+    // Cache dynamically resolved lengths in the emitter-owned metadata
+    // array so the copy pass does not repeat the same locked registry
+    // lookup. No user code can observe or mutate the strings between the
+    // two passes of this synchronous runtime call.
+    if (lens && known < 0)
+      lens[i] = n;
+    if (n > INT64_MAX - total - 1)
+      return NULL;
+    total += n;
+  }
+  char *out = (char *)Skink_rc_alloc_uninit(total + 1);
+  if (!out)
+    return NULL;
+  char *dst = out;
+  for (int64_t i = 0; i < count; i++) {
+    const char *src = (const char *)parts[i];
+    if (!src)
+      continue;
+    int64_t known = lens ? lens[i] : -1;
+    int64_t n = str_concat_part_len(parts[i], known);
+    if (n > 0) {
+      memcpy(dst, src, (size_t)n);
+      dst += n;
+    }
+  }
+  *dst = '\0';
+  return out;
+}
+
+// Skink_str_concat_many is the dynamic-length compatibility entry point.
+void *Skink_str_concat_many(int64_t count, void **parts) {
+  return Skink_str_concat_many_lens(count, parts, NULL);
+}
+
+// Skink_str_concat2 is the two-input fast path used by binary string plus.
+void *Skink_str_concat2(void *left, void *right) {
+  void *parts[2];
+  parts[0] = left;
+  parts[1] = right;
+  return Skink_str_concat_many(2, parts);
+}
+
+// rc_string_copy_len allocates a fresh logical string containing exactly
+// len bytes from src plus a NUL terminator. The allocation size makes the
+// registry's default logical length exactly len.
+static char *rc_string_copy_len(const char *src, int64_t len) {
+  if (len < 0 || len == INT64_MAX)
+    return NULL;
+  char *out = (char *)Skink_rc_alloc_uninit(len + 1);
+  if (!out)
+    return NULL;
+  if (len > 0 && src)
+    memcpy(out, src, (size_t)len);
+  out[len] = '\0';
+  return out;
+}
+
+// Skink_str_replace implements str.Replace in one bounded C pass. Besides
+// avoiding a foreign call for every output byte, it copies unchanged spans
+// with memcpy rather than writing them byte-by-byte through the FFI ABI.
+// Logical lengths are explicit, so embedded NUL bytes are preserved.
+void *Skink_str_replace(void *s, void *oldv, void *newv) {
+  const char *src = (const char *)s;
+  const char *old = (const char *)oldv;
+  const char *repl = (const char *)newv;
+  int64_t n = Skink_str_len(s);
+  int64_t m = old ? Skink_str_len(oldv) : 0;
+  int64_t r = repl ? Skink_str_len(newv) : 0;
+  if (!src)
+    n = 0;
+  if (m <= 0)
+    return rc_string_copy_len(src, n);
+
+  int64_t matches = 0;
+  for (int64_t scan = 0; scan < n;) {
+    if (scan + m <= n && memcmp(src + scan, old, (size_t)m) == 0) {
+      matches++;
+      scan += m;
+    } else {
+      scan++;
+    }
+  }
+  int64_t total = n + matches * (r - m);
+  if (total < 0 || total > INT64_MAX - 1)
+    return NULL;
+  char *out = (char *)Skink_rc_alloc_uninit(total + 1);
+  if (!out)
+    return NULL;
+  char *dst = out;
+  int64_t i = 0;
+  int64_t span = 0;
+  while (i < n) {
+    if (i + m <= n && memcmp(src + i, old, (size_t)m) == 0) {
+      if (i > span) {
+        memcpy(dst, src + span, (size_t)(i - span));
+        dst += i - span;
+      }
+      if (r > 0) {
+        memcpy(dst, repl, (size_t)r);
+        dst += r;
+      }
+      i += m;
+      span = i;
+    } else {
+      i++;
+    }
+  }
+  if (n > span) {
+    memcpy(dst, src + span, (size_t)(n - span));
+    dst += n - span;
+  }
+  *dst = '\0';
+  return out;
+}
+
+// Skink_str_join implements str.Join with one allocation and vectorized
+// copies. parts is the fat-slice header for []string.
+void *Skink_str_join(void *partSlice, void *sepv) {
+  int64_t count = Skink_slice_len(partSlice);
+  if (count <= 0)
+    return rc_string_copy_len("", 0);
+  char **parts = (char **)Skink_slice_data(partSlice);
+  const char *sep = (const char *)sepv;
+  int64_t sepLen = sep ? Skink_str_len(sepv) : 0;
+  int64_t total = sepLen * (count - 1);
+  for (int64_t i = 0; i < count; i++) {
+    int64_t n = parts[i] ? Skink_str_len(parts[i]) : 0;
+    if (n > INT64_MAX - total - 1)
+      return NULL;
+    total += n;
+  }
+  char *out = (char *)Skink_rc_alloc_uninit(total + 1);
+  if (!out)
+    return NULL;
+  char *dst = out;
+  for (int64_t i = 0; i < count; i++) {
+    if (i > 0 && sepLen > 0) {
+      memcpy(dst, sep, (size_t)sepLen);
+      dst += sepLen;
+    }
+    int64_t n = parts[i] ? Skink_str_len(parts[i]) : 0;
+    if (n > 0) {
+      memcpy(dst, parts[i], (size_t)n);
+      dst += n;
+    }
+  }
+  *dst = '\0';
+  return out;
+}
+
+// Skink_string_array_dtor releases each string element in a []string backing
+// array. The element count is stored in the payload-8 slot by the emitter's
+// backing-array convention.
+static void Skink_string_array_dtor(void *arr) {
+  if (!arr)
+    return;
+  int64_t count = *(int64_t *)((char *)arr - 8);
+  char **items = (char **)arr;
+  for (int64_t i = 0; i < count; i++)
+    Skink_rc_release(items[i]);
+}
+
+// Skink_str_split implements str.Split with exact output sizing, one backing
+// array, one allocation per field, and memcmp-based separator scanning. The
+// returned fat-slice header owns the backing array; the backing array's
+// destructor owns/releases each field string.
+void *Skink_str_split(void *s, void *sepv) {
+  const char *src = (const char *)s;
+  const char *sep = (const char *)sepv;
+  int64_t n = src ? Skink_str_len(s) : 0;
+  int64_t m = sep ? Skink_str_len(sepv) : 0;
+  int64_t count = 1;
+  if (m > 0) {
+    for (int64_t scan = 0; scan <= n - m;) {
+      if (memcmp(src + scan, sep, (size_t)m) == 0) {
+        count++;
+        scan += m;
+      } else {
+        scan++;
+      }
+    }
+  }
+  if ((uint64_t)count > (uint64_t)INT64_MAX / (uint64_t)sizeof(char *))
+    return NULL;
+  int64_t bytes = count * (int64_t)sizeof(char *);
+  char **backing = (char **)Skink_rc_alloc_typed(bytes, Skink_string_array_dtor);
+  if (!backing)
+    return NULL;
+  *(int64_t *)((char *)backing - 8) = count;
+
+  int64_t out = 0;
+  if (m == 0) {
+    backing[out++] = rc_string_copy_len(src, n);
+  } else {
+    int64_t start = 0;
+    for (int64_t i = 0; i <= n - m;) {
+      if (memcmp(src + i, sep, (size_t)m) == 0) {
+        backing[out++] = rc_string_copy_len(src + start, i - start);
+        i += m;
+        start = i;
+      } else {
+        i++;
+      }
+    }
+    backing[out++] = rc_string_copy_len(src + start, n - start);
+  }
+  if (out != count) {
+    Skink_rc_release(backing);
+    return NULL;
+  }
+  return Skink_slice_hdr(backing, count, count, backing);
+}
+
+// skink_format_i64_negative formats a negative-or-zero working value as
+// decimal into a freshly allocated exact-size RC string. Negative accumulation
+// avoids undefined overflow for INT64_MIN; pass negativeSign when the original
+// value was negative (including when the working value is zero only for the
+// input zero fast path, which is handled by the caller).
+static char *skink_format_i64_negative(int64_t negativeValue, int negativeSign) {
+  int64_t tmp = negativeValue;
+  int64_t len = negativeSign ? 1 : 0;
+  do {
+    len++;
+    tmp /= 10;
+  } while (tmp < 0);
+  char *out = (char *)Skink_rc_alloc_uninit(len + 1);
+  if (!out)
+    return NULL;
+  out[len] = '\0';
+  int64_t pos = len - 1;
+  int64_t val = negativeValue;
+  do {
+    int digit = (int)(0 - (val % 10));
+    out[pos--] = (char)('0' + digit);
+    val /= 10;
+  } while (val < 0);
+  if (negativeSign)
+    out[0] = '-';
+  return out;
+}
+
+// Skink_itoa32 formats a Skink int as one exact-size owned RC string.
+void *Skink_itoa32(int32_t n) {
+  if (n == 0) {
+    char *out = (char *)Skink_rc_alloc_uninit(2);
+    if (out) {
+      out[0] = '0';
+      out[1] = '\0';
+    }
+    return out;
+  }
+  int negative = n < 0;
+  int64_t v = n;
+  if (!negative)
+    v = -v;
+  return skink_format_i64_negative(v, negative);
+}
+
+// Skink_itoa64 formats a Skink int64 as one exact-size owned RC string.
+void *Skink_itoa64(int64_t n) {
+  if (n == 0) {
+    char *out = (char *)Skink_rc_alloc_uninit(2);
+    if (out) {
+      out[0] = '0';
+      out[1] = '\0';
+    }
+    return out;
+  }
+  int negative = n < 0;
+  int64_t v = negative ? n : -n;
+  return skink_format_i64_negative(v, negative);
+}
+
+
+static const char skink_b64_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static uint16_t skink_b64_pairs[4096];
+static pthread_once_t skink_b64_pairs_once = PTHREAD_ONCE_INIT;
+
+static void skink_b64_init_pairs(void) {
+  for (int i = 0; i < 4096; i++) {
+    uint16_t v = 0;
+    unsigned char *bytes = (unsigned char *)&v;
+    bytes[0] = (unsigned char)skink_b64_alphabet[i >> 6];
+    bytes[1] = (unsigned char)skink_b64_alphabet[i & 63];
+    skink_b64_pairs[i] = v;
+  }
+}
+
+// Skink_base64_encode encodes length bytes using the RFC 4648 standard
+// alphabet into one freshly allocated, NUL-terminated RC string. The input
+// is binary-safe because its length is explicit; embedded NUL bytes are
+// encoded like any other byte. Keeping this bounded serializer in the C
+// runtime avoids per-byte FFI boundary crossings in the standard library.
+void *Skink_base64_encode(const void *data, int64_t length) {
+  const char *alphabet = skink_b64_alphabet;
+  pthread_once(&skink_b64_pairs_once, skink_b64_init_pairs);
+  if (!data || length <= 0)
+    return NULL;
+  if (length > (INT64_MAX / 4) * 3 - 2)
+    return NULL;
+  int64_t outlen = ((length + 2) / 3) * 4;
+  char *out = (char *)Skink_rc_alloc_uninit(outlen + 1);
+  if (!out)
+    return NULL;
+  const unsigned char *in = (const unsigned char *)data;
+  char *dst = out;
+  int64_t full = length - (length % 3);
+  for (int64_t i = 0; i < full; i += 3) {
+    unsigned a = in[i];
+    unsigned b = in[i + 1];
+    unsigned c = in[i + 2];
+    memcpy(dst, &skink_b64_pairs[(a << 4) | (b >> 4)], 2);
+    memcpy(dst + 2, &skink_b64_pairs[((b & 15) << 8) | c], 2);
+    dst += 4;
+  }
+  if (full < length) {
+    unsigned a = in[full];
+    unsigned b = (full + 1 < length) ? in[full + 1] : 0;
+    *dst++ = alphabet[a >> 2];
+    *dst++ = alphabet[((a & 3) << 4) | (b >> 4)];
+    *dst++ = (full + 1 < length) ? alphabet[(b & 15) << 2] : '=';
+    *dst++ = '=';
+  }
+  *dst = '\0';
+  return out;
+}
+
+
+// Skink_json_escape_len returns the exact byte length of the quoted JSON
+// string literal that Skink_json_escape_write would produce for src.
+int64_t Skink_json_escape_len(const void *src, int64_t len) {
+  if (!src || len < 0)
+    return 0;
+  const unsigned char *in = (const unsigned char *)src;
+  int64_t n = 2;
+  for (int64_t i = 0; i < len; i++) {
+    unsigned char c = in[i];
+    if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' ||
+        c == '\r' || c == '\t')
+      n += 2;
+    else
+      n++;
+  }
+  return n;
+}
+
+// Skink_json_escape_write writes one quoted JSON string literal for the
+// explicit-length input at dst and returns the number of bytes written.
+// This mirrors std/json's historical escape set exactly: quotes, backslashes,
+// and the named ASCII control escapes are expanded; other bytes are copied.
+int64_t Skink_json_escape_write(void *dst, const void *src, int64_t len) {
+  if (!dst || !src || len < 0)
+    return 0;
+  const unsigned char *in = (const unsigned char *)src;
+  unsigned char *out = (unsigned char *)dst;
+  unsigned char *start = out;
+  *out++ = '"';
+  for (int64_t i = 0; i < len; i++) {
+    unsigned char c = in[i];
+    const char *esc = NULL;
+    switch (c) {
+    case '"': esc = "\\\""; break;
+    case '\\': esc = "\\\\"; break;
+    case '\b': esc = "\\b"; break;
+    case '\f': esc = "\\f"; break;
+    case '\n': esc = "\\n"; break;
+    case '\r': esc = "\\r"; break;
+    case '\t': esc = "\\t"; break;
+    default: break;
+    }
+    if (esc) {
+      out[0] = (unsigned char)esc[0];
+      out[1] = (unsigned char)esc[1];
+      out += 2;
+    } else {
+      *out++ = c;
+    }
+  }
+  *out++ = '"';
+  return (int64_t)(out - start);
+}
+
+// Skink_html_escape_len returns the exact byte length of the HTML-escaped
+// text that Skink_html_escape_write would produce for src.
+int64_t Skink_html_escape_len(const void *src, int64_t len) {
+  if (!src || len < 0)
+    return 0;
+  const unsigned char *in = (const unsigned char *)src;
+  int64_t n = 0;
+  for (int64_t i = 0; i < len; i++) {
+    switch (in[i]) {
+    case '<':
+    case '>': n += 4; break;
+    case '&': n += 5; break;
+    case '"': n += 6; break;
+    default: n++; break;
+    }
+  }
+  return n;
+}
+
+// Skink_html_escape_write writes HTML-escaped text (without surrounding
+// quotes) for the explicit-length input at dst and returns bytes written.
+// It mirrors std/web/tmpl's entity set: <, >, &, and double quote.
+int64_t Skink_html_escape_write(void *dst, const void *src, int64_t len) {
+  if (!dst || !src || len < 0)
+    return 0;
+  const unsigned char *in = (const unsigned char *)src;
+  unsigned char *out = (unsigned char *)dst;
+  unsigned char *start = out;
+  for (int64_t i = 0; i < len; i++) {
+    unsigned char c = in[i];
+    const char *ent = NULL;
+    int n = 0;
+    switch (c) {
+    case '<': ent = "&lt;"; n = 4; break;
+    case '>': ent = "&gt;"; n = 4; break;
+    case '&': ent = "&amp;"; n = 5; break;
+    case '"': ent = "&quot;"; n = 6; break;
+    default: break;
+    }
+    if (ent) {
+      memcpy(out, ent, (size_t)n);
+      out += n;
+    } else {
+      *out++ = c;
+    }
+  }
+  return (int64_t)(out - start);
+}
 
 // Skink_mem_write_byte stores one byte at ptr+idx WITHOUT the string
 // bounds check. Internal stdlib API for building byte buffers that are
@@ -1476,10 +2442,10 @@ int Skink_mem_byte(void *ptr, int64_t idx) {
 int64_t Skink_rc_capacity(void *ptr) {
   if (!ptr)
     return 0;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *e = rc_table_find(ptr);
   int64_t sz = (e != NULL && e->kind == 0) ? e->size : 0;
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return sz;
 }
 
@@ -1515,6 +2481,27 @@ int64_t Skink_rc_peak_bytes(void) { return atomic_load(&rc_peak_bytes); }
 
 // Skink_rc_live_objects returns the number of RC-managed objects currently alive.
 int64_t Skink_rc_live_objects(void) { return atomic_load(&rc_live_objects); }
+
+// Skink_rc_debug_count_size counts live kind-0 objects with the exact
+// payload size. It is a diagnostic oracle for ownership regressions; it is
+// not used by generated code and performs a locked registry scan only when
+// explicitly called.
+int64_t Skink_rc_debug_count_size(int64_t payload_size) {
+  int64_t count = 0;
+  rc_rwlock_rdlock(&rc_lock_state);
+  if (rc_table != NULL) {
+    for (size_t i = 0; i < rc_table_cap; i++) {
+      RCEntry *e = &rc_table[i];
+      if (e->key != NULL && e->kind == 0 && e->size == payload_size) {
+        RCHeader *h = (RCHeader *)((char *)e->key - RC_PREFIX_SIZE);
+        if (atomic_load(&h->count) > 0)
+          count++;
+      }
+    }
+  }
+  rc_rwlock_rdunlock(&rc_lock_state);
+  return count;
+}
 
 // === Weak References ===
 //
@@ -1599,6 +2586,7 @@ static void rc_weak_zero_target_locked(void *target) {
       atomic_store(rc_weak_slot(dead->weakref), (void *)NULL);
       *pp = dead->next;
       free(dead);
+      atomic_fetch_sub(&rc_weak_live_count, 1);
     } else {
       pp = &(*pp)->next;
     }
@@ -1618,7 +2606,7 @@ void Skink_weakref_dtor(void *w) {
   void *target = atomic_load(rc_weak_slot(w));
   if (!target)
     return; // target died first; node already unlinked by the zeroing pass
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   size_t b = rc_weak_hash(target);
   RCWeakNode **pp = &rc_weak_buckets[b];
   while (*pp) {
@@ -1626,11 +2614,12 @@ void Skink_weakref_dtor(void *w) {
       RCWeakNode *dead = *pp;
       *pp = dead->next;
       free(dead);
+      atomic_fetch_sub(&rc_weak_live_count, 1);
       break;
     }
     pp = &(*pp)->next;
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_wrunlock(&rc_lock_state);
 }
 
 // Skink_weak_make creates a weak reference to target, which must be an
@@ -1642,10 +2631,10 @@ void Skink_weakref_dtor(void *w) {
 void *Skink_weak_make(void *target) {
   if (!target)
     return NULL;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *te = rc_table_find(target);
   int ok = te != NULL && te->kind == 0;
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   if (!ok)
     return NULL;
   void *w = Skink_rc_alloc_typed((int64_t)sizeof(void *), Skink_weakref_dtor);
@@ -1661,11 +2650,12 @@ void *Skink_weak_make(void *target) {
   }
   n->target = target;
   n->weakref = w;
-  pthread_rwlock_wrlock(&rc_lock);
+  rc_rwlock_wrlock(&rc_lock_state);
   size_t b = rc_weak_hash(target);
   n->next = rc_weak_buckets[b];
   rc_weak_buckets[b] = n;
-  pthread_rwlock_unlock(&rc_lock);
+  atomic_fetch_add(&rc_weak_live_count, 1);
+  rc_rwlock_wrunlock(&rc_lock_state);
   return w;
 }
 
@@ -1689,7 +2679,7 @@ void *Skink_weak_get(void *w) {
   if (!w)
     return NULL;
   void *ret = NULL;
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *we = rc_table_find(w);
   if (we != NULL && we->kind == 0 && we->dtor == Skink_weakref_dtor) {
     void *target = atomic_load(rc_weak_slot(w));
@@ -1705,7 +2695,7 @@ void *Skink_weak_get(void *w) {
       }
     }
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   return ret;
 }
 
@@ -1721,7 +2711,7 @@ void *Skink_weak_get(void *w) {
 // consume graphs built by rc_graph_build so the two can never diverge in
 // what counts as a vertex or an edge:
 //
-//   vertices: every registered kind-0 object with a non-NULL destructor.
+//   vertices: every live registered kind-0 object with a non-NULL destructor.
 //   edges:    pointer-sized words of the payload that exactly equal another
 //             vertex's key, EXCEPT:
 //               - slice headers contribute only `base` (`data` is an alias),
@@ -1808,9 +2798,9 @@ static int rc_graph_reserve_edge(int **edge_to, int **edge_next, int *edge_cap,
 // read lock internally; MUST be called without any rc_lock held.
 static int rc_graph_build(RCGraph *g) {
   memset(g, 0, sizeof(*g));
-  pthread_rwlock_rdlock(&rc_lock);
+  rc_rwlock_rdlock(&rc_lock_state);
   if (!rc_table || rc_table_cap == 0) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_rdunlock(&rc_lock_state);
     return 1;
   }
 
@@ -1818,11 +2808,18 @@ static int rc_graph_build(RCGraph *g) {
   for (size_t i = 0; i < rc_table_cap; i++) {
     if (rc_table[i].key != NULL && rc_table[i].kind == 0 &&
         rc_table[i].dtor != NULL) {
-      n++;
+      // Exact-size reuse keeps dead pooled blocks registered so their
+      // identity can be recycled without mutating the table. They are not
+      // graph vertices while count == 0: their payloads contain stale
+      // references owned by the previous incarnation, and treating those
+      // bytes as live edges corrupts both root and in-degree accounting.
+      RCHeader *hdr = (RCHeader *)((char *)rc_table[i].key - RC_PREFIX_SIZE);
+      if (atomic_load(&hdr->count) > 0)
+        n++;
     }
   }
   if (n == 0) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_rdunlock(&rc_lock_state);
     return 1;
   }
 
@@ -1840,7 +2837,7 @@ static int rc_graph_build(RCGraph *g) {
   int *xroots = (int *)malloc((size_t)n * sizeof(int));
   if (!keys || !sizes || !dtors || !rcs || !bucket_head || !bucket_next ||
       !xroots) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_rdunlock(&rc_lock_state);
     free(keys);
     free(sizes);
     free(dtors);
@@ -1858,10 +2855,13 @@ static int rc_graph_build(RCGraph *g) {
         rc_table[i].dtor != NULL) {
       void *k = rc_table[i].key;
       RCHeader *hdr = (RCHeader *)((char *)k - RC_PREFIX_SIZE);
+      int64_t live_count = atomic_load(&hdr->count);
+      if (live_count <= 0)
+        continue;
       keys[idx] = k;
       sizes[idx] = rc_table[i].size;
       dtors[idx] = rc_table[i].dtor;
-      rcs[idx] = atomic_load(&hdr->count);
+      rcs[idx] = live_count;
       uint64_t h = ((uint64_t)(uintptr_t)k >> 3) * 0x9E3779B97F4A7C15ULL;
       int b = (int)(h & (uint64_t)hash_mask);
       bucket_next[idx] = bucket_head[b];
@@ -1893,7 +2893,7 @@ static int rc_graph_build(RCGraph *g) {
   int64_t *in_deg = (int64_t *)calloc((size_t)n, sizeof(int64_t));
   int *self_loop = (int *)calloc((size_t)n, sizeof(int));
   if (!edge_head || !edge_to || !edge_next || !in_deg || !self_loop) {
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_rdunlock(&rc_lock_state);
     free(keys);
     free(sizes);
     free(dtors);
@@ -1965,7 +2965,7 @@ static int rc_graph_build(RCGraph *g) {
       }
     }
   }
-  pthread_rwlock_unlock(&rc_lock);
+  rc_rwlock_rdunlock(&rc_lock_state);
   free(bucket_head);
   free(bucket_next);
 
@@ -2292,7 +3292,7 @@ int64_t Skink_rc_collect_cycles(void) {
     // Re-check registration under the write lock: destructor cascades from
     // earlier force-releases may already have reclaimed this vertex.
     int doRelease = 0;
-    pthread_rwlock_wrlock(&rc_lock);
+    rc_rwlock_wrlock(&rc_lock_state);
     RCEntry *e = rc_table_find(k);
     if (e != NULL && e->kind == 0) {
       RCHeader *h = (RCHeader *)((char *)k - RC_PREFIX_SIZE);
@@ -2302,7 +3302,7 @@ int64_t Skink_rc_collect_cycles(void) {
         doRelease = 1;
       }
     }
-    pthread_rwlock_unlock(&rc_lock);
+    rc_rwlock_wrunlock(&rc_lock_state);
     if (doRelease) {
       // count 1 -> 0 runs the destructor outside the lock and cascades
       // through the cycle (see the proof above).

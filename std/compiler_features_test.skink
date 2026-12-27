@@ -192,6 +192,37 @@ pub fn TestSetLiteralString() {
     testing.AssertEqualInt(3, len(s), "string set literal len")
 }
 
+// TestSetLiteralNegativeConstants verifies compile-time scalar set
+// deduplication handles negative constants without confusing them with
+// positive values or losing insertion order-dependent count.
+pub fn TestSetLiteralNegativeConstants() {
+    s := set{-1, 2, -1, 3, 2, -2}
+    testing.AssertEqualInt(4, len(s), "negative/positive constant set literal len")
+}
+
+// TestSetLiteralNonconstantFallback verifies that a set literal containing
+// runtime values still uses the runtime duplicate scan and retains correct
+// membership semantics when the fast constant-literal path is unavailable.
+pub fn TestSetLiteralNonconstantFallback() {
+    x := 2
+    s := set{1, x, 3, x, 1}
+    testing.AssertEqualInt(3, len(s), "mixed constant/nonconstant set literal len")
+    if x in s {
+        testing.AssertEqualInt(1, 1, "runtime value in mixed set")
+    } else {
+        testing.AssertEqualInt(0, 1, "runtime value should be in mixed set")
+    }
+}
+
+// TestSetLiteralDynamicStringFallback verifies heap-backed string elements
+// continue through the runtime string comparison path rather than the
+// scalar compile-time path.
+pub fn TestSetLiteralDynamicStringFallback() {
+    x := "ap" + "ple"
+    s := set{"apple", x, "banana", x}
+    testing.AssertEqualInt(2, len(s), "dynamic string set literal len")
+}
+
 // TestSetMembership verifies in operator for set membership.
 pub fn TestSetMembership() {
     s := set{1, 2, 3, 4, 5}

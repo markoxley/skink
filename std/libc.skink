@@ -49,6 +49,7 @@ pub fn calloc(num: int, size: int) -> string {
 // undefined, so the callee can read a garbage length (comp_error.md
 // #145). int call-site arguments sign-extend automatically.
 extern fn memcpy(dest: string, src: string, n: int64) -> string
+extern fn memmove(dest: string, src: string, n: int64) -> string
 extern fn memset(dest: string, c: int, n: int64) -> string
 extern fn strlen(s: string) -> int
 extern fn strcmp(a: string, b: string) -> int

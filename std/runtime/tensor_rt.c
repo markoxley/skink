@@ -29,6 +29,8 @@
 extern int64_t Skink_slice_len(void *ptr);
 extern void *Skink_slice_data(void *ptr);
 extern void Skink_panic(char *msg);
+extern void *Skink_rc_alloc_uninit(int64_t payload_size);
+extern void *Skink_slice_hdr(void *data, int64_t len, int64_t cap, void *base);
 
 // Tensor represents a 2D matrix with row-major double-precision data.
 typedef struct {
@@ -46,6 +48,22 @@ static void skink_tensor_check_dims(int rows, int cols) {
       (int64_t)rows * (int64_t)cols > (int64_t)INT32_MAX) {
     Skink_panic((char *)"tensor: invalid dimensions");
   }
+}
+
+// Skink_tensor_uninit_data allocates a fat-slice header for count doubles
+// without zeroing the backing store. tensor.skink uses this only for result
+// tensors whose implementations overwrite every element before returning.
+// The backing count slot is maintained explicitly because map/slice copy
+// machinery expects element counts at payload-8.
+void *Skink_tensor_uninit_data(int64_t count) {
+  if (count < 0 || (uint64_t)count > (uint64_t)INT64_MAX / sizeof(double))
+    return NULL;
+  int64_t bytes = count * (int64_t)sizeof(double);
+  double *data = (double *)Skink_rc_alloc_uninit(bytes == 0 ? 1 : bytes);
+  if (!data)
+    return NULL;
+  *(int64_t *)((char *)data - 8) = count;
+  return Skink_slice_hdr(data, count, count, data);
 }
 
 // Skink_tensor_ones creates a tensor filled with 1.0 values.
@@ -101,6 +119,50 @@ Skink_tensor_matmul_data_row(const double *a_data, int k, const double *b_data,
   }
 }
 
+// Skink_tensor_gemv_data computes C = A * B for the common n == 1 case.
+// A scalar reduction loop cannot be vectorized by Clang without fast-math
+// because reassociation changes floating-point rounding. Tensor kernels are
+// already numerical kernels rather than bit-stable scalar folds, so use an
+// explicit AVX2 multi-accumulator reduction when available. The scalar
+// fallback keeps the original order on non-AVX targets.
+static void Skink_tensor_gemv_data(const double *__restrict a_data, int m,
+                                   int k, const double *__restrict b_data,
+                                   double *__restrict c_data) {
+  for (int i = 0; i < m; i++) {
+    const double *a_row = a_data + (int64_t)i * k;
+    double sum = 0.0;
+    int k_idx = 0;
+#ifdef __AVX2__
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    for (; k_idx + 8 <= k; k_idx += 8) {
+      acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a_row + k_idx),
+                             _mm256_loadu_pd(b_data + k_idx), acc0);
+      acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(a_row + k_idx + 4),
+                             _mm256_loadu_pd(b_data + k_idx + 4), acc1);
+    }
+    acc0 = _mm256_add_pd(acc0, acc1);
+    __m128d hi = _mm256_extractf128_pd(acc0, 1);
+    __m128d lo = _mm256_castpd256_pd128(acc0);
+    __m128d pair = _mm_add_pd(lo, hi);
+    pair = _mm_add_pd(pair, _mm_unpackhi_pd(pair, pair));
+    sum = _mm_cvtsd_f64(pair);
+    for (; k_idx + 4 <= k; k_idx += 4) {
+      __m256d prod = _mm256_mul_pd(_mm256_loadu_pd(a_row + k_idx),
+                                   _mm256_loadu_pd(b_data + k_idx));
+      __m128d psum = _mm_add_pd(_mm256_castpd256_pd128(prod),
+                                _mm256_extractf128_pd(prod, 1));
+      psum = _mm_add_pd(psum, _mm_unpackhi_pd(psum, psum));
+      sum += _mm_cvtsd_f64(psum);
+    }
+#endif
+    for (; k_idx < k; k_idx++) {
+      sum += a_row[k_idx] * b_data[k_idx];
+    }
+    c_data[i] = sum;
+  }
+}
+
 // Skink_tensor_matmul_data computes the full matrix product C = A * B with optional OpenMP parallelism.
 void Skink_tensor_matmul_data(const double *a_data, int m, int k,
                               const double *b_data, int n,
@@ -108,6 +170,10 @@ void Skink_tensor_matmul_data(const double *a_data, int m, int k,
   a_data = (const double *)Skink_slice_data((void *)a_data);
   b_data = (const double *)Skink_slice_data((void *)b_data);
   c_data = (double *)Skink_slice_data((void *)c_data);
+  if (n == 1) {
+    Skink_tensor_gemv_data(a_data, m, k, b_data, c_data);
+    return;
+  }
   if (m * k * n > 100000000) {
 #pragma omp parallel for
     for (int i = 0; i < m; i++) {

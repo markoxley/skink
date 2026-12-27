@@ -17,6 +17,9 @@ module strconv
 
 import "std/libc"
 
+extern fn Skink_itoa32(n: int) -> string
+extern fn Skink_itoa64(n: int64) -> string
+
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 
 extern fn strtod(s: string, endptr: string) -> float
@@ -243,89 +246,20 @@ pub fn ParseFloat(s: string) -> (float, bool) {
 // Itoa converts an integer to its decimal string representation.
 // The caller owns the returned string.
 pub fn Itoa(n: int) -> string {
-    if n == 0 {
-        s := libc.malloc(2)
-        Skink_mem_write_byte(s, int64(0), 48)
-        Skink_mem_write_byte(s, int64(1), 0)
-        return s
-    }
-    negative := false
-    // Use int64 for the absolute value to handle INT_MIN correctly.
-    // The emitter uses sext (sign-extend) for int-to-int64 casts,
-    // so negative values are preserved correctly.
-    val := int64(n)
-    if n < 0 {
-        negative = true
-        val = -val
-    }
-    // Count digits.
-    tmp := val
-    len := 0
-    for tmp > 0 {
-        len = len + 1
-        tmp = tmp / 10
-    }
-    if negative {
-        len = len + 1
-    }
-    s := libc.malloc(len + 1)
-    pos := len - 1
-    // Write digits from least significant to most, then reverse by position.
-    for val > 0 {
-        Skink_mem_write_byte(s, int64(pos), 48 + int(val % 10))
-        val = val / 10
-        pos = pos - 1
-    }
-    if negative {
-        Skink_mem_write_byte(s, int64(0), 45) // '-'
-    }
-    Skink_mem_write_byte(s, int64(len), 0)
-    return s
+    // Decimal conversion is a bounded runtime primitive. The previous
+    // implementation crossed the FFI boundary once per output byte and used a
+    // raw non-RC allocation, both dominating interpolation-heavy formatters
+    // and escaping normal ownership reclamation.
+    return Skink_itoa32(n)
 }
 
 // Itoa64 converts an int64 to its decimal string representation.
 // The caller owns the returned string.
 pub fn Itoa64(n: int64) -> string {
-    if n == int64(0) {
-        s := libc.malloc(2)
-        Skink_mem_write_byte(s, int64(0), 48)
-        Skink_mem_write_byte(s, int64(1), 0)
-        return s
-    }
-    negative := n < int64(0)
-    // Extract digits from the negative representation of the value:
-    // int64(0) - minInt64 overflows back to minInt64 (negative), which
-    // used to produce empty/garbage output. Negative accumulation needs
-    // no negation at any point, so minInt64 formats correctly. LLVM
-    // sdiv/srem truncate toward zero, so val % 10 is in [-9, 0] for the
-    // negative working value and 0 - digit recovers the positive digit.
-    val := n
-    if !negative {
-        val = int64(0) - val
-    }
-    tmp := val
-    len := 0
-    for tmp < int64(0) {
-        len = len + 1
-        tmp = tmp / int64(10)
-    }
-    if negative {
-        len = len + 1
-    }
-    s := libc.malloc(len + 1)
-    pos := len - 1
-    // Write digits from least significant to most, filling backwards.
-    for val < int64(0) {
-        digit := int64(0) - (val % int64(10))
-        Skink_mem_write_byte(s, int64(pos), 48 + int(digit))
-        val = val / int64(10)
-        pos = pos - 1
-    }
-    if negative {
-        Skink_mem_write_byte(s, int64(0), 45) // '-'
-    }
-    Skink_mem_write_byte(s, int64(len), 0)
-    return s
+    // Uses the same negative-accumulation rules as the former Skink
+    // implementation, including exact INT64_MIN formatting, without per-byte
+    // FFI traffic or a raw-allocation ownership escape.
+    return Skink_itoa64(n)
 }
 
 // FormatFloat converts a float to its decimal string representation with

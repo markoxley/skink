@@ -20,6 +20,8 @@ import "std/libc"
 
 extern fn Skink_mem_write_byte(ptr: string, idx: int64, val: int)
 extern fn Skink_mem_byte(ptr: string, idx: int64) -> int
+extern fn Skink_mem_alloc(size: int64) -> string
+extern fn Skink_base64_encode(data: string, length: int64) -> string
 import "std/errors"
 
 // Encode encodes the first length bytes of data as a Base64 string.
@@ -28,47 +30,18 @@ pub fn Encode(data: string, length: int) -> string {
     if length <= 0 {
         return ""
     }
-    // Standard Base64 alphabet per RFC 4648
-    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    result := ""
-    i := 0
-    // Process 3 bytes at a time, producing 4 Base64 characters
-    for i < length {
-        // Raw reads: data may be arbitrary binary (non-NUL-terminated),
-        // so a strlen-based bound is meaningless here.
-        b1 := Skink_mem_byte(data, int64(i))
-        b2 := 0
-        b3 := 0
-        if i + 1 < length {
-            b2 = Skink_mem_byte(data, int64(i + 1))
-        }
-        if i + 2 < length {
-            b3 = Skink_mem_byte(data, int64(i + 2))
-        }
-
-        // Split 24 bits into four 6-bit indices
-        i1 := b1 >> 2
-        i2 := ((b1 & 3) << 4) | (b2 >> 4)
-        i3 := ((b2 & 15) << 2) | (b3 >> 6)
-        i4 := b3 & 63
-
-        result = str.Concat(result, str.Substr(alphabet, i1, 1))
-        result = str.Concat(result, str.Substr(alphabet, i2, 1))
-        // Pad with '=' if fewer than 2 bytes remain
-        if i + 1 < length {
-            result = str.Concat(result, str.Substr(alphabet, i3, 1))
-        } else {
-            result = str.Concat(result, "=")
-        }
-        // Pad with '=' if fewer than 3 bytes remain
-        if i + 2 < length {
-            result = str.Concat(result, str.Substr(alphabet, i4, 1))
-        } else {
-            result = str.Concat(result, "=")
-        }
-        i = i + 3
+    // The codec is a bounded runtime primitive: a Skink-level implementation
+    // necessarily crosses the FFI boundary several times per byte for raw
+    // binary reads and writes, which dominated even an exact-size-allocation
+    // implementation. The C runtime performs the same RFC 4648 encoding in
+    // one allocation and one pass while preserving binary-safe length
+    // semantics. A null result is memory/length overflow failure and is
+    // surfaced as an empty string, matching the existing non-error API.
+    encoded := Skink_base64_encode(data, int64(length))
+    if int64(encoded) == 0 {
+        return ""
     }
-    return result
+    return encoded
 }
 
 // Decode decodes a Base64 string back to binary data.

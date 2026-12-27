@@ -139,9 +139,29 @@ pub fn Zeros(shape: []int) -> Tensor {
     return Tensor{data: data, shape: shape, rank: rank}
 }
 
+// uninitTensor creates a tensor whose data backing is not zero-filled.
+// It is private and may be used only for results whose implementation
+// writes every element before the tensor can be observed. The shape
+// validation and overflow rules exactly match Zeros.
+fn uninitTensor(shape: []int) -> Tensor {
+    rank := len(shape)
+    total := int64(1)
+    for i := 0; i < rank; i = i + 1 {
+        if shape[i] <= 0 {
+            panic("tensor.uninitTensor: dimensions must be positive")
+        }
+        total = total * int64(shape[i])
+        if total > int64(536870911) {
+            panic("tensor.uninitTensor: shape too large")
+        }
+    }
+    data := Skink_tensor_uninit_data(total)
+    return Tensor{data: data, shape: shape, rank: rank}
+}
+
 // Ones creates a tensor filled with ones.
 pub fn Ones(shape: []int) -> Tensor {
-    t := Zeros(shape)
+    t := uninitTensor(shape)
     for i := 0; i < len(t.data); i = i + 1 {
         t.data[i] = 1.0
     }
@@ -150,7 +170,7 @@ pub fn Ones(shape: []int) -> Tensor {
 
 // Random creates a tensor with random values between 0 and 1.
 pub fn Random(shape: []int) -> Tensor {
-    t := Zeros(shape)
+    t := uninitTensor(shape)
     for i := 0; i < len(t.data); i = i + 1 {
         t.data[i] = nextRandom()
     }
@@ -158,6 +178,7 @@ pub fn Random(shape: []int) -> Tensor {
 }
 
 extern fn Skink_tensor_matmul_data(aData: []float, m: int, k: int, bData: []float, n: int, cData: []float)
+extern fn Skink_tensor_uninit_data(count: int64) -> []float
 
 extern fn Skink_tensor_matmul4(m: int, k: int, n: int, aData: []float,
                                b0Data: []float, c0Data: []float,
@@ -206,9 +227,77 @@ pub fn MatMul(a: Tensor, b: Tensor) -> Tensor {
     m := a.shape[0]
     k := a.shape[1]
     n := b.shape[1]
-    result := Zeros([m, n])
+    result := uninitTensor([m, n])
     Skink_tensor_matmul_data(a.data, m, k, b.data, n, result.data)
     return result
+}
+
+
+// MatMulInto computes C = A @ B into an existing output tensor without
+// allocating a replacement backing array. out must already have the exact
+// MxN shape implied by a and b. Graph executors use this to reuse node
+// storage across repeated forward passes; callers needing an independent
+// result should use MatMul instead.
+pub fn MatMulInto(a: Tensor, b: Tensor, out: *Tensor) {
+    if a.rank != 2 || b.rank != 2 || a.shape[1] != b.shape[0] {
+        panic("MatMulInto: dimension mismatch (a must be MxK, b must be KxN)")
+    }
+    m := a.shape[0]
+    k := a.shape[1]
+    n := b.shape[1]
+    if out.rank != 2 || out.shape[0] != m || out.shape[1] != n || len(out.data) != m * n {
+        panic("MatMulInto: output shape mismatch")
+    }
+    Skink_tensor_matmul_data(a.data, m, k, b.data, n, out.data)
+}
+
+// AddInto computes element-wise a + b into an existing output tensor.
+// The fast in-place form requires equal lengths; broadcasting callers use Add.
+pub fn AddInto(a: Tensor, b: Tensor, out: *Tensor) {
+    if len(a.data) != len(b.data) || len(out.data) != len(a.data) {
+        panic("AddInto: output/input length mismatch")
+    }
+    Skink_tensor_add_data(a.data, b.data, len(a.data), out.data)
+}
+
+// SubInto computes element-wise a - b into an existing output tensor.
+pub fn SubInto(a: Tensor, b: Tensor, out: *Tensor) {
+    if len(a.data) != len(b.data) || len(out.data) != len(a.data) {
+        panic("SubInto: output/input length mismatch")
+    }
+    Skink_tensor_sub_data(a.data, b.data, len(a.data), out.data)
+}
+
+// MulInto computes element-wise a * b into an existing output tensor.
+pub fn MulInto(a: Tensor, b: Tensor, out: *Tensor) {
+    if len(a.data) != len(b.data) || len(out.data) != len(a.data) {
+        panic("MulInto: output/input length mismatch")
+    }
+    Skink_tensor_mul_data(a.data, b.data, len(a.data), out.data)
+}
+
+// ReLUInto applies ReLU into an existing output tensor.
+pub fn ReLUInto(a: Tensor, out: *Tensor) {
+    if len(out.data) != len(a.data) {
+        panic("ReLUInto: output/input length mismatch")
+    }
+    Skink_tensor_relu_data(a.data, len(a.data), out.data)
+}
+
+// SigmoidInto applies sigmoid into an existing output tensor.
+pub fn SigmoidInto(a: Tensor, out: *Tensor) {
+    if len(out.data) != len(a.data) {
+        panic("SigmoidInto: output/input length mismatch")
+    }
+    Skink_tensor_sigmoid_data(a.data, len(a.data), out.data)
+}
+
+// TanhInto applies tanh into an existing output tensor.
+pub fn TanhInto(a: Tensor, out: *Tensor) {
+    if len(out.data) != len(a.data) {
+        panic("TanhInto: output/input length mismatch")
+    }
+    Skink_tensor_tanh_data(a.data, len(a.data), out.data)
 }
 
 // Transpose swaps the last two dimensions of a tensor.
@@ -221,7 +310,7 @@ pub fn Transpose(t: Tensor) -> Tensor {
     if t.rank > 1 {
         cols = t.shape[1]
     }
-    result := Zeros([cols, rows])
+    result := uninitTensor([cols, rows])
     Skink_tensor_transpose_data(t.data, rows, cols, result.data)
     return result
 }
@@ -230,7 +319,7 @@ pub fn Transpose(t: Tensor) -> Tensor {
 // Supports broadcasting when b has fewer elements than a
 // (e.g. adding a [1, n] bias to a [batch, n] matrix).
 pub fn Add(a: Tensor, b: Tensor) -> Tensor {
-    result := Zeros(a.shape)
+    result := uninitTensor(a.shape)
     aLen := len(a.data)
     bLen := len(b.data)
     if aLen == bLen {
@@ -246,7 +335,7 @@ pub fn Add(a: Tensor, b: Tensor) -> Tensor {
 // Sub performs element-wise subtraction.
 // Supports broadcasting when b has fewer elements than a.
 pub fn Sub(a: Tensor, b: Tensor) -> Tensor {
-    result := Zeros(a.shape)
+    result := uninitTensor(a.shape)
     aLen := len(a.data)
     bLen := len(b.data)
     if aLen == bLen {
@@ -262,7 +351,7 @@ pub fn Sub(a: Tensor, b: Tensor) -> Tensor {
 // Mul performs element-wise multiplication.
 // Supports broadcasting when b has fewer elements than a.
 pub fn Mul(a: Tensor, b: Tensor) -> Tensor {
-    result := Zeros(a.shape)
+    result := uninitTensor(a.shape)
     aLen := len(a.data)
     bLen := len(b.data)
     if aLen == bLen {
@@ -277,7 +366,7 @@ pub fn Mul(a: Tensor, b: Tensor) -> Tensor {
 
 // Scale multiplies every element by a scalar.
 pub fn Scale(t: Tensor, s: float) -> Tensor {
-    result := Zeros(t.shape)
+    result := uninitTensor(t.shape)
     Skink_tensor_scale_data(t.data, len(t.data), s, result.data)
     return result
 }
@@ -291,28 +380,28 @@ pub fn Sum(t: Tensor) -> float {
 
 // ReLU applies rectified linear unit.
 pub fn ReLU(t: Tensor) -> Tensor {
-    result := Zeros(t.shape)
+    result := uninitTensor(t.shape)
     Skink_tensor_relu_data(t.data, len(t.data), result.data)
     return result
 }
 
 // Sigmoid applies the logistic function.
 pub fn Sigmoid(t: Tensor) -> Tensor {
-    result := Zeros(t.shape)
+    result := uninitTensor(t.shape)
     Skink_tensor_sigmoid_data(t.data, len(t.data), result.data)
     return result
 }
 
 // Tanh applies hyperbolic tangent.
 pub fn Tanh(t: Tensor) -> Tensor {
-    result := Zeros(t.shape)
+    result := uninitTensor(t.shape)
     Skink_tensor_tanh_data(t.data, len(t.data), result.data)
     return result
 }
 
 // Softmax applies softmax along the last dimension.
 pub fn Softmax(t: Tensor) -> Tensor {
-    result := Zeros(t.shape)
+    result := uninitTensor(t.shape)
     rows := t.shape[0]
     cols := 1
     if t.rank > 1 {

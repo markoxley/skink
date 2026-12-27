@@ -211,9 +211,7 @@ pub fn Param(g: *Graph, name: string, shape: []int) -> int {
 // ParamRandom creates a trainable parameter with random initialization.
 pub fn ParamRandom(g: *Graph, name: string, shape: []int) -> int {
     id := Param(g, name, shape)
-    node := g.nodes[id]
-    node.Value = tsr.Random(shape)
-    g.nodes[id] = node
+    g.nodes[id].Value = tsr.Random(shape)
     return id
 }
 
@@ -240,9 +238,7 @@ pub fn SetInput(g: *Graph, id: int, data: tsr.Tensor) -> errors.Error {
     if id < 0 || id >= len(g.nodes) {
         return errors.New("node ID out of range")
     }
-    node := g.nodes[id]
-    node.Value = data
-    g.nodes[id] = node
+    g.nodes[id].Value = data
     return errors.New("")
 }
 
@@ -251,9 +247,7 @@ pub fn SetParam(g: *Graph, id: int, data: tsr.Tensor) -> errors.Error {
     if id < 0 || id >= len(g.nodes) {
         return errors.New("node ID out of range")
     }
-    node := g.nodes[id]
-    node.Value = data
-    g.nodes[id] = node
+    g.nodes[id].Value = data
     return errors.New("")
 }
 
@@ -390,70 +384,113 @@ pub fn Forward(g: *Graph, id: int) -> (tsr.Tensor, errors.Error) {
     if id < 0 || id >= len(g.nodes) {
         return tsr.Zeros(shape1(1)), errors.New("node ID out of range")
     }
-    node := g.nodes[id]
+    // Read scalar fields directly from the graph slot. Copying the entire
+    // Node struct into a local retains and later releases every tensor,
+    // string, and slice field on every recursive step, dwarfing the small
+    // tensor kernels used by many graphs.
+    nodeOp := g.nodes[id].Op
     // Input and param nodes already have values
-    if node.Op == OP_INPUT || node.Op == OP_PARAM {
-        return node.Value, errors.New("")
+    if nodeOp == OP_INPUT || nodeOp == OP_PARAM {
+        return g.nodes[id].Value, errors.New("")
     }
-    if len(node.inputs) == 0 {
-        return node.Value, errors.New("")
+    if len(g.nodes[id].inputs) == 0 {
+        return g.nodes[id].Value, errors.New("")
     }
-    // Recursively forward all inputs
-    var inputVals []tsr.Tensor
-    for i := 0; i < len(node.inputs); i = i + 1 {
-        val, err := Forward(g, node.inputs[i])
+    // Recursively forward all inputs. Every operator currently has at
+    // most two inputs, so keep them in fixed local values rather than
+    // allocating and growing a one-off []Tensor backing array for every
+    // node on every forward pass.
+    var input0 tsr.Tensor
+    var input1 tsr.Tensor
+    for i := 0; i < len(g.nodes[id].inputs); i = i + 1 {
+        val, err := Forward(g, g.nodes[id].inputs[i])
         if err.message != "" {
             return tsr.Zeros(shape1(1)), err
         }
-        inputVals = append(inputVals, val)
+        if i == 0 {
+            input0 = val
+        } else if i == 1 {
+            input1 = val
+        }
     }
     // Compute output based on op type
     var result tsr.Tensor
-    if node.Op == OP_ADD {
-        result = tsr.Add(inputVals[0], inputVals[1])
-    } else if node.Op == OP_SUB {
-        result = tsr.Sub(inputVals[0], inputVals[1])
-    } else if node.Op == OP_MUL {
-        result = tsr.Mul(inputVals[0], inputVals[1])
-    } else if node.Op == OP_MATMUL {
-        result = tsr.MatMul(inputVals[0], inputVals[1])
-    } else if node.Op == OP_RELU {
-        result = tsr.ReLU(inputVals[0])
-    } else if node.Op == OP_SIGMOID {
-        result = tsr.Sigmoid(inputVals[0])
-    } else if node.Op == OP_TANH {
-        result = tsr.Tanh(inputVals[0])
-    } else if node.Op == OP_SOFTMAX {
-        result = tsr.Softmax(inputVals[0])
-    } else if node.Op == OP_TRANSPOSE {
-        result = tsr.Transpose(inputVals[0])
-    } else if node.Op == OP_SUM {
+    // Reuse the node's existing value backing for the regular dense unary/
+    // binary operators. Node values are graph-internal execution storage;
+    // recomputing them does not mutate input or parameter tensors. This
+    // removes one tensor backing allocation and one shape-literal allocation
+    // from every operator on every repeated forward pass.
+    reusedOutput := false
+    if nodeOp == OP_ADD && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) {
+        tsr.AddInto(input0, input1, &g.nodes[id].Value)
+        reusedOutput = true
+    } else if nodeOp == OP_SUB && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) {
+        tsr.SubInto(input0, input1, &g.nodes[id].Value)
+        reusedOutput = true
+    } else if nodeOp == OP_MUL && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) {
+        tsr.MulInto(input0, input1, &g.nodes[id].Value)
+        reusedOutput = true
+    } else if nodeOp == OP_MATMUL && input0.rank == 2 && input1.rank == 2 && len(g.nodes[id].Value.data) == input0.shape[0] * input1.shape[1] {
+        tsr.MatMulInto(input0, input1, &g.nodes[id].Value)
+        reusedOutput = true
+    } else if nodeOp == OP_RELU && len(g.nodes[id].Value.data) == len(input0.data) {
+        tsr.ReLUInto(input0, &g.nodes[id].Value)
+        reusedOutput = true
+    } else if nodeOp == OP_SIGMOID && len(g.nodes[id].Value.data) == len(input0.data) {
+        tsr.SigmoidInto(input0, &g.nodes[id].Value)
+        reusedOutput = true
+    } else if nodeOp == OP_TANH && len(g.nodes[id].Value.data) == len(input0.data) {
+        tsr.TanhInto(input0, &g.nodes[id].Value)
+        reusedOutput = true
+    }
+    if reusedOutput {
+        result = g.nodes[id].Value
+    } else if nodeOp == OP_ADD {
+        result = tsr.Add(input0, input1)
+    } else if nodeOp == OP_SUB {
+        result = tsr.Sub(input0, input1)
+    } else if nodeOp == OP_MUL {
+        result = tsr.Mul(input0, input1)
+    } else if nodeOp == OP_MATMUL {
+        result = tsr.MatMul(input0, input1)
+    } else if nodeOp == OP_RELU {
+        result = tsr.ReLU(input0)
+    } else if nodeOp == OP_SIGMOID {
+        result = tsr.Sigmoid(input0)
+    } else if nodeOp == OP_TANH {
+        result = tsr.Tanh(input0)
+    } else if nodeOp == OP_SOFTMAX {
+        result = tsr.Softmax(input0)
+    } else if nodeOp == OP_TRANSPOSE {
+        result = tsr.Transpose(input0)
+    } else if nodeOp == OP_SUM {
         result = tsr.Zeros(shape1(1))
-        s := tsr.Sum(inputVals[0])
+        s := tsr.Sum(input0)
         result.Set(scalarIdx(), s)
-    } else if node.Op == OP_MEAN {
+    } else if nodeOp == OP_MEAN {
         result = tsr.Zeros(shape1(1))
-        s := tsr.Sum(inputVals[0])
-        n := shapeLen(inputVals[0].Shape())
+        s := tsr.Sum(input0)
+        n := shapeLen(input0.Shape())
         result.Set(scalarIdx(), s / float(n))
-    } else if node.Op == OP_LOSS_MSE {
-        diff := tsr.Sub(inputVals[0], inputVals[1])
+    } else if nodeOp == OP_LOSS_MSE {
+        diff := tsr.Sub(input0, input1)
         sq := tsr.Mul(diff, diff)
         s := tsr.Sum(sq)
-        n := shapeLen(inputVals[0].Shape())
+        n := shapeLen(input0.Shape())
         result = tsr.Zeros(shape1(1))
         result.Set(scalarIdx(), s / float(n))
-    } else if node.Op == OP_LOSS_CE {
+    } else if nodeOp == OP_LOSS_CE {
         // Cross-entropy: -sum(target * log(pred)) — approximate with -sum(target*pred)
-        s := tsr.Sum(tsr.Mul(inputVals[1], inputVals[0]))
+        s := tsr.Sum(tsr.Mul(input1, input0))
         result = tsr.Zeros(shape1(1))
         result.Set(scalarIdx(), -s)
     } else {
-        result = node.Value
+        result = g.nodes[id].Value
     }
-    // Store result
-    node.Value = result
-    g.nodes[id] = node
+    // Store result directly in the graph node. Copying the whole node out
+    // and back used to perform several redundant struct/tensor retain and
+    // release cycles on every forward pass.
+    g.nodes[id].Value = result
     return result, errors.New("")
 }
 
@@ -464,17 +501,13 @@ pub fn Forward(g: *Graph, id: int) -> (tsr.Tensor, errors.Error) {
 // ZeroGrads resets all gradients to zero.
 pub fn ZeroGrads(g: *Graph) {
     for i := 0; i < len(g.nodes); i = i + 1 {
-        node := g.nodes[i]
-        node.Grad = tsr.Zeros(node.shape)
-        g.nodes[i] = node
+        g.nodes[i].Grad = tsr.Zeros(g.nodes[i].shape)
     }
 }
 
 // accGrad accumulates gradient into node id.
 fn accGrad(g: *Graph, id: int, grad: tsr.Tensor) {
-    node := g.nodes[id]
-    node.Grad = tsr.Add(node.Grad, grad)
-    g.nodes[id] = node
+    g.nodes[id].Grad = tsr.Add(g.nodes[id].Grad, grad)
 }
 
 // Backward executes the backward pass from the given node.
@@ -485,9 +518,7 @@ pub fn Backward(g: *Graph, id: int) -> errors.Error {
     }
     ZeroGrads(g)
     // Set gradient at output to 1.0
-    node := g.nodes[id]
-    node.Grad = tsr.Ones(node.shape)
-    g.nodes[id] = node
+    g.nodes[id].Grad = tsr.Ones(g.nodes[id].shape)
     // Backpropagate in reverse topological order (nodes are appended in
     // dependency order, so iterating backwards visits consumers before producers).
     i := len(g.nodes) - 1
@@ -585,8 +616,7 @@ pub struct SGD {
             if node.Op != OP_PARAM {
                 continue
             }
-            node.Value = tsr.Sub(node.Value, tsr.Scale(node.Grad, self.lr))
-            g.nodes[i] = node
+            g.nodes[i].Value = tsr.Sub(node.Value, tsr.Scale(node.Grad, self.lr))
         }
     }
 }
@@ -646,8 +676,7 @@ pub struct Adam {
                 }
                 update.SetFlat(e, self.lr * mHat / sqrtV)
             }
-            node.Value = tsr.Sub(node.Value, update)
-            g.nodes[i] = node
+            g.nodes[i].Value = tsr.Sub(node.Value, update)
         }
     }
 }
