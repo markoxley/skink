@@ -19,8 +19,13 @@
 #include <stdint.h>
 #include <string.h>
 
+typedef void (*SkinkDtor)(void *payload);
+
 void *Skink_rc_alloc(int64_t payload_size);
+void *Skink_rc_alloc_typed(int64_t payload_size, SkinkDtor dtor);
 void Skink_rc_release(void *ptr);
+void Skink_mem_free(void *ptr);
+int64_t Skink_rc_live_bytes(void);
 void *Skink_mem_realloc(void *ptr, int64_t size);
 int64_t Skink_str_len(void *p);
 int Skink_str_set_len(void *p, int64_t len);
@@ -32,6 +37,12 @@ void Skink_panic(char *msg) {
     (void)msg;
     fprintf(stderr, "unexpected Skink panic in allocation harness\n");
     exit(2);
+}
+
+static int typed_dtor_calls = 0;
+static void typed_counting_dtor(void *payload) {
+    (void)payload;
+    typed_dtor_calls++;
 }
 
 // rc_rt.c is compiled with malloc/calloc/realloc renamed to these wrappers.
@@ -178,6 +189,63 @@ int main(void) {
             fprintf(stderr, "medium pool churn changed live-object accounting\n");
             return 1;
         }
+    }
+
+    // Skink_mem_free of a pooled destructor-free block must complete the
+    // same death accounting as Skink_rc_release: before the fix it ignored
+    // pooled statuses entirely, so live-byte counters grew monotonically on
+    // every libc.free of a small RC block (e.g. str.Builder.Free on an
+    // exactly-full buffer).
+    int64_t mf_bytes0 = Skink_rc_live_bytes();
+    int64_t mf_objs0 = Skink_rc_live_objects();
+    void *mfu = Skink_rc_alloc(16);
+    if (!mfu) {
+        fprintf(stderr, "mem_free untyped allocation failed\n");
+        return 1;
+    }
+    Skink_mem_free(mfu);
+    if (Skink_rc_live_bytes() != mf_bytes0 || Skink_rc_live_objects() != mf_objs0) {
+        fprintf(stderr, "mem_free of pooled untyped block unbalanced counters\n");
+        return 1;
+    }
+
+    // Skink_mem_free of a pooled TYPED block must run the destructor exactly
+    // once and publish the pool slot as reusable. Before the fix the slot
+    // stayed reserved-but-never-ready for that size/class, so the identical
+    // allocation could never reuse the block.
+    typed_dtor_calls = 0;
+    void *mft = Skink_rc_alloc_typed(16, typed_counting_dtor);
+    if (!mft) {
+        fprintf(stderr, "mem_free typed allocation failed\n");
+        return 1;
+    }
+    void *mft_addr = mft;
+    Skink_mem_free(mft);
+    if (typed_dtor_calls != 1) {
+        fprintf(stderr, "mem_free of pooled typed block ran destructor %d times, want 1\n", typed_dtor_calls);
+        return 1;
+    }
+    if (Skink_rc_live_bytes() != mf_bytes0 || Skink_rc_live_objects() != mf_objs0) {
+        fprintf(stderr, "mem_free of pooled typed block unbalanced counters\n");
+        return 1;
+    }
+    void *mft2 = Skink_rc_alloc_typed(16, typed_counting_dtor);
+    if (!mft2) {
+        fprintf(stderr, "mem_free typed reallocation failed\n");
+        return 1;
+    }
+    if (mft2 != mft_addr) {
+        fprintf(stderr, "mem_free typed block never became reusable in the exact-size pool\n");
+        return 1;
+    }
+    Skink_rc_release(mft2);
+    if (typed_dtor_calls != 2) {
+        fprintf(stderr, "reused typed block destructor count %d, want 2\n", typed_dtor_calls);
+        return 1;
+    }
+    if (Skink_rc_live_bytes() != mf_bytes0 || Skink_rc_live_objects() != mf_objs0) {
+        fprintf(stderr, "typed pool churn unbalanced counters\n");
+        return 1;
     }
 
     puts("runtime allocation failure checks passed");

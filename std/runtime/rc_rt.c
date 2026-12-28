@@ -952,6 +952,47 @@ static int rc_release_locked(void *ptr, SkinkDtor *dtorOut,
   return 2;
 }
 
+// rc_finish_release completes a death prepared by rc_release_locked, outside
+// the registry lock. Shared by Skink_rc_release and Skink_mem_free so the two
+// paths can never diverge again: before this factorization mem_free silently
+// dropped pooled statuses 4 and 5, skipping the destructor, the pool-ready
+// publication, and the live-byte accounting for every manually freed small
+// RC block.
+//   status 2: non-pooled death — run destructor, account, retire memory.
+//   status 3: slice-view death — release the backing reference without the lock.
+//   status 4: pooled destructor-free death — accounting only; the block stays
+//             allocated and registered in this thread's reuse cache.
+//   status 5: pooled typed death — run the destructor once, then publish the
+//             reserved slot as reusable; accounting as for status 4.
+// Pooled blocks deliberately retain allocation identity for exact-size reuse.
+// No serial invalidation is needed on statuses 4/5: a valid caller cannot
+// retain or observe the dead reference, and the reused registry entry has the
+// same size, destructor class, and initial logical length.
+void Skink_rc_release(void *ptr);
+
+static void rc_finish_release(int status, void *ptr, SkinkDtor dtor,
+                              RCHeader *header, int64_t allocSize, void *viewBase) {
+  if (status == 2) {
+    if (dtor)
+      dtor(ptr);
+    rc_record_free(allocSize);
+    (void)rc_serial_next();
+    (void)rc_strlen_serial_next();
+    rc_retire(header, allocSize + RC_PREFIX_SIZE);
+    rc_pending_pop(header);
+  } else if (status == 5) {
+    if (dtor) {
+      dtor(ptr);
+      (void)rc_pool_mark_ready(ptr, allocSize, dtor);
+    }
+    rc_record_free(allocSize);
+  } else if (status == 4) {
+    rc_record_free(allocSize);
+  } else if (status == 3) {
+    Skink_rc_release(viewBase);
+  }
+}
+
 // Skink_rc_retain increments the reference count of an RC-managed pointer.
 // Slice-view entries (kind 3) bump the view's own refcount — the view holds
 // a single reference on its backing array for the entry's whole lifetime.
@@ -1091,37 +1132,7 @@ void Skink_rc_release(void *ptr) {
   rc_rwlock_wrlock(&rc_lock_state);
   int status = rc_release_locked(ptr, &dtor, &header, &allocSize, &viewBase);
   rc_rwlock_wrunlock(&rc_lock_state);
-  if (status == 2) {
-    if (dtor)
-      dtor(ptr);
-    rc_record_free(allocSize);
-    (void)rc_serial_next();
-    (void)rc_strlen_serial_next();
-    rc_retire(header, allocSize + RC_PREFIX_SIZE);
-    rc_pending_pop(header);
-  } else if (status == 5) {
-    // Typed cached blocks still need their destructor once; the memory and
-    // registry entry are retained for reuse after that destructor has run.
-    if (dtor) {
-      dtor(ptr);
-      (void)rc_pool_mark_ready(ptr, allocSize, dtor);
-    }
-    // Pooled blocks deliberately retain allocation identity for exact-size
-    // reuse. No serial invalidation is needed: a valid caller cannot retain
-    // or observe the dead reference, and the reused registry entry has the
-    // same size, destructor class, and initial logical length.
-    rc_record_free(allocSize);
-  } else if (status == 4) {
-    // The block remains allocated and registered in this thread's reuse
-    // cache. Only the logical live counters change while it is dead; see
-    // the pooled-identity comment above.
-    rc_record_free(allocSize);
-  } else if (status == 3) {
-    // Last reference to a slice view dropped: release the view's hold on
-    // its backing array. Done outside the lock — release is not reentrant
-    // under rc_lock.
-    Skink_rc_release(viewBase);
-  }
+  rc_finish_release(status, ptr, dtor, header, allocSize, viewBase);
 }
 
 // Generic array element destructor helpers.
@@ -1459,14 +1470,8 @@ void Skink_mem_free(void *ptr) {
   if (raw) {
     rc_retire(ptr, allocSize);
     rc_pending_pop(ptr);
-  } else if (status == 2) {
-    if (dtor)
-      dtor(ptr);
-    rc_record_free(allocSize);
-    rc_retire(header, allocSize + RC_PREFIX_SIZE);
-    rc_pending_pop(header);
-  } else if (status == 3) {
-    Skink_rc_release(viewBase);
+  } else {
+    rc_finish_release(status, ptr, dtor, header, allocSize, viewBase);
   }
 }
 
