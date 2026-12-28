@@ -132,7 +132,7 @@ static void Skink_tensor_gemv_data(const double *__restrict a_data, int m,
     const double *a_row = a_data + (int64_t)i * k;
     double sum = 0.0;
     int k_idx = 0;
-#ifdef __AVX2__
+#if defined(__AVX2__) && defined(__FMA__)
     __m256d acc0 = _mm256_setzero_pd();
     __m256d acc1 = _mm256_setzero_pd();
     for (; k_idx + 8 <= k; k_idx += 8) {
@@ -254,7 +254,7 @@ lstm_matmul_block(const double *__restrict a, int a_stride,
       c[i * n + j] = 0.0;
   }
 
-#ifdef __AVX2__
+#if defined(__AVX2__) && defined(__FMA__)
   double bb[LSTM_KB * LSTM_NB] __attribute__((aligned(32)));
 
   for (int k0 = 0; k0 < k; k0 += LSTM_KB) {
