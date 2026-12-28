@@ -549,6 +549,23 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
+    # An explicit --out naming a file that already exists is never silently
+    # overwritten either: overwriting evidence or comparison artifacts is a
+    # deliberate act requiring --force. The ephemeral default path under
+    # bench/results/ is exempt — it is the scratch location for ordinary
+    # runs and is freely regenerated.
+    results_dir = (ROOT / "bench" / "results").resolve()
+    try:
+        out.resolve().relative_to(results_dir)
+        in_results = True
+    except ValueError:
+        in_results = False
+    if not in_baselines and not in_results and out.exists() and not args.force:
+        print(
+            f"refusing to overwrite existing output {out}; pass --force or choose a fresh path",
+            file=sys.stderr,
+        )
+        return 2
 
     executables = discover_executables(args.cc)
     samples = execute_round_robin(executables, args.reps, args.warmups)
