@@ -15,6 +15,7 @@
 
 #include "skink_compat.h"
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #if defined(_WIN32) || defined(__MINGW32__)
 typedef int64_t atomic_int_fast64_t;
@@ -147,14 +148,29 @@ static size_t rc_table_count = 0;
 // destructors while holding it.
 static atomic_int_fast64_t rc_lock_state = 0;
 
+// rc_spin_pause backs off inside a contended lock acquisition: a few pure
+// spins first (the uncontended-ish case, where yielding would cost more
+// than the wait), then sched_yield so that on oversubscribed machines the
+// thread holding the lock — or the writer waiting for readers — is
+// actually scheduled. Without the yield a spinning reader or writer can
+// starve the very thread it waits on when threads outnumber cores.
+static inline void rc_spin_pause(int *spins) {
+  (*spins)++;
+  if (*spins > 32) {
+    sched_yield();
+  }
+}
+
 // rc_rwlock_rdlock acquires a shared registry lock.
 static inline void rc_rwlock_rdlock(atomic_int_fast64_t *state) {
+  int spins = 0;
   for (;;) {
     int64_t cur = atomic_load(state);
     if ((cur & 1) == 0 &&
         atomic_compare_exchange_weak(state, &cur, cur + 2)) {
       return;
     }
+    rc_spin_pause(&spins);
   }
 }
 
@@ -165,14 +181,18 @@ static inline void rc_rwlock_rdunlock(atomic_int_fast64_t *state) {
 
 // rc_rwlock_wrlock acquires the exclusive registry lock.
 static inline void rc_rwlock_wrlock(atomic_int_fast64_t *state) {
+  int spins = 0;
   for (;;) {
     int64_t cur = atomic_load(state);
     if ((cur & 1) == 0 &&
         atomic_compare_exchange_weak(state, &cur, cur | 1)) {
       break;
     }
+    rc_spin_pause(&spins);
   }
+  spins = 0;
   while ((atomic_load(state) & ~(int64_t)1) != 0) {
+    rc_spin_pause(&spins);
   }
 }
 
