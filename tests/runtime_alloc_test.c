@@ -26,6 +26,8 @@ void *Skink_rc_alloc_typed(int64_t payload_size, SkinkDtor dtor);
 void Skink_rc_release(void *ptr);
 void Skink_mem_free(void *ptr);
 int64_t Skink_rc_live_bytes(void);
+int64_t Skink_rc_count(void *ptr);
+void *Skink_rc_retain(void *ptr);
 void *Skink_mem_realloc(void *ptr, int64_t size);
 int64_t Skink_str_len(void *p);
 int Skink_str_set_len(void *p, int64_t len);
@@ -247,6 +249,55 @@ int main(void) {
         fprintf(stderr, "typed pool churn unbalanced counters\n");
         return 1;
     }
+
+    // Thread-local classification collision across foreign free -> RC birth.
+    // glibc's tcache returns a just-freed chunk for the next same-size malloc,
+    // which makes same-address reuse deterministic in this single-threaded
+    // harness: the payload allocation for a 56-byte RC block mallocs exactly
+    // 56 + RC_PREFIX_SIZE(24) = 80 bytes. Before the serial-invalidation fix,
+    // the FOREIGN classification cached while probing the foreign block stayed
+    // valid across the free, so retain/release on the live RC object that
+    // inherited the address became silent no-ops.
+    size_t coll_total = 56 + 24;
+    void *foreign = malloc(coll_total);
+    if (!foreign) {
+        fprintf(stderr, "foreign collision allocation failed\n");
+        return 1;
+    }
+    // Cache the FOREIGN classification through the public retain path. The
+    // cached key must be the future PAYLOAD address: RC objects are keyed by
+    // payload, which lives RC_PREFIX_SIZE(24) bytes into the malloc chunk.
+    void *probe = (char *)foreign + 24;
+    Skink_rc_retain(probe);
+    free(foreign);
+    // The first 80-byte malloc after the free is the RC payload allocation
+    // itself: no allocation of that size can intervene inside rc_alloc_impl.
+    void *inheritor = Skink_rc_alloc(56);
+    if (!inheritor) {
+        fprintf(stderr, "inheritor allocation failed\n");
+        return 1;
+    }
+    if (inheritor != probe) {
+        fprintf(stderr, "allocator did not reuse the freed chunk; harness assumption broken\n");
+        return 1;
+    }
+    int64_t before_retain = Skink_rc_count(inheritor);
+    if (before_retain != 1) {
+        fprintf(stderr, "inheritor count %ld before retain, want 1\n", (long)before_retain);
+        return 1;
+    }
+    Skink_rc_retain(inheritor);
+    int64_t after_retain = Skink_rc_count(inheritor);
+    if (after_retain != 2) {
+        fprintf(stderr, "retain was a no-op on a live RC object at a reused foreign address (count %ld, want 2)\n", (long)after_retain);
+        return 1;
+    }
+    Skink_rc_release(inheritor);
+    if (Skink_rc_count(inheritor) != 1) {
+        fprintf(stderr, "release was a no-op on a live RC object at a reused foreign address\n");
+        return 1;
+    }
+    Skink_rc_release(inheritor);
 
     puts("runtime allocation failure checks passed");
     return 0;

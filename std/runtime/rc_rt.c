@@ -598,10 +598,11 @@ static int rc_pool_try_store(void *payload, int64_t payload_size, void *dtor_ptr
 static int rc_pool_mark_ready(void *payload, int64_t payload_size, void *dtor_ptr);
 
 // Memory-reuse serial for thread-local string-length caching. It is advanced
-// whenever an RC payload dies, is reallocated, or has its logical length
-// changed. A fresh allocation cannot reuse an address until the old object's
-// death has already advanced the serial, so creation itself does not need to
-// invalidate these caches.
+// whenever an RC payload dies, is reallocated, is freshly allocated, or has
+// its logical length changed. Fresh-allocation invalidation is required
+// because the reused address may previously have been FOREIGN memory whose
+// free the RC runtime never observes; pooled reuse is exempt because pooled
+// memory never leaves RC control.
 static atomic_int_fast64_t rc_mem_serial;
 static inline int64_t rc_serial_next(void) {
   return atomic_fetch_add(&rc_mem_serial, 1) + 1;
@@ -618,9 +619,9 @@ static inline int64_t rc_strlen_serial_next(void) {
 }
 
 // Thread-local classification cache for retain/release hot paths. Entries
-// are validated against the global memory-reuse serial: allocation, death,
-// and reallocation all advance that serial, so a cached address can never be
-// confused with a later object at the same address. The cache only records
+// are validated against the global memory-reuse serial: fresh allocation,
+// death, and reallocation all advance that serial, so a cached address can
+// never be confused with a later object at the same address. The cache only records
 // that a pointer is (or is not) a kind-0 RC block; the refcount itself remains
 // atomic and authoritative. Correct ARC callers always hold a live reference
 // while retaining or releasing, so skipping the registry read lock for this
@@ -734,6 +735,17 @@ static void *rc_alloc_impl(int64_t payload_size, void *dtor_ptr, int zeroed) {
     return NULL;
   }
   rc_rwlock_wrunlock(&rc_lock_state);
+  // A fresh malloc can return the address of memory the RC runtime never
+  // owned — including a foreign allocation freed outside the runtime, whose
+  // death no RC serial could observe. Birth-side invalidation is the only
+  // sound coverage for that collision: any thread-local classification or
+  // string-length entry predating this allocation must never describe the
+  // new object. Pooled reuse deliberately does NOT advance the serials:
+  // pooled memory never leaves RC control, so no foreign object can occupy
+  // it in between, and keeping reuse invalidation-free preserves the scan
+  // caches across allocation-heavy hot loops.
+  (void)rc_serial_next();
+  (void)rc_strlen_serial_next();
   rc_record_alloc(payload_size);
   return payload;
 }
@@ -1468,6 +1480,11 @@ void Skink_mem_free(void *ptr) {
   }
   rc_rwlock_wrunlock(&rc_lock_state);
   if (raw) {
+    // Raw blocks leave RC control here exactly like kind-0 deaths do through
+    // rc_finish_release; a foreign allocator may hand the address to memory
+    // that must not inherit stale thread-local classifications.
+    (void)rc_serial_next();
+    (void)rc_strlen_serial_next();
     rc_retire(ptr, allocSize);
     rc_pending_pop(ptr);
   } else {
