@@ -43,8 +43,12 @@ static int skink_is_string_type(const char *typeName) {
 // Hash a NUL-terminated C string for open-addressed string-keyed tables.
 // Made public so the emitter can call it for hash-based map lookups.
 int Skink_str_hash(const char *s) {
+  // Skink string semantics treat nil as empty (the language's == operator
+  // reports nil == ""), so nil keys must hash exactly like empty keys —
+  // otherwise they land in different buckets and the map's key identity
+  // splits depending on representation.
   if (!s)
-    return 0;
+    s = "";
   // FNV-1a followed by a splitmix64 finalizer. Multiplicative 31-bit hashes
   // cluster sequential decimal suffixes badly in power-of-two probing tables;
   // the 64-bit avalanche costs only a few integer operations for short keys

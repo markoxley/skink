@@ -4394,19 +4394,28 @@ fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName
             emitBranch(cg, doneLabel)
             emitLabel(cg, diffLabel)
             // A nil key (zero-initialized string storage) reaching strcmp
-            // crashes. Pointer inequality is already established here, so
-            // if either operand is null the keys differ; strcmp runs only
-            // when both are non-null.
+            // crashes, so null operands take a rare side path. Skink string
+            // semantics treat nil as empty — the language's == operator
+            // reports nil == "" — and both-null is impossible here because
+            // pointer equality already branched away, so exactly one side
+            // is null and the keys are equal iff the other's first byte is
+            // the NUL terminator. The hot non-null path keeps one strcmp.
             aNull := nextReg(cg)
             emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{aNull, a})
             bNull := nextReg(cg)
             emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{bNull, b})
             eitherNull := nextReg(cg)
             emitfmt(cg, "  %s = or i1 %s, %s\n", []string{eitherNull, aNull, bNull})
-            nullDiffLabel := nextLabel(cg)
+            nilPathLabel := nextLabel(cg)
             strcmpLabel := nextLabel(cg)
-            emitCondBranch(cg, eitherNull, nullDiffLabel, strcmpLabel)
-            emitLabel(cg, nullDiffLabel)
+            emitCondBranch(cg, eitherNull, nilPathLabel, strcmpLabel)
+            emitLabel(cg, nilPathLabel)
+            nonNullSide := nextReg(cg)
+            emitfmt(cg, "  %s = select i1 %s, i8* %s, i8* %s\n", []string{nonNullSide, aNull, b, a})
+            firstByte := nextReg(cg)
+            emitfmt(cg, "  %s = load i8, i8* %s\n", []string{firstByte, nonNullSide})
+            nilSideEq := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8 %s, 0\n", []string{nilSideEq, firstByte})
             emitBranch(cg, doneLabel)
             emitLabel(cg, strcmpLabel)
             emitfmt(cg, "  %s = call i32 @strcmp(i8* %s, i8* %s)\n", []string{cmp, a, b})
@@ -4415,7 +4424,7 @@ fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName
             emitBranch(cg, doneLabel)
             emitLabel(cg, doneLabel)
             r := nextReg(cg)
-            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [false, %", nullDiffLabel, "], [", contentEq, ", %", strcmpLabel, "]\n"}))
+            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [", nilSideEq, ", %", nilPathLabel, "], [", contentEq, ", %", strcmpLabel, "]\n"}))
             return r
         }
         tnReg := emitStringLiteral(cg, typeName)
