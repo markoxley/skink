@@ -378,8 +378,34 @@ pub fn CrossEntropyLoss(g: *Graph, pred: int, target: int) -> (int, errors.Error
 // Forward pass
 // ============================================================================
 
+// shapeEq reports whether two shape vectors are dimension-for-dimension
+// equal. Element-count equality alone is not sufficient for output-buffer
+// reuse: a 2x6 tensor and a 3x4 tensor both have twelve elements, but
+// reusing backing storage across such a shape change would leave the
+// node's shape metadata describing the wrong dimensions.
+fn shapeEq(a: []int, b: []int) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    i := 0
+    for i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
 // Forward executes the forward pass for a node, computing its value
 // from its inputs. This recursively computes values for all dependencies.
+//
+// Aliasing contract: the returned tensor may share backing storage with
+// the node's internal execution state. A later forward pass over the same
+// graph recomputes that storage in place, mutating what an earlier
+// caller still holds. Callers who need a stable result across passes must
+// copy the data into their own tensor before running Forward again. Input
+// and parameter tensors are never mutated.
 pub fn Forward(g: *Graph, id: int) -> (tsr.Tensor, errors.Error) {
     if id < 0 || id >= len(g.nodes) {
         return tsr.Zeros(shape1(1)), errors.New("node ID out of range")
@@ -421,25 +447,25 @@ pub fn Forward(g: *Graph, id: int) -> (tsr.Tensor, errors.Error) {
     // removes one tensor backing allocation and one shape-literal allocation
     // from every operator on every repeated forward pass.
     reusedOutput := false
-    if nodeOp == OP_ADD && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) {
+    if nodeOp == OP_ADD && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) && shapeEq(g.nodes[id].Value.shape, input0.shape) {
         tsr.AddInto(input0, input1, &g.nodes[id].Value)
         reusedOutput = true
-    } else if nodeOp == OP_SUB && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) {
+    } else if nodeOp == OP_SUB && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) && shapeEq(g.nodes[id].Value.shape, input0.shape) {
         tsr.SubInto(input0, input1, &g.nodes[id].Value)
         reusedOutput = true
-    } else if nodeOp == OP_MUL && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) {
+    } else if nodeOp == OP_MUL && len(g.nodes[id].Value.data) == len(input0.data) && len(input0.data) == len(input1.data) && shapeEq(g.nodes[id].Value.shape, input0.shape) {
         tsr.MulInto(input0, input1, &g.nodes[id].Value)
         reusedOutput = true
-    } else if nodeOp == OP_MATMUL && input0.rank == 2 && input1.rank == 2 && len(g.nodes[id].Value.data) == input0.shape[0] * input1.shape[1] {
+    } else if nodeOp == OP_MATMUL && input0.rank == 2 && input1.rank == 2 && len(g.nodes[id].Value.data) == input0.shape[0] * input1.shape[1] && len(g.nodes[id].Value.shape) == 2 && g.nodes[id].Value.shape[0] == input0.shape[0] && g.nodes[id].Value.shape[1] == input1.shape[1] {
         tsr.MatMulInto(input0, input1, &g.nodes[id].Value)
         reusedOutput = true
-    } else if nodeOp == OP_RELU && len(g.nodes[id].Value.data) == len(input0.data) {
+    } else if nodeOp == OP_RELU && len(g.nodes[id].Value.data) == len(input0.data) && shapeEq(g.nodes[id].Value.shape, input0.shape) {
         tsr.ReLUInto(input0, &g.nodes[id].Value)
         reusedOutput = true
-    } else if nodeOp == OP_SIGMOID && len(g.nodes[id].Value.data) == len(input0.data) {
+    } else if nodeOp == OP_SIGMOID && len(g.nodes[id].Value.data) == len(input0.data) && shapeEq(g.nodes[id].Value.shape, input0.shape) {
         tsr.SigmoidInto(input0, &g.nodes[id].Value)
         reusedOutput = true
-    } else if nodeOp == OP_TANH && len(g.nodes[id].Value.data) == len(input0.data) {
+    } else if nodeOp == OP_TANH && len(g.nodes[id].Value.data) == len(input0.data) && shapeEq(g.nodes[id].Value.shape, input0.shape) {
         tsr.TanhInto(input0, &g.nodes[id].Value)
         reusedOutput = true
     }
