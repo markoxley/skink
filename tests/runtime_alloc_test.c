@@ -75,6 +75,36 @@ void *skink_test_realloc(void *p, size_t n) {
     return realloc(p, n);
 }
 
+// skink_test_free counts actual frees so the pool thread-exit drain test
+// can observe memory returning to the system allocator.
+static int free_calls = 0;
+
+void skink_test_free(void *p) {
+    if (p)
+        free_calls++;
+    free(p);
+}
+
+// Pool thread-exit drain stress. Each worker allocates one object of every
+// exact small size and releases them all, filling its thread-local reuse
+// pool, then exits. Without the drain hook the pooled blocks would strand
+// their registry entries and memory forever; with it, thread exit retires
+// them. The retire quarantine holds at most 4096 entries, so after several
+// workers the queue must overflow and real frees must be observed — zero
+// observed frees means the drain never ran.
+#define DRAIN_WORKERS 6
+#define DRAIN_MAX_SIZE 2048
+
+static void *drain_worker(void *unused) {
+    (void)unused;
+    for (int64_t sz = 1; sz <= DRAIN_MAX_SIZE; sz++) {
+        void *p = Skink_rc_alloc(sz);
+        if (p)
+            Skink_rc_release(p);
+    }
+    return NULL;
+}
+
 // Weak-make death race stress (P1.3). Thread A publishes a live object,
 // drops its last reference, and immediately reallocates the same size class
 // with different content — exact-size pool reuse makes the replacement land
@@ -384,6 +414,28 @@ int main(void) {
     unsigned char *dead_r = (unsigned char *)Skink_rc_alloc(32);
     if (dead_r)
         Skink_rc_release(dead_r);
+
+    // Pool thread-exit drain: workers fill their thread-local reuse pools
+    // and exit. The drain must retire the pooled blocks, and the bounded
+    // retire quarantine must then overflow into real frees — an increase
+    // in free_calls is the observable proof. Before the drain hook existed
+    // the pooled memory was stranded at thread exit and this count did
+    // not move.
+    int frees_before_drain = free_calls;
+    pthread_t drain_threads[DRAIN_WORKERS];
+    for (int i = 0; i < DRAIN_WORKERS; i++) {
+        if (pthread_create(&drain_threads[i], NULL, drain_worker, NULL) != 0) {
+            fprintf(stderr, "drain worker creation failed\n");
+            return 1;
+        }
+    }
+    for (int i = 0; i < DRAIN_WORKERS; i++)
+        pthread_join(drain_threads[i], NULL);
+    if (free_calls - frees_before_drain < 1000) {
+        fprintf(stderr, "pool thread-exit drain did not free pooled memory (frees %d -> %d)\n",
+                frees_before_drain, free_calls);
+        return 1;
+    }
 
     // P1.3 stress: weak reference creation racing last-release plus
     // same-size reallocation must never upgrade to the replacement object.

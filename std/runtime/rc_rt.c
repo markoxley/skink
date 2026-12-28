@@ -882,6 +882,68 @@ static int rc_pool_slot_empty(int64_t payload_size, void *dtor_ptr) {
   return empty;
 }
 
+// === Pool thread-exit drain ===
+//
+// Cached blocks keep their registry entries and memory reserved for the
+// owning thread. Without a thread-exit hook, every exited thread would
+// strand its entire cache — up to roughly 4 MiB of payload plus registry
+// entries per thread — so a long-lived process spawning many short threads
+// would grow without bound. A pthread key destructor runs while TLS is
+// still valid and returns each cached block to the retirement path exactly
+// as if its death had not been cacheable. Logical counters are not touched
+// again: they already dropped when the block was first cached.
+static void rc_pool_thread_exit(void *unused);
+static void rc_pool_exit_key_create(void);
+static pthread_key_t rc_pool_exit_key;
+static pthread_once_t rc_pool_exit_once = PTHREAD_ONCE_INIT;
+static __thread int rc_pool_exit_armed = 0;
+
+// rc_pool_arm_exit_hook registers this thread's pool for exit draining on
+// first use. setspecific only needs to happen once per thread; the flag
+// avoids repeating it for every store.
+static void rc_pool_arm_exit_hook(void) {
+  if (rc_pool_exit_armed)
+    return;
+  pthread_once(&rc_pool_exit_once, rc_pool_exit_key_create);
+  if (pthread_setspecific(rc_pool_exit_key, (void *)1) == 0)
+    rc_pool_exit_armed = 1;
+}
+
+static void rc_pool_exit_key_create(void) {
+  pthread_key_create(&rc_pool_exit_key, rc_pool_thread_exit);
+}
+
+// rc_pool_thread_exit drains every cached block back to the retirement
+// path. A cached block is dead (refcount zero) and exclusively owned by
+// this thread's pool, so no valid strong reference can appear concurrently;
+// the registry removal still runs in the write-side critical section to
+// keep registry invariants uniform.
+static void rc_pool_thread_exit(void *unused) {
+  (void)unused;
+  for (int way = 0; way < RC_POOL_WAYS; way++) {
+    for (int idx = 0; idx < RC_POOL_INDEX_COUNT; idx++) {
+      void *ptr = rc_pool[way][idx];
+      if (!ptr)
+        continue;
+      rc_pool[way][idx] = NULL;
+      RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+      int64_t size = -1;
+      rc_rwlock_wrlock(&rc_lock_state);
+      RCEntry *e = rc_table_find(ptr);
+      if (e && e->kind == 0 && atomic_load(&h->count) == 0) {
+        size = e->size;
+        rc_pending_push(h);
+        rc_table_remove(ptr);
+      }
+      rc_rwlock_wrunlock(&rc_lock_state);
+      if (size >= 0) {
+        rc_retire(h, size + RC_PREFIX_SIZE);
+        rc_pending_pop(h);
+      }
+    }
+  }
+}
+
 // rc_pool_try_store attempts to cache a dead payload of the exact size and
 // destructor class. Returns 1 when stored; the caller must leave its registry
 // entry intact. Two ways per size reduce collisions between same-sized strings
@@ -904,6 +966,7 @@ static int rc_pool_try_store(void *payload, int64_t payload_size, void *dtor_ptr
   rc_pool[empty][idx] = payload;
   rc_pool_dtor[empty][idx] = dtor_ptr;
   rc_pool_ready[empty][idx] = ready ? 1 : 0;
+  rc_pool_arm_exit_hook();
   return 1;
 }
 

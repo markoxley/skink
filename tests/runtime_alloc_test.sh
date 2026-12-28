@@ -33,7 +33,7 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 # those renamed symbols and can therefore fail individual allocation classes
 # without affecting the C library or the harness itself.
 if ! "$CC_BIN" -std=gnu11 -D_GNU_SOURCE -pthread \
-    -Dmalloc=skink_test_malloc -Dcalloc=skink_test_calloc -Drealloc=skink_test_realloc \
+    -Dmalloc=skink_test_malloc -Dcalloc=skink_test_calloc -Drealloc=skink_test_realloc -Dfree=skink_test_free \
     -c "$ROOT_DIR/std/runtime/rc_rt.c" -o "$TMPDIR_TEST/rc_rt_wrapped.o" \
     >"$TMPDIR_TEST/build.log" 2>&1; then
     echo "FAIL runtime_alloc_test (runtime compile)"
