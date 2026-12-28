@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <pthread.h>
 
 typedef void (*SkinkDtor)(void *payload);
 
@@ -28,6 +29,8 @@ void Skink_mem_free(void *ptr);
 int64_t Skink_rc_live_bytes(void);
 int64_t Skink_rc_count(void *ptr);
 void *Skink_rc_retain(void *ptr);
+void *Skink_weak_make(void *target);
+void *Skink_weak_get(void *weakref);
 void *Skink_mem_realloc(void *ptr, int64_t size);
 int64_t Skink_str_len(void *p);
 int Skink_str_set_len(void *p, int64_t len);
@@ -70,6 +73,68 @@ void *skink_test_calloc(size_t n, size_t sz) {
 
 void *skink_test_realloc(void *p, size_t n) {
     return realloc(p, n);
+}
+
+// Weak-make death race stress (P1.3). Thread A publishes a live object,
+// drops its last reference, and immediately reallocates the same size class
+// with different content — exact-size pool reuse makes the replacement land
+// on the same address. Thread B races weak_make/weak_get against that
+// window. A correct runtime never upgrades to the replacement object.
+static pthread_barrier_t weak_race_barrier;
+static void *weak_race_target;
+static int weak_race_bug = 0;
+
+#define WEAK_RACE_ITERS 20000
+
+static void *weak_race_producer(void *unused) {
+    (void)unused;
+    for (int i = 0; i < WEAK_RACE_ITERS; i++) {
+        unsigned char *t = (unsigned char *)Skink_rc_alloc(32);
+        if (!t)
+            return NULL;
+        memset(t, 0xA5, 32);
+        weak_race_target = t;
+        // Hand a second strong reference to the consumer so its weak_make
+        // input is always valid — the race under test is the producer's
+        // concurrent release and same-size reallocation, not a dangling
+        // caller pointer (which no runtime behavior can make meaningful).
+        Skink_rc_retain(t);
+        pthread_barrier_wait(&weak_race_barrier);
+        Skink_rc_release(t);
+        unsigned char *r = (unsigned char *)Skink_rc_alloc(32);
+        if (r)
+            memset(r, 0xFF, 32);
+        pthread_barrier_wait(&weak_race_barrier);
+        if (r)
+            Skink_rc_release(r);
+    }
+    return NULL;
+}
+
+static void *weak_race_consumer(void *unused) {
+    (void)unused;
+    for (int i = 0; i < WEAK_RACE_ITERS; i++) {
+        pthread_barrier_wait(&weak_race_barrier);
+        void *t = weak_race_target;
+        // Take the strong reference the producer published: weak_make input
+        // is valid for the whole iteration regardless of the producer's
+        // concurrent release.
+        Skink_rc_retain(t);
+        void *w = Skink_weak_make(t);
+        if (w) {
+            void *u = Skink_weak_get(w);
+            if (u) {
+                if (((unsigned char *)u)[0] != 0xA5)
+                    weak_race_bug = 1;
+                Skink_rc_release(u);
+            }
+            Skink_rc_release(w);
+        }
+        Skink_rc_release(t);
+        Skink_rc_release(t);
+        pthread_barrier_wait(&weak_race_barrier);
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -298,6 +363,45 @@ int main(void) {
         return 1;
     }
     Skink_rc_release(inheritor);
+
+    // P1.3 deterministic core: a pooled dead object keeps its registry entry
+    // with count 0. weak_make must revalidate liveness, not just kind — before
+    // the fix it created a weak reference to the dead block, and exact-size
+    // reuse then made weak_get upgrade to a DIFFERENT live object at the same
+    // address.
+    unsigned char *dead_t = (unsigned char *)Skink_rc_alloc(32);
+    if (!dead_t) {
+        fprintf(stderr, "dead-target allocation failed\n");
+        return 1;
+    }
+    memset(dead_t, 0xA5, 32);
+    Skink_rc_release(dead_t);
+    void *dead_w = Skink_weak_make(dead_t);
+    if (dead_w != NULL) {
+        fprintf(stderr, "weak_make accepted a dead pooled target\n");
+        return 1;
+    }
+    unsigned char *dead_r = (unsigned char *)Skink_rc_alloc(32);
+    if (dead_r)
+        Skink_rc_release(dead_r);
+
+    // P1.3 stress: weak reference creation racing last-release plus
+    // same-size reallocation must never upgrade to the replacement object.
+    pthread_t race_a, race_b;
+    pthread_barrier_init(&weak_race_barrier, NULL, 2);
+    weak_race_bug = 0;
+    if (pthread_create(&race_a, NULL, weak_race_producer, NULL) != 0 ||
+        pthread_create(&race_b, NULL, weak_race_consumer, NULL) != 0) {
+        fprintf(stderr, "weak race thread creation failed\n");
+        return 1;
+    }
+    pthread_join(race_a, NULL);
+    pthread_join(race_b, NULL);
+    pthread_barrier_destroy(&weak_race_barrier);
+    if (weak_race_bug) {
+        fprintf(stderr, "weak reference upgraded to a different object across death+reuse\n");
+        return 1;
+    }
 
     puts("runtime allocation failure checks passed");
     return 0;

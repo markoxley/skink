@@ -2653,21 +2653,40 @@ void Skink_weakref_dtor(void *w) {
 void *Skink_weak_make(void *target) {
   if (!target)
     return NULL;
+  // Validate AND retain in one read-side critical section. Death is
+  // finalized in a write-side critical section, so if the count is positive
+  // here the increment provably lands on a live object — and once it lands,
+  // the target cannot die until this thread releases that reference. The
+  // strong reference is held across the whole allocate-and-link window:
+  // without it the last concurrent release could finalize the target before
+  // the node is linked, the exact-size reuse pool could hand the memory to a
+  // new object of the same size/destructor class, and the weak node would
+  // then link against — and later upgrade to — the WRONG object.
   rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *te = rc_table_find(target);
-  int ok = te != NULL && te->kind == 0;
+  int ok = 0;
+  if (te != NULL && te->kind == 0) {
+    RCHeader *h = (RCHeader *)((char *)target - RC_PREFIX_SIZE);
+    if (atomic_load(&h->count) > 0) {
+      atomic_fetch_add(&h->count, 1);
+      ok = 1;
+    }
+  }
   rc_rwlock_rdunlock(&rc_lock_state);
   if (!ok)
     return NULL;
   void *w = Skink_rc_alloc_typed((int64_t)sizeof(void *), Skink_weakref_dtor);
-  if (!w)
+  if (!w) {
+    Skink_rc_release(target);
     return NULL;
+  }
   atomic_store(rc_weak_slot(w), target);
   RCWeakNode *n = (RCWeakNode *)malloc(sizeof(RCWeakNode));
   if (!n) {
     // Without the registry node the weakref can never be zeroed — it would
     // dangle.  Fail the creation instead of handing out a broken weakref.
     Skink_rc_release(w);
+    Skink_rc_release(target);
     return NULL;
   }
   n->target = target;
@@ -2678,6 +2697,7 @@ void *Skink_weak_make(void *target) {
   rc_weak_buckets[b] = n;
   atomic_fetch_add(&rc_weak_live_count, 1);
   rc_rwlock_wrunlock(&rc_lock_state);
+  Skink_rc_release(target);
   return w;
 }
 
