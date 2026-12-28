@@ -2103,6 +2103,15 @@ void *Skink_str_replace(void *s, void *oldv, void *newv) {
       scan++;
     }
   }
+  // Range-check before multiplying: matches * (r - m) can overflow int64
+  // for adversarial multi-GB inputs before the total test ever runs.
+  // Negative growth cannot overflow: matches * m <= n because matches do
+  // not overlap, so the sum stays within [0, n].
+  if (r > m) {
+    int64_t growth = r - m;
+    if (matches > 0 && growth > (INT64_MAX - 1 - n) / matches)
+      return NULL;
+  }
   int64_t total = n + matches * (r - m);
   if (total < 0 || total > INT64_MAX - 1)
     return NULL;
@@ -2145,29 +2154,65 @@ void *Skink_str_join(void *partSlice, void *sepv) {
   char **parts = (char **)Skink_slice_data(partSlice);
   const char *sep = (const char *)sepv;
   int64_t sepLen = sep ? Skink_str_len(sepv) : 0;
-  int64_t total = sepLen * (count - 1);
+  // Snapshot every part length once. A part may be a BuilderValue alias,
+  // and another thread can append to the builder between the sizing pass
+  // and the copy pass; re-resolving the length at copy time would then
+  // overrun the output allocation. Concat already caches into the
+  // emitter-owned lens array for the same reason.
+  int64_t lensStack[64];
+  int64_t *lens = lensStack;
+  if (count > (int64_t)(sizeof(lensStack) / sizeof(lensStack[0]))) {
+    lens = (int64_t *)malloc((size_t)count * sizeof(int64_t));
+    if (!lens)
+      return NULL;
+  }
+  int64_t total = 0;
+  int64_t overflow = 0;
   for (int64_t i = 0; i < count; i++) {
     int64_t n = parts[i] ? Skink_str_len(parts[i]) : 0;
-    if (n > INT64_MAX - total - 1)
-      return NULL;
+    lens[i] = n;
+    if (n > INT64_MAX - 1 - total) {
+      overflow = 1;
+      break;
+    }
     total += n;
+    // Add separator cost incrementally with the same checked addition,
+    // rather than multiplying sepLen * (count - 1) before any range
+    // check — that product can overflow int64 for adversarial inputs.
+    if (i > 0 && sepLen > 0) {
+      if (sepLen > INT64_MAX - 1 - total) {
+        overflow = 1;
+        break;
+      }
+      total += sepLen;
+    }
+  }
+  if (overflow) {
+    if (lens != lensStack)
+      free(lens);
+    return NULL;
   }
   char *out = (char *)Skink_rc_alloc_uninit(total + 1);
-  if (!out)
+  if (!out) {
+    if (lens != lensStack)
+      free(lens);
     return NULL;
+  }
   char *dst = out;
   for (int64_t i = 0; i < count; i++) {
     if (i > 0 && sepLen > 0) {
       memcpy(dst, sep, (size_t)sepLen);
       dst += sepLen;
     }
-    int64_t n = parts[i] ? Skink_str_len(parts[i]) : 0;
+    int64_t n = lens[i];
     if (n > 0) {
       memcpy(dst, parts[i], (size_t)n);
       dst += n;
     }
   }
   *dst = '\0';
+  if (lens != lensStack)
+    free(lens);
   return out;
 }
 
