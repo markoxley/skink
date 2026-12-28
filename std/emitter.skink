@@ -3788,8 +3788,28 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
 // integer and boolean literal elements. Dynamic expressions, strings, and
 // composite values return ok=false and keep the general runtime duplicate
 // scan. Prefix minus is folded so negative integer constants are covered.
+// canonIntLitKey renders an integer literal in a canonical form for set
+// deduplication: hex/binary/octal/underscore forms are converted through
+// intLitToI64String, then the decimal text is round-tripped through
+// ParseInt64/Itoa64 so leading zeros and negative zero collapse — literals
+// equal as integers produce equal keys, unequal integers unequal keys.
+fn canonIntLitKey(text: string) -> string {
+    u := intLitToI64String(text)
+    v, ok := strconv.ParseInt64(u)
+    if ok {
+        return strconv.Itoa64(v)
+    }
+    return u
+}
+
 fn setScalarLiteralKey(e: ast.Expr) -> (string, bool) {
     if e.kind == ast.EX_INT {
+        // Key on the canonical int64 form of the exact literal text rather
+        // than the i32-truncated intVal: set{0, 4294967296} must keep both
+        // elements, while set{0, -0} and set{0, 0x0} must deduplicate.
+        if str.Len(e.strVal) > 0 {
+            return str.Concat("i", canonIntLitKey(e.strVal)), true
+        }
         return str.Concat("i", strconv.Itoa(e.intVal)), true
     }
     if e.kind == ast.EX_BOOL {
@@ -3801,6 +3821,9 @@ fn setScalarLiteralKey(e: ast.Expr) -> (string, bool) {
     if e.kind == ast.EX_PREFIX && str.Equal(e.prefixOp, "-") && len(e.prefixRight) > 0 {
         inner := e.prefixRight[0]
         if inner.kind == ast.EX_INT {
+            if str.Len(inner.strVal) > 0 {
+                return str.Concat("i", canonIntLitKey(str.Concat("-", inner.strVal))), true
+            }
             return str.Concat("i-", strconv.Itoa(inner.intVal)), true
         }
     }
@@ -4370,13 +4393,29 @@ fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName
             emitLabel(cg, sameLabel)
             emitBranch(cg, doneLabel)
             emitLabel(cg, diffLabel)
+            // A nil key (zero-initialized string storage) reaching strcmp
+            // crashes. Pointer inequality is already established here, so
+            // if either operand is null the keys differ; strcmp runs only
+            // when both are non-null.
+            aNull := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{aNull, a})
+            bNull := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{bNull, b})
+            eitherNull := nextReg(cg)
+            emitfmt(cg, "  %s = or i1 %s, %s\n", []string{eitherNull, aNull, bNull})
+            nullDiffLabel := nextLabel(cg)
+            strcmpLabel := nextLabel(cg)
+            emitCondBranch(cg, eitherNull, nullDiffLabel, strcmpLabel)
+            emitLabel(cg, nullDiffLabel)
+            emitBranch(cg, doneLabel)
+            emitLabel(cg, strcmpLabel)
             emitfmt(cg, "  %s = call i32 @strcmp(i8* %s, i8* %s)\n", []string{cmp, a, b})
             contentEq := nextReg(cg)
             emitfmt(cg, "  %s = icmp eq i32 %s, 0\n", []string{contentEq, cmp})
             emitBranch(cg, doneLabel)
             emitLabel(cg, doneLabel)
             r := nextReg(cg)
-            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [", contentEq, ", %", diffLabel, "]\n"}))
+            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [false, %", nullDiffLabel, "], [", contentEq, ", %", strcmpLabel, "]\n"}))
             return r
         }
         tnReg := emitStringLiteral(cg, typeName)
@@ -8362,6 +8401,35 @@ fn emitInterpLenArray(cg: *CodeGen, parts: []ast.InterpPart) -> string {
 
 // emitStringConcatOperands evaluates a flattened operand list left-to-right
 // and concatenates all resulting strings in one runtime operation.
+// concatOperandNeedsRetain reports whether a flattened-concat operand
+// yields a reference that later operand evaluations could release. All
+// operands are evaluated before the single copy pass at the end, so an
+// operand that borrows backing storage (container elements, fields,
+// globals, dereferences, escaped or captured locals a closure can
+// reassign) must be retained until the copy completes — otherwise
+// evaluating a later operand such as f() can reassign the backing and
+// leave the earlier register dangling into the copy. Owned temporaries
+// and plain non-escaped locals are safe: nothing evaluated later can
+// release the caller's ownership of them.
+fn concatOperandNeedsRetain(cg: *CodeGen, e: ast.Expr) -> bool {
+    for e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        e = e.inner[0]
+    }
+    if e.kind == ast.EX_IDENT {
+        sv, ok := lookupVar(cg, e.ident)
+        if !ok {
+            return true
+        }
+        _ = sv
+        return cg.escapedVars[e.ident] || cg.capturedVars[e.ident]
+    }
+    if e.kind == ast.EX_INDEX || e.kind == ast.EX_FROM_END || e.kind == ast.EX_FIELD ||
+       e.kind == ast.EX_SLICE || e.kind == ast.EX_PREFIX {
+        return true
+    }
+    return false
+}
+
 fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
     n := len(operands)
     if n == 1 {
@@ -8390,9 +8458,16 @@ fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
     arrType := str.Concat(str.Concat("[", strconv.Itoa(n)), " x i8*]")
     arr := emitAlloca(cg, arrType)
     lensPtr := emitConcatLenArray(cg, operands)
+    protectedParts := []string{}
     i := 0
     for i < n {
         partReg := emitExpression(cg, operands[i])
+        // See concatOperandNeedsRetain: borrowed backing references are
+        // held across the remaining operand evaluations and the copy.
+        if concatOperandNeedsRetain(cg, operands[i]) {
+            emitRetain(cg, partReg, "i8*")
+            protectedParts = append(protectedParts, partReg)
+        }
         indices := []string{}
         indices = append(indices, "0")
         indices = append(indices, strconv.Itoa(i))
@@ -8406,6 +8481,11 @@ fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
     firstPtr := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, firstIndices)
     result := nextReg(cg)
     emitfmt(cg, "  %s = call i8* @Skink_str_concat_many_lens(i64 %s, i8** %s, i64* %s)\n", []string{result, strconv.Itoa(n), firstPtr, lensPtr})
+    pi := 0
+    for pi < len(protectedParts) {
+        emitRelease(cg, protectedParts[pi], "i8*")
+        pi = pi + 1
+    }
     return result
 }
 
@@ -8444,6 +8524,13 @@ fn emitInterpExpr(cg: *CodeGen, e: ast.Expr) -> string {
         slot := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, indices)
         emitStore(cg, "i8*", partReg, "i8*", slot)
         if releasePart {
+            releaseParts = append(releaseParts, partReg)
+        } else if parts[i].isExpr && concatOperandNeedsRetain(cg, parts[i].expr[0]) {
+            // String-typed expressions pass through without conversion, so
+            // a borrowed backing reference reaches the copy pass unowned.
+            // Later parts are evaluated before that copy — retain across
+            // them exactly as in flattened concatenation.
+            emitRetain(cg, partReg, "i8*")
             releaseParts = append(releaseParts, partReg)
         }
         i = i + 1
