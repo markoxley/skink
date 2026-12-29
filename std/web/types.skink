@@ -285,7 +285,7 @@ pub struct ResponseWriter {
             if self.bodyCap == 0 {
                 self.bodyBuf = Skink_mem_alloc(int64(newCap))
             } else {
-                self.bodyBuf = Skink_mem_realloc(self.bodyBuf, int64(newCap))
+                self.bodyBuf = libc.realloc(self.bodyBuf, newCap)
             }
             self.bodyCap = newCap
         }

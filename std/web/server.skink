@@ -696,7 +696,7 @@ struct connReader {
                 for bodyLen + size + 1 > bodyCap {
                     bodyCap = bodyCap * 2
                 }
-                body = Skink_mem_realloc(body, int64(bodyCap))
+                body = libc.realloc(body, bodyCap)
             }
             libc.memcpy(string(int64(body) + int64(bodyLen)), string(int64(self.buf) + int64(pos)), size)
             bodyLen = bodyLen + size
