@@ -368,6 +368,19 @@ pub struct CodeGen {
     // (for `?` operator early-return) and return value allocas
     fnReturnLabel:       string
     fnReturnAlloca:      string  // the function return alloca
+
+    // protectedArgRegs/protectedArgTypes form a stack of caller-side
+    // argument protection references. Call sites that pass a heap-typed
+    // argument which is not self-rooting (not a plain local variable or
+    // parameter — container elements, fields, globals, dereferences)
+    // retain it before the call and release it after, because a
+    // borrow-elided callee no longer takes its own reference and a
+    // container mutation inside the call (delete, element or field
+    // replacement) could otherwise free the object while it is in use.
+    // The slices act as a LIFO stack so nested calls flush only the
+    // entries added by their own argument evaluation.
+    protectedArgRegs:    []string
+    protectedArgTypes:   []string
 }
 
 // === Constructor ===
@@ -1315,6 +1328,117 @@ fn exprNamesAssignTarget(e: ast.Expr, name: string, anyRoot: bool) -> bool {
     return false
 }
 
+// exprChainRootIdent unwraps parentheses, field selections, and index or
+// slice chains to the identifier rooting an lvalue chain, if any. Method
+// calls rooted at a parameter are relevant to borrow eligibility because
+// Go-like auto-addressing passes the address of the callee's copy to a
+// pointer receiver, and no lexical scan can decide which methods have
+// pointer receivers — so every rooted call is treated conservatively as an
+// escape.
+fn exprChainRootIdent(e: ast.Expr) -> string {
+    for e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        e = e.inner[0]
+    }
+    if e.kind == ast.EX_IDENT {
+        return e.ident
+    }
+    if e.kind == ast.EX_FIELD && len(e.fieldTarget) > 0 {
+        return exprChainRootIdent(e.fieldTarget[0])
+    }
+    if (e.kind == ast.EX_INDEX || e.kind == ast.EX_FROM_END) && len(e.indexTarget) > 0 {
+        return exprChainRootIdent(e.indexTarget[0])
+    }
+    return ""
+}
+
+// exprListCompromisesName scans expressions for constructs invisible to the
+// statement-position walk: nested statement lists in match-expression arms
+// and function literals that may assign the parameter, and method calls
+// rooted at the parameter whose auto-addressed receivers can mutate the
+// callee's copy. Either observation disqualifies borrowing.
+fn exprListCompromisesName(es: []ast.Expr, name: string, anyRoot: bool) -> bool {
+    i := 0
+    for i < len(es) {
+        if exprCompromisesName(es[i], name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// exprCompromisesName scans one expression and every nested expression and
+// statement position it can reach.
+fn exprCompromisesName(e: ast.Expr, name: string, anyRoot: bool) -> bool {
+    if e.kind == ast.EX_CALL {
+        // A method call is callee-kind EX_FIELD over the receiver chain.
+        if len(e.callFunc) > 0 && e.callFunc[0].kind == ast.EX_FIELD {
+            rootRecv := ""
+            if len(e.callFunc[0].fieldTarget) > 0 {
+                rootRecv = exprChainRootIdent(e.callFunc[0].fieldTarget[0])
+            }
+            if str.Equal(rootRecv, name) {
+                return true
+            }
+        }
+    }
+    if e.kind == ast.EX_FN_LIT {
+        if stmtListAssignsName(e.fnLitBody, name, anyRoot) {
+            return true
+        }
+    }
+    i := 0
+    for i < len(e.matchExprArms) {
+        if exprListCompromisesName(e.matchExprArms[i].guard, name, anyRoot) {
+            return true
+        }
+        if stmtListAssignsName(e.matchExprArms[i].body, name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    for i < len(e.structLitFields) {
+        if exprListCompromisesName(e.structLitFields[i].value, name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < len(e.interpParts) {
+        if exprListCompromisesName(e.interpParts[i].expr, name, anyRoot) {
+            return true
+        }
+        i = i + 1
+    }
+    return exprListCompromisesName(e.prefixRight, name, anyRoot) ||
+        exprListCompromisesName(e.infixLeft, name, anyRoot) ||
+        exprListCompromisesName(e.infixRight, name, anyRoot) ||
+        exprListCompromisesName(e.callFunc, name, anyRoot) ||
+        exprListCompromisesName(e.callArgs, name, anyRoot) ||
+        exprListCompromisesName(e.indexTarget, name, anyRoot) ||
+        exprListCompromisesName(e.indexExpr, name, anyRoot) ||
+        exprListCompromisesName(e.fieldTarget, name, anyRoot) ||
+        exprListCompromisesName(e.arrayElems, name, anyRoot) ||
+        exprListCompromisesName(e.mapKeys, name, anyRoot) ||
+        exprListCompromisesName(e.mapVals, name, anyRoot) ||
+        exprListCompromisesName(e.setElems, name, anyRoot) ||
+        exprListCompromisesName(e.inner, name, anyRoot) ||
+        exprListCompromisesName(e.sliceTarget, name, anyRoot) ||
+        exprListCompromisesName(e.sliceLow, name, anyRoot) ||
+        exprListCompromisesName(e.sliceHigh, name, anyRoot) ||
+        exprListCompromisesName(e.ifCond, name, anyRoot) ||
+        exprListCompromisesName(e.ifThen, name, anyRoot) ||
+        exprListCompromisesName(e.ifElse, name, anyRoot) ||
+        exprListCompromisesName(e.matchExprSubject, name, anyRoot) ||
+        exprListCompromisesName(e.makeSize, name, anyRoot) ||
+        exprListCompromisesName(e.rangeLow, name, anyRoot) ||
+        exprListCompromisesName(e.rangeHigh, name, anyRoot) ||
+        exprListCompromisesName(e.spreadExpr, name, anyRoot) ||
+        exprListCompromisesName(e.postfixTarget, name, anyRoot) ||
+        exprListCompromisesName(e.awaitExpr, name, anyRoot) ||
+        exprListCompromisesName(e.tupleElems, name, anyRoot)
+}
+
 // stmtListAssignsName scans a statement list for assignments to name. The
 // scan is deliberately lexical and conservative: it does not attempt to
 // resolve shadowing, because borrowing is an optimization and a false
@@ -1364,7 +1488,25 @@ fn stmtAssignsName(s: ast.Stmt, name: string, anyRoot: bool) -> bool {
         }
         i = i + 1
     }
-    return stmtListAssignsName(s.decl.fnBody, name, anyRoot)
+    if stmtListAssignsName(s.decl.fnBody, name, anyRoot) {
+        return true
+    }
+    // Expression positions: nested match-expression arms and function
+    // literals can contain assigning statements, and method calls rooted
+    // at the parameter can mutate it through auto-addressed receivers.
+    if exprListCompromisesName(s.varValue, name, anyRoot) ||
+       exprListCompromisesName(s.assignTarget, name, anyRoot) ||
+       exprListCompromisesName(s.assignValue, name, anyRoot) ||
+       exprListCompromisesName(s.tupleTargets, name, anyRoot) ||
+       exprListCompromisesName(s.returnValues, name, anyRoot) ||
+       exprListCompromisesName(s.cond, name, anyRoot) ||
+       exprListCompromisesName(s.forIterExpr, name, anyRoot) ||
+       exprListCompromisesName(s.matchSubject, name, anyRoot) ||
+       exprListCompromisesName(s.expr, name, anyRoot) ||
+       exprListCompromisesName(s.spawnCall, name, anyRoot) {
+        return true
+    }
+    return false
 }
 
 // collectEscapedVars scans a function body for `&` address-of expressions
@@ -3306,6 +3448,7 @@ fn emitTemplateMethodCall(cg: *CodeGen, e: ast.Expr, methodName: string, receive
     // Build args: data pointer is first arg, then call args
     args := []string{}
     args = append(args, str.Concat("i8* ", dataReg))
+    tmplProtMark := len(cg.protectedArgRegs)
     i = 0
     for i < len(e.callArgs) {
         argReg := emitExpression(cg, e.callArgs[i])
@@ -3319,10 +3462,13 @@ fn emitTemplateMethodCall(cg: *CodeGen, e: ast.Expr, methodName: string, receive
                 argType = expected
             }
         }
+        protectCallArg(cg, e.callArgs[i], argReg, argType)
         args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
         i = i + 1
     }
-    return emitIndirectCall(cg, retType, "i8*", fnReg, args)
+    tmplResult := emitIndirectCall(cg, retType, "i8*", fnReg, args)
+    flushProtectedArgs(cg, tmplProtMark)
+    return tmplResult
 }
 
 // emitTemplateTypes emits LLVM type definitions for all templates.
@@ -3642,8 +3788,28 @@ fn emitMapLiteral(cg: *CodeGen, e: ast.Expr) -> string {
 // integer and boolean literal elements. Dynamic expressions, strings, and
 // composite values return ok=false and keep the general runtime duplicate
 // scan. Prefix minus is folded so negative integer constants are covered.
+// canonIntLitKey renders an integer literal in a canonical form for set
+// deduplication: hex/binary/octal/underscore forms are converted through
+// intLitToI64String, then the decimal text is round-tripped through
+// ParseInt64/Itoa64 so leading zeros and negative zero collapse — literals
+// equal as integers produce equal keys, unequal integers unequal keys.
+fn canonIntLitKey(text: string) -> string {
+    u := intLitToI64String(text)
+    v, ok := strconv.ParseInt64(u)
+    if ok {
+        return strconv.Itoa64(v)
+    }
+    return u
+}
+
 fn setScalarLiteralKey(e: ast.Expr) -> (string, bool) {
     if e.kind == ast.EX_INT {
+        // Key on the canonical int64 form of the exact literal text rather
+        // than the i32-truncated intVal: set{0, 4294967296} must keep both
+        // elements, while set{0, -0} and set{0, 0x0} must deduplicate.
+        if str.Len(e.strVal) > 0 {
+            return str.Concat("i", canonIntLitKey(e.strVal)), true
+        }
         return str.Concat("i", strconv.Itoa(e.intVal)), true
     }
     if e.kind == ast.EX_BOOL {
@@ -3655,6 +3821,9 @@ fn setScalarLiteralKey(e: ast.Expr) -> (string, bool) {
     if e.kind == ast.EX_PREFIX && str.Equal(e.prefixOp, "-") && len(e.prefixRight) > 0 {
         inner := e.prefixRight[0]
         if inner.kind == ast.EX_INT {
+            if str.Len(inner.strVal) > 0 {
+                return str.Concat("i", canonIntLitKey(str.Concat("-", inner.strVal))), true
+            }
             return str.Concat("i-", strconv.Itoa(inner.intVal)), true
         }
     }
@@ -4224,13 +4393,38 @@ fn emitMapKeyCompare(cg: *CodeGen, a: string, b: string, keyLL: string, typeName
             emitLabel(cg, sameLabel)
             emitBranch(cg, doneLabel)
             emitLabel(cg, diffLabel)
+            // A nil key (zero-initialized string storage) reaching strcmp
+            // crashes, so null operands take a rare side path. Skink string
+            // semantics treat nil as empty — the language's == operator
+            // reports nil == "" — and both-null is impossible here because
+            // pointer equality already branched away, so exactly one side
+            // is null and the keys are equal iff the other's first byte is
+            // the NUL terminator. The hot non-null path keeps one strcmp.
+            aNull := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{aNull, a})
+            bNull := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8* %s, null\n", []string{bNull, b})
+            eitherNull := nextReg(cg)
+            emitfmt(cg, "  %s = or i1 %s, %s\n", []string{eitherNull, aNull, bNull})
+            nilPathLabel := nextLabel(cg)
+            strcmpLabel := nextLabel(cg)
+            emitCondBranch(cg, eitherNull, nilPathLabel, strcmpLabel)
+            emitLabel(cg, nilPathLabel)
+            nonNullSide := nextReg(cg)
+            emitfmt(cg, "  %s = select i1 %s, i8* %s, i8* %s\n", []string{nonNullSide, aNull, b, a})
+            firstByte := nextReg(cg)
+            emitfmt(cg, "  %s = load i8, i8* %s\n", []string{firstByte, nonNullSide})
+            nilSideEq := nextReg(cg)
+            emitfmt(cg, "  %s = icmp eq i8 %s, 0\n", []string{nilSideEq, firstByte})
+            emitBranch(cg, doneLabel)
+            emitLabel(cg, strcmpLabel)
             emitfmt(cg, "  %s = call i32 @strcmp(i8* %s, i8* %s)\n", []string{cmp, a, b})
             contentEq := nextReg(cg)
             emitfmt(cg, "  %s = icmp eq i32 %s, 0\n", []string{contentEq, cmp})
             emitBranch(cg, doneLabel)
             emitLabel(cg, doneLabel)
             r := nextReg(cg)
-            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [", contentEq, ", %", diffLabel, "]\n"}))
+            emitln(cg, concatMany([]string{"  ", r, " = phi i1 [true, %", sameLabel, "], [", nilSideEq, ", %", nilPathLabel, "], [", contentEq, ", %", strcmpLabel, "]\n"}))
             return r
         }
         tnReg := emitStringLiteral(cg, typeName)
@@ -8216,6 +8410,35 @@ fn emitInterpLenArray(cg: *CodeGen, parts: []ast.InterpPart) -> string {
 
 // emitStringConcatOperands evaluates a flattened operand list left-to-right
 // and concatenates all resulting strings in one runtime operation.
+// concatOperandNeedsRetain reports whether a flattened-concat operand
+// yields a reference that later operand evaluations could release. All
+// operands are evaluated before the single copy pass at the end, so an
+// operand that borrows backing storage (container elements, fields,
+// globals, dereferences, escaped or captured locals a closure can
+// reassign) must be retained until the copy completes — otherwise
+// evaluating a later operand such as f() can reassign the backing and
+// leave the earlier register dangling into the copy. Owned temporaries
+// and plain non-escaped locals are safe: nothing evaluated later can
+// release the caller's ownership of them.
+fn concatOperandNeedsRetain(cg: *CodeGen, e: ast.Expr) -> bool {
+    for e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        e = e.inner[0]
+    }
+    if e.kind == ast.EX_IDENT {
+        sv, ok := lookupVar(cg, e.ident)
+        if !ok {
+            return true
+        }
+        _ = sv
+        return cg.escapedVars[e.ident] || cg.capturedVars[e.ident]
+    }
+    if e.kind == ast.EX_INDEX || e.kind == ast.EX_FROM_END || e.kind == ast.EX_FIELD ||
+       e.kind == ast.EX_SLICE || e.kind == ast.EX_PREFIX {
+        return true
+    }
+    return false
+}
+
 fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
     n := len(operands)
     if n == 1 {
@@ -8244,9 +8467,16 @@ fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
     arrType := str.Concat(str.Concat("[", strconv.Itoa(n)), " x i8*]")
     arr := emitAlloca(cg, arrType)
     lensPtr := emitConcatLenArray(cg, operands)
+    protectedParts := []string{}
     i := 0
     for i < n {
         partReg := emitExpression(cg, operands[i])
+        // See concatOperandNeedsRetain: borrowed backing references are
+        // held across the remaining operand evaluations and the copy.
+        if concatOperandNeedsRetain(cg, operands[i]) {
+            emitRetain(cg, partReg, "i8*")
+            protectedParts = append(protectedParts, partReg)
+        }
         indices := []string{}
         indices = append(indices, "0")
         indices = append(indices, strconv.Itoa(i))
@@ -8260,6 +8490,11 @@ fn emitStringConcatOperands(cg: *CodeGen, operands: []ast.Expr) -> string {
     firstPtr := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, firstIndices)
     result := nextReg(cg)
     emitfmt(cg, "  %s = call i8* @Skink_str_concat_many_lens(i64 %s, i8** %s, i64* %s)\n", []string{result, strconv.Itoa(n), firstPtr, lensPtr})
+    pi := 0
+    for pi < len(protectedParts) {
+        emitRelease(cg, protectedParts[pi], "i8*")
+        pi = pi + 1
+    }
     return result
 }
 
@@ -8298,6 +8533,13 @@ fn emitInterpExpr(cg: *CodeGen, e: ast.Expr) -> string {
         slot := emitGEP(cg, arrType, str.Concat(arrType, "*"), arr, indices)
         emitStore(cg, "i8*", partReg, "i8*", slot)
         if releasePart {
+            releaseParts = append(releaseParts, partReg)
+        } else if parts[i].isExpr && concatOperandNeedsRetain(cg, parts[i].expr[0]) {
+            // String-typed expressions pass through without conversion, so
+            // a borrowed backing reference reaches the copy pass unowned.
+            // Later parts are evaluated before that copy — retain across
+            // them exactly as in flattened concatenation.
+            emitRetain(cg, partReg, "i8*")
             releaseParts = append(releaseParts, partReg)
         }
         i = i + 1
@@ -8774,6 +9016,86 @@ fn emitReflectFastCall(cg: *CodeGen, e: ast.Expr, fnExpr: ast.Expr) -> string {
 }
 
 // emitCallExpr handles function calls.
+// exprSelfRooting reports whether an argument expression is a plain local
+// variable or parameter reference. Variables are strong roots for the
+// duration of any call they are passed to: the callee cannot reassign the
+// caller's variable, so the object it names stays alive without caller
+// protection. Everything else — container elements, field selections,
+// globals, dereferences, temporaries — is not self-rooting because its
+// backing reference can be released by mutations the callee performs on
+// aliasing containers or shared state.
+fn exprSelfRooting(cg: *CodeGen, e: ast.Expr) -> bool {
+    for e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        e = e.inner[0]
+    }
+    if e.kind != ast.EX_IDENT {
+        return false
+    }
+    _, ok := lookupVar(cg, e.ident)
+    return ok
+}
+
+// protectCallArg retains a non-self-rooting heap argument across the call
+// it is passed to and records the balancing release on the protection
+// stack. Borrow-elided callees take no reference of their own, so without
+// this retain a container mutation inside the callee (delete, element or
+// field replacement, reassignment of a shared global) can free the object
+// while the callee is still using it. Self-rooting arguments need no
+// protection: their variable slot cannot be detached by the callee.
+// exprBorrowedSource reports whether an expression yields a reference the
+// caller does not independently own: container elements, field selections,
+// slices, dereferences, and module-level variables. Such references can be
+// detached by mutations a borrow-elided callee performs on aliasing state.
+// Owned temporaries (call results, literals, arithmetic, composite
+// constructors) need no protection because nothing the callee does can
+// release the caller's ownership of them.
+fn exprBorrowedSource(cg: *CodeGen, e: ast.Expr) -> bool {
+    for e.kind == ast.EX_PAREN && len(e.inner) > 0 {
+        e = e.inner[0]
+    }
+    if e.kind == ast.EX_INDEX || e.kind == ast.EX_FROM_END || e.kind == ast.EX_FIELD ||
+       e.kind == ast.EX_SLICE || e.kind == ast.EX_PREFIX {
+        return true
+    }
+    if e.kind == ast.EX_IDENT {
+        _, ok := lookupVar(cg, e.ident)
+        return !ok
+    }
+    return false
+}
+
+fn protectCallArg(cg: *CodeGen, e: ast.Expr, argReg: string, argType: string) {
+    if !isHeapLLType(argType) {
+        return
+    }
+    if exprSelfRooting(cg, e) {
+        return
+    }
+    if !exprBorrowedSource(cg, e) {
+        return
+    }
+    emitRetain(cg, argReg, argType)
+    cg.protectedArgRegs = append(cg.protectedArgRegs, argReg)
+    cg.protectedArgTypes = append(cg.protectedArgTypes, argType)
+}
+
+// flushProtectedArgs emits the balancing releases for protection entries
+// from mark upward and truncates the stack back to mark. Entries are
+// released in reverse order so nested calls interleave correctly: an
+// inner call flushes only the entries its own arguments added, leaving
+// the outer call's protection live until the outer call completes.
+fn flushProtectedArgs(cg: *CodeGen, mark: int) {
+    i := len(cg.protectedArgRegs) - 1
+    for i >= mark {
+        emitRelease(cg, cg.protectedArgRegs[i], cg.protectedArgTypes[i])
+        i = i - 1
+    }
+    for len(cg.protectedArgRegs) > mark {
+        cg.protectedArgRegs = cg.protectedArgRegs[:len(cg.protectedArgRegs)-1]
+        cg.protectedArgTypes = cg.protectedArgTypes[:len(cg.protectedArgTypes)-1]
+    }
+}
+
 fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
     fnExpr := e.callFunc[0]
     fastReflect := emitReflectFastCall(cg, e, fnExpr)
@@ -8931,6 +9253,7 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
             if ft.kind == checker.TK_FUNCTION {
                 retType, cparams := closureCallTypes(cg, ft)
                 args := []string{}
+                closureProtMark := len(cg.protectedArgRegs)
                 i := 0
                 for i < len(e.callArgs) {
                     argReg := emitExpression(cg, e.callArgs[i])
@@ -8940,11 +9263,14 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
                         argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                         argType = expected
                     }
+                    protectCallArg(cg, e.callArgs[i], argReg, argType)
                     args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
                     i = i + 1
                 }
                 handleReg := emitLoad(cg, "i8*", "i8*", varValuePtr(cg, sv))
-                return emitClosureCall(cg, retType, cparams, handleReg, args)
+                closureResult := emitClosureCall(cg, retType, cparams, handleReg, args)
+                flushProtectedArgs(cg, closureProtMark)
+                return closureResult
             }
         }
 
@@ -8965,6 +9291,7 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
                     gvt := cg.globalVarTypes[gvtKey]
                     handleReg := emitLoad(cg, gvt, gvt, str.Concat("@", gvtKey))
                     args := []string{}
+                    closureProtMark := len(cg.protectedArgRegs)
                     i := 0
                     for i < len(e.callArgs) {
                         argReg := emitExpression(cg, e.callArgs[i])
@@ -8974,10 +9301,13 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
                             argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                             argType = expected
                         }
+                        protectCallArg(cg, e.callArgs[i], argReg, argType)
                         args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
                         i = i + 1
                     }
-                    return emitClosureCall(cg, retType, cparams, handleReg, args)
+                    closureResult := emitClosureCall(cg, retType, cparams, handleReg, args)
+                    flushProtectedArgs(cg, closureProtMark)
+                    return closureResult
                 }
             }
         }
@@ -8993,6 +9323,7 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
 
         // Emit arguments
         args := []string{}
+        directProtMark := len(cg.protectedArgRegs)
         i := 0
         for i < len(e.callArgs) {
             // If the argument is a variable whose storage the callee can
@@ -9026,13 +9357,16 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
                 argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                 argType = expected
             }
+            protectCallArg(cg, e.callArgs[i], argReg, argType)
             args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
             i = i + 1
         }
 
         // Generic calls erase params/results to i8*; convert the raw
         // result back to the checker's substituted concrete type.
-        return coerceGenericCallResult(cg, e, emitCall(cg, retType, fnName, args), retType)
+        directResult := emitCall(cg, retType, fnName, args)
+        flushProtectedArgs(cg, directProtMark)
+        return coerceGenericCallResult(cg, e, directResult, retType)
     }
 
     // Method calls (field access)
@@ -9083,6 +9417,7 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
         retType, cparams := closureCallTypes(cg, ft)
         handleReg := emitExpression(cg, fnExpr)
         args := []string{}
+        fnvalProtMark := len(cg.protectedArgRegs)
         i := 0
         for i < len(e.callArgs) {
             argReg := emitExpression(cg, e.callArgs[i])
@@ -9092,10 +9427,13 @@ fn emitCallExpr(cg: *CodeGen, e: ast.Expr) -> string {
                 argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                 argType = expected
             }
+            protectCallArg(cg, e.callArgs[i], argReg, argType)
             args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
             i = i + 1
         }
-        return emitClosureCall(cg, retType, cparams, handleReg, args)
+        fnvalResult := emitClosureCall(cg, retType, cparams, handleReg, args)
+        flushProtectedArgs(cg, fnvalProtMark)
+        return fnvalResult
     }
 
     return "0"
@@ -11912,6 +12250,7 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
         retType, cparams := closureCallTypes(cg, fft)
         handleReg := emitExpression(cg, fnExpr)
         fargs := []string{}
+        closureProtMark := len(cg.protectedArgRegs)
         i := 0
         for i < len(e.callArgs) {
             argReg := emitExpression(cg, e.callArgs[i])
@@ -11921,10 +12260,13 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
                 argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                 argType = expected
             }
+            protectCallArg(cg, e.callArgs[i], argReg, argType)
             fargs = append(fargs, str.Concat(argType, str.Concat(" ", argReg)))
             i = i + 1
         }
-        return emitClosureCall(cg, retType, cparams, handleReg, fargs)
+        closureResult := emitClosureCall(cg, retType, cparams, handleReg, fargs)
+        flushProtectedArgs(cg, closureProtMark)
+        return closureResult
     }
 
     // Template dispatch: if receiver is a template fat pointer, emit indirect call
@@ -11993,6 +12335,7 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
 
     if isModuleCall {
         args := []string{}
+        modProtMark := len(cg.protectedArgRegs)
         i := 0
         for i < len(e.callArgs) {
             argReg := emitExpression(cg, e.callArgs[i])
@@ -12003,12 +12346,15 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
                 argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                 argType = expected
             }
+            protectCallArg(cg, e.callArgs[i], argReg, argType)
             args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
             i = i + 1
         }
         // Generic module-qualified calls erase to i8* — convert back to
         // the checker's substituted concrete type.
-        return coerceGenericCallResult(cg, e, emitCall(cg, retType, fnName, args), retType)
+        modResult := emitCall(cg, retType, fnName, args)
+        flushProtectedArgs(cg, modProtMark)
+        return coerceGenericCallResult(cg, e, modResult, retType)
     }
 
     // Not a method and not a module function: the field may hold a
@@ -12024,6 +12370,7 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
             retType, cparams := closureCallTypes(cg, ft)
             handleReg := emitExpression(cg, fnExpr)
             args := []string{}
+            closureProtMark := len(cg.protectedArgRegs)
             i := 0
             for i < len(e.callArgs) {
                 argReg := emitExpression(cg, e.callArgs[i])
@@ -12033,10 +12380,13 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
                     argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
                     argType = expected
                 }
+                protectCallArg(cg, e.callArgs[i], argReg, argType)
                 args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
                 i = i + 1
             }
-            return emitClosureCall(cg, retType, cparams, handleReg, args)
+            closureResult := emitClosureCall(cg, retType, cparams, handleReg, args)
+            flushProtectedArgs(cg, closureProtMark)
+            return closureResult
         }
     }
 
@@ -12046,6 +12396,7 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
     args = append(args, str.Concat(receiverLLType, str.Concat(" ", receiverReg)))
 
     // Emit remaining arguments
+    methProtMark := len(cg.protectedArgRegs)
     i := 0
     for i < len(e.callArgs) {
         argReg := emitExpression(cg, e.callArgs[i])
@@ -12057,11 +12408,14 @@ fn emitMethodCall(cg: *CodeGen, e: ast.Expr) -> string {
             argReg = coerceExprToParamType(cg, argReg, argType, expected, e.callArgs[i])
             argType = expected
         }
+        protectCallArg(cg, e.callArgs[i], argReg, argType)
         args = append(args, str.Concat(argType, str.Concat(" ", argReg)))
         i = i + 1
     }
 
-    return coerceGenericCallResult(cg, e, emitCall(cg, retType, fnName, args), retType)
+    methResult := emitCall(cg, retType, fnName, args)
+    flushProtectedArgs(cg, methProtMark)
+    return coerceGenericCallResult(cg, e, methResult, retType)
 }
 
 // emitMethodReceiver emits the receiver value for a method call, coercing

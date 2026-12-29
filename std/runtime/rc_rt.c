@@ -15,6 +15,7 @@
 
 #include "skink_compat.h"
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #if defined(_WIN32) || defined(__MINGW32__)
 typedef int64_t atomic_int_fast64_t;
@@ -147,14 +148,29 @@ static size_t rc_table_count = 0;
 // destructors while holding it.
 static atomic_int_fast64_t rc_lock_state = 0;
 
+// rc_spin_pause backs off inside a contended lock acquisition: a few pure
+// spins first (the uncontended-ish case, where yielding would cost more
+// than the wait), then sched_yield so that on oversubscribed machines the
+// thread holding the lock — or the writer waiting for readers — is
+// actually scheduled. Without the yield a spinning reader or writer can
+// starve the very thread it waits on when threads outnumber cores.
+static inline void rc_spin_pause(int *spins) {
+  (*spins)++;
+  if (*spins > 32) {
+    sched_yield();
+  }
+}
+
 // rc_rwlock_rdlock acquires a shared registry lock.
 static inline void rc_rwlock_rdlock(atomic_int_fast64_t *state) {
+  int spins = 0;
   for (;;) {
     int64_t cur = atomic_load(state);
     if ((cur & 1) == 0 &&
         atomic_compare_exchange_weak(state, &cur, cur + 2)) {
       return;
     }
+    rc_spin_pause(&spins);
   }
 }
 
@@ -165,14 +181,18 @@ static inline void rc_rwlock_rdunlock(atomic_int_fast64_t *state) {
 
 // rc_rwlock_wrlock acquires the exclusive registry lock.
 static inline void rc_rwlock_wrlock(atomic_int_fast64_t *state) {
+  int spins = 0;
   for (;;) {
     int64_t cur = atomic_load(state);
     if ((cur & 1) == 0 &&
         atomic_compare_exchange_weak(state, &cur, cur | 1)) {
       break;
     }
+    rc_spin_pause(&spins);
   }
+  spins = 0;
   while ((atomic_load(state) & ~(int64_t)1) != 0) {
+    rc_spin_pause(&spins);
   }
 }
 
@@ -598,10 +618,11 @@ static int rc_pool_try_store(void *payload, int64_t payload_size, void *dtor_ptr
 static int rc_pool_mark_ready(void *payload, int64_t payload_size, void *dtor_ptr);
 
 // Memory-reuse serial for thread-local string-length caching. It is advanced
-// whenever an RC payload dies, is reallocated, or has its logical length
-// changed. A fresh allocation cannot reuse an address until the old object's
-// death has already advanced the serial, so creation itself does not need to
-// invalidate these caches.
+// whenever an RC payload dies, is reallocated, is freshly allocated, or has
+// its logical length changed. Fresh-allocation invalidation is required
+// because the reused address may previously have been FOREIGN memory whose
+// free the RC runtime never observes; pooled reuse is exempt because pooled
+// memory never leaves RC control.
 static atomic_int_fast64_t rc_mem_serial;
 static inline int64_t rc_serial_next(void) {
   return atomic_fetch_add(&rc_mem_serial, 1) + 1;
@@ -618,9 +639,9 @@ static inline int64_t rc_strlen_serial_next(void) {
 }
 
 // Thread-local classification cache for retain/release hot paths. Entries
-// are validated against the global memory-reuse serial: allocation, death,
-// and reallocation all advance that serial, so a cached address can never be
-// confused with a later object at the same address. The cache only records
+// are validated against the global memory-reuse serial: fresh allocation,
+// death, and reallocation all advance that serial, so a cached address can
+// never be confused with a later object at the same address. The cache only records
 // that a pointer is (or is not) a kind-0 RC block; the refcount itself remains
 // atomic and authoritative. Correct ARC callers always hold a live reference
 // while retaining or releasing, so skipping the registry read lock for this
@@ -734,6 +755,17 @@ static void *rc_alloc_impl(int64_t payload_size, void *dtor_ptr, int zeroed) {
     return NULL;
   }
   rc_rwlock_wrunlock(&rc_lock_state);
+  // A fresh malloc can return the address of memory the RC runtime never
+  // owned — including a foreign allocation freed outside the runtime, whose
+  // death no RC serial could observe. Birth-side invalidation is the only
+  // sound coverage for that collision: any thread-local classification or
+  // string-length entry predating this allocation must never describe the
+  // new object. Pooled reuse deliberately does NOT advance the serials:
+  // pooled memory never leaves RC control, so no foreign object can occupy
+  // it in between, and keeping reuse invalidation-free preserves the scan
+  // caches across allocation-heavy hot loops.
+  (void)rc_serial_next();
+  (void)rc_strlen_serial_next();
   rc_record_alloc(payload_size);
   return payload;
 }
@@ -850,6 +882,68 @@ static int rc_pool_slot_empty(int64_t payload_size, void *dtor_ptr) {
   return empty;
 }
 
+// === Pool thread-exit drain ===
+//
+// Cached blocks keep their registry entries and memory reserved for the
+// owning thread. Without a thread-exit hook, every exited thread would
+// strand its entire cache — up to roughly 4 MiB of payload plus registry
+// entries per thread — so a long-lived process spawning many short threads
+// would grow without bound. A pthread key destructor runs while TLS is
+// still valid and returns each cached block to the retirement path exactly
+// as if its death had not been cacheable. Logical counters are not touched
+// again: they already dropped when the block was first cached.
+static void rc_pool_thread_exit(void *unused);
+static void rc_pool_exit_key_create(void);
+static pthread_key_t rc_pool_exit_key;
+static pthread_once_t rc_pool_exit_once = PTHREAD_ONCE_INIT;
+static __thread int rc_pool_exit_armed = 0;
+
+// rc_pool_arm_exit_hook registers this thread's pool for exit draining on
+// first use. setspecific only needs to happen once per thread; the flag
+// avoids repeating it for every store.
+static void rc_pool_arm_exit_hook(void) {
+  if (rc_pool_exit_armed)
+    return;
+  pthread_once(&rc_pool_exit_once, rc_pool_exit_key_create);
+  if (pthread_setspecific(rc_pool_exit_key, (void *)1) == 0)
+    rc_pool_exit_armed = 1;
+}
+
+static void rc_pool_exit_key_create(void) {
+  pthread_key_create(&rc_pool_exit_key, rc_pool_thread_exit);
+}
+
+// rc_pool_thread_exit drains every cached block back to the retirement
+// path. A cached block is dead (refcount zero) and exclusively owned by
+// this thread's pool, so no valid strong reference can appear concurrently;
+// the registry removal still runs in the write-side critical section to
+// keep registry invariants uniform.
+static void rc_pool_thread_exit(void *unused) {
+  (void)unused;
+  for (int way = 0; way < RC_POOL_WAYS; way++) {
+    for (int idx = 0; idx < RC_POOL_INDEX_COUNT; idx++) {
+      void *ptr = rc_pool[way][idx];
+      if (!ptr)
+        continue;
+      rc_pool[way][idx] = NULL;
+      RCHeader *h = (RCHeader *)((char *)ptr - RC_PREFIX_SIZE);
+      int64_t size = -1;
+      rc_rwlock_wrlock(&rc_lock_state);
+      RCEntry *e = rc_table_find(ptr);
+      if (e && e->kind == 0 && atomic_load(&h->count) == 0) {
+        size = e->size;
+        rc_pending_push(h);
+        rc_table_remove(ptr);
+      }
+      rc_rwlock_wrunlock(&rc_lock_state);
+      if (size >= 0) {
+        rc_retire(h, size + RC_PREFIX_SIZE);
+        rc_pending_pop(h);
+      }
+    }
+  }
+}
+
 // rc_pool_try_store attempts to cache a dead payload of the exact size and
 // destructor class. Returns 1 when stored; the caller must leave its registry
 // entry intact. Two ways per size reduce collisions between same-sized strings
@@ -872,6 +966,7 @@ static int rc_pool_try_store(void *payload, int64_t payload_size, void *dtor_ptr
   rc_pool[empty][idx] = payload;
   rc_pool_dtor[empty][idx] = dtor_ptr;
   rc_pool_ready[empty][idx] = ready ? 1 : 0;
+  rc_pool_arm_exit_hook();
   return 1;
 }
 
@@ -950,6 +1045,47 @@ static int rc_release_locked(void *ptr, SkinkDtor *dtorOut,
   rc_pending_push(h);
   rc_table_remove(ptr);
   return 2;
+}
+
+// rc_finish_release completes a death prepared by rc_release_locked, outside
+// the registry lock. Shared by Skink_rc_release and Skink_mem_free so the two
+// paths can never diverge again: before this factorization mem_free silently
+// dropped pooled statuses 4 and 5, skipping the destructor, the pool-ready
+// publication, and the live-byte accounting for every manually freed small
+// RC block.
+//   status 2: non-pooled death — run destructor, account, retire memory.
+//   status 3: slice-view death — release the backing reference without the lock.
+//   status 4: pooled destructor-free death — accounting only; the block stays
+//             allocated and registered in this thread's reuse cache.
+//   status 5: pooled typed death — run the destructor once, then publish the
+//             reserved slot as reusable; accounting as for status 4.
+// Pooled blocks deliberately retain allocation identity for exact-size reuse.
+// No serial invalidation is needed on statuses 4/5: a valid caller cannot
+// retain or observe the dead reference, and the reused registry entry has the
+// same size, destructor class, and initial logical length.
+void Skink_rc_release(void *ptr);
+
+static void rc_finish_release(int status, void *ptr, SkinkDtor dtor,
+                              RCHeader *header, int64_t allocSize, void *viewBase) {
+  if (status == 2) {
+    if (dtor)
+      dtor(ptr);
+    rc_record_free(allocSize);
+    (void)rc_serial_next();
+    (void)rc_strlen_serial_next();
+    rc_retire(header, allocSize + RC_PREFIX_SIZE);
+    rc_pending_pop(header);
+  } else if (status == 5) {
+    if (dtor) {
+      dtor(ptr);
+      (void)rc_pool_mark_ready(ptr, allocSize, dtor);
+    }
+    rc_record_free(allocSize);
+  } else if (status == 4) {
+    rc_record_free(allocSize);
+  } else if (status == 3) {
+    Skink_rc_release(viewBase);
+  }
 }
 
 // Skink_rc_retain increments the reference count of an RC-managed pointer.
@@ -1091,37 +1227,7 @@ void Skink_rc_release(void *ptr) {
   rc_rwlock_wrlock(&rc_lock_state);
   int status = rc_release_locked(ptr, &dtor, &header, &allocSize, &viewBase);
   rc_rwlock_wrunlock(&rc_lock_state);
-  if (status == 2) {
-    if (dtor)
-      dtor(ptr);
-    rc_record_free(allocSize);
-    (void)rc_serial_next();
-    (void)rc_strlen_serial_next();
-    rc_retire(header, allocSize + RC_PREFIX_SIZE);
-    rc_pending_pop(header);
-  } else if (status == 5) {
-    // Typed cached blocks still need their destructor once; the memory and
-    // registry entry are retained for reuse after that destructor has run.
-    if (dtor) {
-      dtor(ptr);
-      (void)rc_pool_mark_ready(ptr, allocSize, dtor);
-    }
-    // Pooled blocks deliberately retain allocation identity for exact-size
-    // reuse. No serial invalidation is needed: a valid caller cannot retain
-    // or observe the dead reference, and the reused registry entry has the
-    // same size, destructor class, and initial logical length.
-    rc_record_free(allocSize);
-  } else if (status == 4) {
-    // The block remains allocated and registered in this thread's reuse
-    // cache. Only the logical live counters change while it is dead; see
-    // the pooled-identity comment above.
-    rc_record_free(allocSize);
-  } else if (status == 3) {
-    // Last reference to a slice view dropped: release the view's hold on
-    // its backing array. Done outside the lock — release is not reentrant
-    // under rc_lock.
-    Skink_rc_release(viewBase);
-  }
+  rc_finish_release(status, ptr, dtor, header, allocSize, viewBase);
 }
 
 // Generic array element destructor helpers.
@@ -1457,16 +1563,15 @@ void Skink_mem_free(void *ptr) {
   }
   rc_rwlock_wrunlock(&rc_lock_state);
   if (raw) {
+    // Raw blocks leave RC control here exactly like kind-0 deaths do through
+    // rc_finish_release; a foreign allocator may hand the address to memory
+    // that must not inherit stale thread-local classifications.
+    (void)rc_serial_next();
+    (void)rc_strlen_serial_next();
     rc_retire(ptr, allocSize);
     rc_pending_pop(ptr);
-  } else if (status == 2) {
-    if (dtor)
-      dtor(ptr);
-    rc_record_free(allocSize);
-    rc_retire(header, allocSize + RC_PREFIX_SIZE);
-    rc_pending_pop(header);
-  } else if (status == 3) {
-    Skink_rc_release(viewBase);
+  } else {
+    rc_finish_release(status, ptr, dtor, header, allocSize, viewBase);
   }
 }
 
@@ -2061,6 +2166,15 @@ void *Skink_str_replace(void *s, void *oldv, void *newv) {
       scan++;
     }
   }
+  // Range-check before multiplying: matches * (r - m) can overflow int64
+  // for adversarial multi-GB inputs before the total test ever runs.
+  // Negative growth cannot overflow: matches * m <= n because matches do
+  // not overlap, so the sum stays within [0, n].
+  if (r > m) {
+    int64_t growth = r - m;
+    if (matches > 0 && growth > (INT64_MAX - 1 - n) / matches)
+      return NULL;
+  }
   int64_t total = n + matches * (r - m);
   if (total < 0 || total > INT64_MAX - 1)
     return NULL;
@@ -2103,29 +2217,65 @@ void *Skink_str_join(void *partSlice, void *sepv) {
   char **parts = (char **)Skink_slice_data(partSlice);
   const char *sep = (const char *)sepv;
   int64_t sepLen = sep ? Skink_str_len(sepv) : 0;
-  int64_t total = sepLen * (count - 1);
+  // Snapshot every part length once. A part may be a BuilderValue alias,
+  // and another thread can append to the builder between the sizing pass
+  // and the copy pass; re-resolving the length at copy time would then
+  // overrun the output allocation. Concat already caches into the
+  // emitter-owned lens array for the same reason.
+  int64_t lensStack[64];
+  int64_t *lens = lensStack;
+  if (count > (int64_t)(sizeof(lensStack) / sizeof(lensStack[0]))) {
+    lens = (int64_t *)malloc((size_t)count * sizeof(int64_t));
+    if (!lens)
+      return NULL;
+  }
+  int64_t total = 0;
+  int64_t overflow = 0;
   for (int64_t i = 0; i < count; i++) {
     int64_t n = parts[i] ? Skink_str_len(parts[i]) : 0;
-    if (n > INT64_MAX - total - 1)
-      return NULL;
+    lens[i] = n;
+    if (n > INT64_MAX - 1 - total) {
+      overflow = 1;
+      break;
+    }
     total += n;
+    // Add separator cost incrementally with the same checked addition,
+    // rather than multiplying sepLen * (count - 1) before any range
+    // check — that product can overflow int64 for adversarial inputs.
+    if (i > 0 && sepLen > 0) {
+      if (sepLen > INT64_MAX - 1 - total) {
+        overflow = 1;
+        break;
+      }
+      total += sepLen;
+    }
+  }
+  if (overflow) {
+    if (lens != lensStack)
+      free(lens);
+    return NULL;
   }
   char *out = (char *)Skink_rc_alloc_uninit(total + 1);
-  if (!out)
+  if (!out) {
+    if (lens != lensStack)
+      free(lens);
     return NULL;
+  }
   char *dst = out;
   for (int64_t i = 0; i < count; i++) {
     if (i > 0 && sepLen > 0) {
       memcpy(dst, sep, (size_t)sepLen);
       dst += sepLen;
     }
-    int64_t n = parts[i] ? Skink_str_len(parts[i]) : 0;
+    int64_t n = lens[i];
     if (n > 0) {
       memcpy(dst, parts[i], (size_t)n);
       dst += n;
     }
   }
   *dst = '\0';
+  if (lens != lensStack)
+    free(lens);
   return out;
 }
 
@@ -2631,21 +2781,40 @@ void Skink_weakref_dtor(void *w) {
 void *Skink_weak_make(void *target) {
   if (!target)
     return NULL;
+  // Validate AND retain in one read-side critical section. Death is
+  // finalized in a write-side critical section, so if the count is positive
+  // here the increment provably lands on a live object — and once it lands,
+  // the target cannot die until this thread releases that reference. The
+  // strong reference is held across the whole allocate-and-link window:
+  // without it the last concurrent release could finalize the target before
+  // the node is linked, the exact-size reuse pool could hand the memory to a
+  // new object of the same size/destructor class, and the weak node would
+  // then link against — and later upgrade to — the WRONG object.
   rc_rwlock_rdlock(&rc_lock_state);
   RCEntry *te = rc_table_find(target);
-  int ok = te != NULL && te->kind == 0;
+  int ok = 0;
+  if (te != NULL && te->kind == 0) {
+    RCHeader *h = (RCHeader *)((char *)target - RC_PREFIX_SIZE);
+    if (atomic_load(&h->count) > 0) {
+      atomic_fetch_add(&h->count, 1);
+      ok = 1;
+    }
+  }
   rc_rwlock_rdunlock(&rc_lock_state);
   if (!ok)
     return NULL;
   void *w = Skink_rc_alloc_typed((int64_t)sizeof(void *), Skink_weakref_dtor);
-  if (!w)
+  if (!w) {
+    Skink_rc_release(target);
     return NULL;
+  }
   atomic_store(rc_weak_slot(w), target);
   RCWeakNode *n = (RCWeakNode *)malloc(sizeof(RCWeakNode));
   if (!n) {
     // Without the registry node the weakref can never be zeroed — it would
     // dangle.  Fail the creation instead of handing out a broken weakref.
     Skink_rc_release(w);
+    Skink_rc_release(target);
     return NULL;
   }
   n->target = target;
@@ -2656,6 +2825,7 @@ void *Skink_weak_make(void *target) {
   rc_weak_buckets[b] = n;
   atomic_fetch_add(&rc_weak_live_count, 1);
   rc_rwlock_wrunlock(&rc_lock_state);
+  Skink_rc_release(target);
   return w;
 }
 

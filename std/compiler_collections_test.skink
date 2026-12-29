@@ -652,3 +652,24 @@ pub fn TestMapBackingArraysReleased() {
     leaked := Skink_rc_live_objects() - before
     testing.AssertTrue(leaked == 0, "native map backing arrays leaked rc objects")
 }
+
+// TestMapNilKeyEmptyEquivalence pins nil-key semantics for native
+// string-keyed maps: Skink string semantics treat nil as empty (the
+// language's == operator reports nil == ""), so a zero-initialized string
+// key must hash and compare exactly like the empty key — never crash in
+// strcmp, never split key identity into a separate bucket.
+pub fn TestMapNilKeyEmptyEquivalence() {
+    var h ccNilKeyHolder
+    m := make(map[string]int)
+    m[""] = 7
+    testing.AssertEqualInt(7, m[h.name], "nil key lookup must find the empty-key entry")
+    m[h.name] = 9
+    testing.AssertEqualInt(9, m[""], "nil key insert must update the empty-key entry")
+    m["x"] = 3
+    testing.AssertEqualInt(3, m["x"], "non-empty key unaffected")
+    testing.AssertEqualInt(9, m[h.name], "non-empty key does not disturb nil/empty entry")
+}
+
+struct ccNilKeyHolder {
+    name: string
+}

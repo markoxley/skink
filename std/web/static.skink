@@ -160,7 +160,7 @@ fn serveFile(rootDir: string, req: types.Request, w: *types.ResponseWriter) {
     for {
         if total >= allocCap - 1 {
             allocCap = allocCap * 2
-            content = Skink_mem_realloc(content, int64(allocCap))
+            content = libc.realloc(content, allocCap)
         }
         n := f.Read(string(int64(content) + int64(total)), allocCap - total - 1)
         if n <= 0 {
