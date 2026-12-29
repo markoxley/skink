@@ -56,6 +56,18 @@ check "comment audit present"                    "scripts/audit_comments.py"
 check "build hygiene test present"               "build_hygiene_test.sh"
 check "install archive validation present"       "install_archive_validation_test.sh"
 
+# actions/checkout@v4 still targets the deprecated Node.js 20 runtime.
+# The workflow must use the Node.js 24-native major across every job;
+# checking both presence and count catches partial or regressed edits.
+checkout_v7_count="$(grep -c 'uses: actions/checkout@v7' "$WORKFLOW" 2>/dev/null || true)"
+legacy_checkout_count="$(grep -Ec 'uses: actions/checkout@v[1-6]([^0-9]|$)' "$WORKFLOW" 2>/dev/null || true)"
+if [ "$checkout_v7_count" -eq 3 ] && [ "$legacy_checkout_count" -eq 0 ]; then
+    echo "PASS: all checkout steps use Node.js 24-native actions/checkout@v7"
+else
+    echo "FAIL: all checkout steps use Node.js 24-native actions/checkout@v7 (v7=$checkout_v7_count, legacy=$legacy_checkout_count)"
+    fail=1
+fi
+
 # Required platform and toolchain setup.
 check "runs on ubuntu-latest"                    "ubuntu-latest"
 check "installs clang"                           "clang"

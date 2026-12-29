@@ -40,7 +40,7 @@ jobs:
     name: Hygiene and docs checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # File-purpose header / doc comment coverage audit. Pure Python,
       # no build artifacts needed.
@@ -73,7 +73,7 @@ jobs:
     name: Build stage-1 compiler and run test suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # clang is required to compile the runtime C shims and link the
       # generated LLVM IR. OpenSSL/zlib/sqlite dev libraries are needed
@@ -109,7 +109,7 @@ jobs:
     name: Stage-2 self-hosting verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
