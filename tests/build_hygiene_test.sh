@@ -74,6 +74,22 @@ grep -q "\*_test\*\.skink" release.sh \
 grep -q 'test files remain in staged stdlib' release.sh \
     || fail "release.sh lacks the packaging regression guard"
 
+# SKILL.md is part of the compiler-facing distribution: agents rely on it
+# being present at $SKINK_HOME/SKILL.md after either curl installation or
+# make install. Check every archive producer and both install paths so one
+# platform cannot silently drop it again.
+[[ -f SKILL.md ]] || fail "SKILL.md is missing from the repository root"
+grep -Fq 'cp "${SCRIPT_DIR}/SKILL.md" "${STAGING_DIR}/std/SKILL.md"' release.sh \
+    || fail "release.sh does not stage SKILL.md inside SKINK_HOME"
+grep -Fq 'cp "${SCRIPT_DIR}/SKILL.md" "${STAGING_DIR}/std/SKILL.md"' build_pi_dist.sh \
+    || fail "build_pi_dist.sh does not stage SKILL.md inside SKINK_HOME"
+grep -Fq 'cp "${SCRIPT_DIR}/SKILL.md" "${STAGING_DIR}/std/SKILL.md"' build_windows.sh \
+    || fail "build_windows.sh does not stage SKILL.md inside SKINK_HOME"
+grep -Fq '"${SKINK_HOME_DIR}/SKILL.md"' install.sh \
+    || fail "install.sh does not verify SKILL.md in installed SKINK_HOME"
+grep -Fq 'install -m 644 SKILL.md $(STDLIB_DIR)/SKILL.md' Makefile \
+    || fail "Makefile install-files does not install SKILL.md into SKINK_HOME"
+
 # The installer must validate tar members before extraction and smoke-check
 # the installed compiler.
 grep -q '^validate_archive_members()' install.sh \

@@ -12,8 +12,8 @@
 # The default matches install.sh's layout so `make install` and the curl
 # installer land in the same place:
 #   $SKINK_PREFIX/bin/{skink, skink-lsp, skinkfmt, scales, skinkjs, skink_test.sh, skink_bench.sh}
-#   $SKINK_PREFIX/std/    (stdlib sources + runtime/ C support, as in the
-#                          release archive — SKINK_HOME points here)
+#   $SKINK_PREFIX/std/    (stdlib sources + runtime/ C support + SKILL.md,
+#                          as in the release archive — SKINK_HOME points here)
 SKINK_PREFIX ?= $(HOME)/.local/skink
 BINDIR       ?= $(SKINK_PREFIX)/bin
 STDLIB_DIR   ?= $(SKINK_PREFIX)/std
@@ -343,6 +343,7 @@ install-files:
 	    install -d $$(dirname $$target); \
 	    install -m 644 $$f $$target; \
 	done
+	install -m 644 SKILL.md $(STDLIB_DIR)/SKILL.md
 	@echo "Installing runtime support to $(STDLIB_DIR)/runtime..."
 	install -d $(STDLIB_DIR)/runtime
 	install -m 644 $(RUNTIME_FILES) $(STDLIB_DIR)/runtime/

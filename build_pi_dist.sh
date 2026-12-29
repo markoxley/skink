@@ -618,6 +618,9 @@ done
 
 # Standard library, filtered exactly like release.sh.
 cp -r "$STD_DIR" "${STAGING_DIR}/std"
+# Keep the compiler-facing agent skill at the root of the shipped
+# SKINK_HOME layout, matching release.sh.
+cp "${SCRIPT_DIR}/SKILL.md" "${STAGING_DIR}/std/SKILL.md"
 find "${STAGING_DIR}/std" -name '*_test.skink' -delete
 find "${STAGING_DIR}/std" -name '__skink_test_*' -delete
 find "${STAGING_DIR}/std" -name '*.insyncdl' -delete

@@ -356,6 +356,10 @@ info "Copying standard library and runtime..."
 
 # Copy std/ (Skink source modules)
 cp -r "${SCRIPT_DIR}/std" "${STAGING_DIR}/std"
+# SKILL.md belongs at the root of the installed SKINK_HOME. The generated
+# PowerShell installer copies std/ recursively, so staging it here is enough
+# to install it as $SKINK_HOME/SKILL.md on Windows too.
+cp "${SCRIPT_DIR}/SKILL.md" "${STAGING_DIR}/std/SKILL.md"
 # Remove test files from the distributed stdlib
 find "${STAGING_DIR}/std" -name '*_test.skink' -delete
 find "${STAGING_DIR}/std" -name '__skink_test_bin' -delete
@@ -453,6 +457,9 @@ if (Test-Path "$ScriptDir\std") {
     Copy-Item "$ScriptDir\std" $StdDir -Recurse -Force
     $moduleCount = (Get-ChildItem $StdDir -Filter "*.skink" -Recurse).Count
     Write-Host "  Installed: std\ ($moduleCount modules)"
+    if (Test-Path "$StdDir\SKILL.md") {
+        Write-Host "  Installed: std\SKILL.md"
+    }
 }
 
 # Set environment variables for the current user. SKINK_HOME is written
@@ -521,6 +528,7 @@ Contents:
   skinkfmt.exe    — The Skink source formatter
   *.dll           — Required runtime DLLs (winpthread, OpenSSL, zlib, SQLite)
   std/            — Standard library (.skink source modules)
+  std/SKILL.md    — Agent guidance for writing and checking Skink programs
   std/runtime/    — C runtime source files (compiled into every Skink program)
   install.ps1     — PowerShell installer script
   README.txt      — This file

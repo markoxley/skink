@@ -390,6 +390,9 @@ fi
 
 info "Installing to ${SKINK_PREFIX}..."
 
+SKINK_BIN_DIR="${SKINK_PREFIX}/bin"
+SKINK_HOME_DIR="${SKINK_PREFIX}/std"
+
 mkdir -p "$SKINK_PREFIX"
 
 # Extract into a temp staging dir, then move into place. Validate every
@@ -442,7 +445,7 @@ tar -xzf "$ARCHIVE_PATH" -C "$STAGING" --no-same-owner --no-same-permissions 2>/
 #   skinkcov           (coverage reporter invoked by `skink cover`)
 #   skink_test.sh      (test runner invoked by `skink -t`)
 #   skink_bench.sh     (benchmark runner invoked by `skink -b`)
-#   std/               (standard library .skink files)
+#   std/               (standard library .skink files plus SKILL.md agent guidance)
 #   runtime/           (C runtime files)
 
 # Install binaries
@@ -500,6 +503,11 @@ if [[ -d "${STAGING}/std" ]]; then
     rm -rf "${SKINK_PREFIX}/std"
     cp -r "${STAGING}/std" "${SKINK_PREFIX}/std"
     info "  Installed: std/ ($(find "${SKINK_PREFIX}/std" -name '*.skink' | wc -l | tr -d ' ') modules, $(find "${SKINK_PREFIX}/std/runtime" -name '*.c' 2>/dev/null | wc -l | tr -d ' ') runtime files)"
+    if [[ -f "${SKINK_HOME_DIR}/SKILL.md" ]]; then
+        info "  Installed: std/SKILL.md"
+    else
+        warn "  SKILL.md missing from archive; agent guidance will not be installed"
+    fi
 else
     warn "  std/ directory not found in archive"
 fi
@@ -507,9 +515,6 @@ fi
 # ============================================================================
 # Update shell config
 # ============================================================================
-
-SKINK_BIN_DIR="${SKINK_PREFIX}/bin"
-SKINK_HOME_DIR="${SKINK_PREFIX}/std"
 
 add_to_rc() {
     local rc_file="$1"
@@ -623,6 +628,9 @@ if [[ -f "${SKINK_BIN_DIR}/skinkcov" ]]; then
 fi
 echo "  Stdlib:     ${SKINK_HOME_DIR}"
 echo "  Runtime:    ${SKINK_HOME_DIR}/runtime"
+if [[ -f "${SKINK_HOME_DIR}/SKILL.md" ]]; then
+    echo "  Agent skill: ${SKINK_HOME_DIR}/SKILL.md"
+fi
 echo ""
 
 if [[ "$UPDATE_SHELL_RC" -eq 1 ]]; then

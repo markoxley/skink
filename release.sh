@@ -702,6 +702,9 @@ done
 
 # Copy standard library (includes runtime/ subdirectory with C files)
 cp -r "${SKINK_HOME_DIR}" "${STAGING_DIR}/std"
+# SKILL.md is compiler-facing agent guidance. It must live at the root of
+# the installed SKINK_HOME, which is the staged std/ directory.
+cp "${SCRIPT_DIR}/SKILL.md" "${STAGING_DIR}/std/SKILL.md"
 # Remove test files, test fixtures, and stray sync-tool temp files from
 # the distributed stdlib
 find "${STAGING_DIR}/std" -name '*_test*.skink' -delete
