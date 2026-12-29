@@ -7,8 +7,8 @@ configuration = "debug"
 run_configuration = "default"
 
 [workspace]
-open_files = "build_pi_dist.sh\nstd/aliasfix_hub.skink\nstd/api_test.skink\nstd/ast.skink\nstd/async_test.skink\nstd/au_dsp.skink\nstd/au_fft.skink\nstd/au_pcm.skink"
-active_file = "std/au_pcm.skink"
+open_files = ""
+active_file = ""
 expanded = "scripts\ndist\ncoverage\nstage0\nstd"
 
 [baby]
